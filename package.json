@@ -41,9 +41,9 @@
     "index.js",
     "cordis.patch.yml",
     "locale/*.json",
-    "docs",
+    "docs/*.md",
     "icon.svg",
-    "assets",
+    "assets/*.png",
     "README.md",
     "LICENSE"
   ],
