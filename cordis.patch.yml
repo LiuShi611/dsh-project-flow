@@ -18,3 +18,31 @@
         staleLockMs: 1800000
         snapshotEnabled: true
         snapshotExcludes: ''
+        # 工作模式只在「工作流」目录里开。留空 = 认当前工作区下的 工作流 目录；
+        # 填绝对路径就把整台机器的工作流固定到一个地方。
+        flowRoot: ''
+
+        # ── 执行守护器：三道闸，谁先到算谁的 ──
+        # 关掉之后静默挂死、死循环、烧钱都没人拦。
+        watchdogEnabled: true
+        # 同一个错在 Execution_Log.md 里出现几次算死循环
+        maxRepeatErrors: 3
+        # 静默窗口：这么久既没写文件也没有 API 返回，判定挂死（毫秒）
+        silentMsPlan: 300000
+        silentMsBuild: 900000
+        silentMsCheck: 900000
+        # 累计花费上限（美元），按字符估算，到线直接停
+        budgetUsd: 10
+        # 价目表 JSON，键是模型名，值是每百万 token 的美元价：
+        #   '{"hy4flash":{"input":0.14,"output":0.28}}'
+        # 留空则按最贵一档兜底估算，宁可估高
+        priceTable: ''
+
+        # ── 完成证据包 Completion_Evidence.json ──
+        # requirement_met 只看这条命令的 exit code，跑通必须配。
+        # 例：'pnpm test' / 'npm run test:ci && npm run lint'
+        testCommand: ''
+        # 测试脚本超时（毫秒），跑集成测试给足
+        testTimeoutMs: 600000
+        # 估算美元折人民币用的汇率，可以填小数
+        cnyRate: 7

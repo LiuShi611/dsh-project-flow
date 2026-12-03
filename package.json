@@ -1,8 +1,8 @@
 {
   "name": "dsh-project-flow",
-  "version": "0.3.0",
+  "version": "0.8.0",
   "private": false,
-  "description": "Five-stage project workflow: intent, plan, build, self-check, acceptance, with a rework loop, self-healing recovery, snapshot rollback and a single status light.",
+  "description": "Four-stage project workflow: requirement, plan, build, QA, with an intent gate, a rework loop, self-healing recovery, a watchdog that stops runaway runs, snapshot rollback, a single status light, and a machine-readable Completion_Evidence.json.",
   "type": "module",
   "main": "index.js",
   "author": {
@@ -11,6 +11,9 @@
   },
   "license": "PolyForm-Small-Business-1.0.0",
   "copyright": "Copyright © 2026 刘适",
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.19.0"
+  },
   "homepage": "https://github.com/LiuShi611/dsh-project-flow",
   "repository": {
     "type": "git",
@@ -26,30 +29,60 @@
     "dsh-plugin",
     "workflow",
     "agent",
-    "five-stage"
+    "four-stage",
+    "completion-evidence"
   ],
   "engines": {
-    "node": ">=20",
-    "dsh": ">=0.2.0"
+    "node": ">=20.0.0"
   },
   "exports": {
     ".": "./index.js",
+    "./client": {
+      "default": "./client.js"
+    },
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "client.js",
+    "gate.mjs",
+    "watchdog.mjs",
+    "prices.mjs",
+    "evidence.mjs",
+    "aesthetic.mjs",
+    "aesthetic-library.mjs",
+    "aesthetic-seeds.mjs",
+    "domains.mjs",
+    "desktop.mjs",
     "cordis.patch.yml",
     "locale/*.json",
     "docs/*.md",
     "icon.svg",
     "assets/*.png",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "*",
+    "@deepseek-ai/dsh-client-ui-conversation": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-client-ui-conversation": {
+      "optional": true
     }
   }
 }

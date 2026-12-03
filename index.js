@@ -1,12 +1,12 @@
 /**
- * Project flow: five-stage gated delivery with one status light.
+ * Project flow: four-stage gated delivery with one status light.
  *
- * Stage 1 (intent) and stage 5 (acceptance report) run in the main conversation,
- * because a child agent cannot reach the human. Stages 2-4 run as isolated child
- * agents: the planner writes a build ticket, the builder executes it, the checker
- * verifies it and either passes or hands back a correction ticket. Only tickets and
- * verdicts cross stage boundaries, never transcripts, so the parent conversation
- * grows by one tool result instead of by the whole pipeline.
+ * Stage 1 (requirement) runs in the main conversation, because a child agent
+ * cannot reach the human. Stages 2-4 run as isolated child agents: the planner
+ * writes a build ticket, the builder executes it, the checker verifies it and
+ * either passes or hands back a correction ticket. Only files cross stage
+ * boundaries, never transcripts, so the parent conversation grows by one tool
+ * result instead of by the whole pipeline.
  *
  * @module dsh-project-flow
  */
@@ -19,12 +19,79 @@
  * 100 万美元）与个人的商业使用无需授权；超过规模需商业授权。完整条款见包根目录 LICENSE，
  * 授权流程见 docs/COMMERCIAL.md。
  */
-import { mkdir, readFile, writeFile, readdir, appendFile, rename, rm } from 'node:fs/promises'
-import { readFileSync } from 'node:fs'
-import { join, isAbsolute, dirname } from 'node:path'
-import { homedir } from 'node:os'
+import { mkdir, readFile, writeFile, readdir, appendFile, rename, rm, stat } from 'node:fs/promises'
+import { readFileSync, existsSync } from 'node:fs'
+import { join, isAbsolute, dirname, resolve, relative, basename, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { homedir, tmpdir } from 'node:os'
 import { execFile } from 'node:child_process'
 import z from '@deepseek-ai/schemastery'
+import {
+  Watchdog,
+  WatchdogFault,
+  resolvePriceTable,
+  worstPrice,
+} from './watchdog.mjs'
+import {
+  CONFIDENCE_LABEL,
+  parseOverrideTable,
+  priceCatalog,
+  priceFor as priceForModel,
+} from './prices.mjs'
+import {
+  resolveAesthetic,
+  planNote,
+  ceilingPlanNote,
+  buildRules,
+  checkRules,
+  AESTHETIC_MODES,
+  PREVIEW_DIR,
+} from './aesthetic.mjs'
+import {
+  loadLibrary,
+  saveLibrary,
+  mergePatterns,
+  pickPatterns,
+  feedbackPatterns,
+  describePatterns,
+  librarySummary,
+  libraryPath,
+  emptyLibrary,
+} from './aesthetic-library.mjs'
+import {
+  resolveDomain,
+  loadUserDomains,
+  domainPlanNote,
+  domainBuildRules,
+  domainQaChecks,
+  BUILTIN_DOMAINS,
+  DOMAIN_IDS,
+} from './domains.mjs'
+import {
+  shouldUseDesktop,
+  desktopBuildNote,
+  desktopQaNote,
+} from './desktop.mjs'
+import {
+  runTestCommand,
+  detectTestCommand,
+  collectFileChanges,
+  extractRisks,
+  costOf,
+  buildEvidence,
+  writeEvidence,
+  readEvidence,
+  evidenceSummary,
+  EVIDENCE_FILE,
+} from './evidence.mjs'
+import {
+  evaluateReadiness,
+  guardToolCall,
+  extractReadiness,
+  buttonState,
+  DIMENSION_KEYS,
+  MIN_CONCLUSION_LENGTH,
+} from './gate.mjs'
 
 /** Shown by project_models, /flow-models, and every plugin surface that reports identity. */
 export const COPYRIGHT = '© 2026 刘适'
@@ -33,7 +100,16 @@ export const COPYRIGHT = '© 2026 刘适'
 export const LICENSE_NOTICE = 'PolyForm Small Business 1.0.0；100 人以下且上一财年收入低于 100 万美元的公司与个人可直接商用，超过规模见 docs/COMMERCIAL.md'
 
 export const name = 'project-flow'
-export const inject = ['tools', 'subagents', 'systemPrompt', 'commands']
+/**
+ * Only the four capabilities the tools cannot work without.
+ *
+ * `commands` is deliberately absent: cordis has no optional-injection
+ * semantics, so listing a service here means the plugin stays inactive until
+ * that service exists. Slash commands are a convenience layer, and they are
+ * already probed at runtime with `ctx.get('commands')`, so a host without the
+ * commands service still gets all eight tools and the system-prompt section.
+ */
+export const inject = ['tools', 'subagents', 'systemPrompt']
 
 /**
  * Build a registry-ready tool definition without importing `@deepseek-ai/dsh-tools`.
@@ -76,6 +152,9 @@ function compileParameters(spec) {
 
 export const Config = z.object({
   provider: z.string().default('spawn'),
+  // 模型一律默认留空：留空就是「不覆盖父路由」，子会话直接继承主对话正在用的
+  // 模型。写死一个模型名看着省事，但换台电脑、换个 profile 就可能根本没有它，
+  // 整条流水会卡死在一句没有原因的 error 上——默认值必须是能跑的那个。
   intentModel: z.string().default(''),
   planModel: z.string().default(''),
   buildModel: z.string().default(''),
@@ -95,34 +174,434 @@ export const Config = z.object({
   // runs and simply reports that rollback is unavailable.
   snapshotEnabled: z.boolean().default(true),
   snapshotExcludes: z.string().default(''),
+  // 工作模式只在这个目录里开。留空就认「当前工作区下的 工作流 目录」，
+  // 填绝对路径就把整台机器的工作流固定到一个地方。
+  flowRoot: z.string().default(''),
+    /**
+     * 目录门控。auto（默认）不拦，装完就能用；strict 只认「工作流」目录；
+     * off 不拦也不看名字。想回到早期那道边界就设 strict。
+     */
+    flowGate: z.string().default('strict'),
+    /**
+     * 第一次在普通目录开工时，自动把「工作流」目录建出来。
+     * 关掉就退回老行为：不在工作流目录里直接拒绝，让人自己去建。
+     */
+    autoCreateFlowDir: z.boolean().default(true),
+    /**
+     * 桌面工具（agent-desktop 那类插件提供的 desktop_* 工具）怎么用。
+     * auto：有视觉产出、或者行当本来就要在软件里核对时才提；on：一律提；off：不提。
+     * 没装那类插件时，写进 prompt 的也只是「没有就忽略」的条件句，不会硬要它去调。
+     */
+    desktopTools: z.string().default('auto'),
+    /**
+     * 审美约束：auto 只在检测到视觉载体（PPT/网页/卡片/文档）时注入，
+     * always 一律注入，off 关掉。纯代码任务用 auto 就不会被塞一堆排版规矩。
+     */
+    aesthetic: z.string().default('auto'),
+    /**
+     * 质检时把 preview/ 里的渲染图一并喂给子会话。
+     * 关掉只在「模型看不了图」的情况下有意义：那种时候喂图会直接报错。
+     */
+    aestheticImages: z.boolean().default(true),
+    /**
+     * 开工前要不要上网搜优秀案例、把骨架攒进版式库。
+     * auto = 视觉类任务才搜；always = 一律搜；off = 不搜，只用库里已有的。
+     */
+    aestheticSearch: z.string().default('auto'),
+    /** 每次给实施环节看几条骨架。太多会变成「都想要」。 */
+    aestheticPatterns: z.natural().min(1).max(8).default(3),
+    /** 库文件位置。留空走 DSH home 下的默认位置。 */
+    aestheticLibrary: z.string().default(''),
+    /**
+     * 这次按哪个行当的做法跑。auto = 按任务内容识别；也可以直接写 software /
+     * frontend / fashion / industrial / generic，或者你自己加在 domainsDir 里的 id。
+     */
+    domain: z.string().default('auto'),
+    /**
+     * 自定义领域的目录，一个 JSON 一个领域。留空走 DSH home 下的默认位置。
+     * 这是给用户改插件用的入口：不用改代码，加个文件就是一套新行当的做法。
+     */
+    domainsDir: z.string().default(''),
+  // Watchdog: three independent brakes on a run that is burning without
+  // producing. Each one aborts the stage, saves progress, and hands back.
+  watchdogEnabled: z.boolean().default(true),
+  maxRepeatErrors: z.natural().default(3),
+  silentMsPlan: z.natural().default(300000),
+  silentMsBuild: z.natural().default(900000),
+  silentMsCheck: z.natural().default(900000),
+  budgetUsd: z.natural().default(10),
+  // 价目表：JSON 字符串，键是模型名，值是 { input, output } 的每百万 token 美元价。
+  priceTable: z.string().default(''),
+  // 完成证据包：外部测试命令的 exit code 决定 requirement_met，
+  // 汇率只用来把估算的美元换成人民币。
+  // 默认 auto：按目录里的 package.json / pytest 配置 / 测试文件自己猜一条，
+  // 猜不到才如实写「没跑」——留空会让每个项目的证据包都显示「要求未满足」。
+  testCommand: z.string().default('auto'),
+  testTimeoutMs: z.natural().default(600000),
+  cnyRate: z.number().min(0.0001).default(7),
 })
 
 const STAGE_LABEL = {
-  1: '问意图',
+  1: '需求',
   2: '规划',
   3: '实施',
-  4: '自检',
-  5: '验收',
+  4: '质检',
+}
+
+/**
+ * stageKey → 阶段号。
+ *
+ * 守护器按阶段号切静默窗口、记模型费率，而 stageOptions 只拿得到 stageKey。
+ * 少了这张表，beginStage 就只能靠猜阶段号——03 那次就是这么错的：
+ * 从来没调过 beginStage，模型一个都没登记，全部按最贵兜底价计费。
+ */
+const STAGE_NO_OF = {
+  search: 2,
+  plan: 2,
+  build: 3,
+  check: 4,
+}
+
+/**
+ * 四阶隔离架构的产物文件名。
+ *
+ * 文件名是四个子会话之间唯一的传递介质：上下文不进内存，落盘。
+ * 一个阶段只写一个文件，下一阶只读它该读的那几个。
+ */
+const ARTIFACT = {
+  requirement: 'Requirement.md',
+  plan: 'Plan.md',
+  log: 'Execution_Log.md',
+  qa: 'QA_Report.md',
+  nextStep: 'Next_Step.md',
+}
+
+/**
+ * 停下来时给的那段话：为什么停 / 能不能接着跑 / 不管它会怎样。
+ *
+ * 以前只给 status + stage + lastError，这些是状态不是建议——用户拿到手还得自己
+ * 判断下一步干什么。这三句是人话，也是他自己会问的三个问题。
+ */
+function explainStop({ stage, verdict, reason, resumable, next }) {
+  const label = STAGE_LABEL[stage] ?? '?'
+  return [
+    `为什么停：${reason}`,
+    `停在：第 ${stage} 阶「${label}」（${verdict}）`,
+    resumable
+      ? `能不能接着跑：能。${next}`
+      : `能不能接着跑：不能自动接。${next}`,
+    '不管它会怎样：它不会自己动，也不会自己重试。产物全在磁盘上，等你说一声。',
+  ].join('\n')
+}
+
+/** 把上面那段话落一份到项目目录里，别只留在聊天记录里。 */
+async function writeNextStep(cwd, project, text) {
+  try {
+    await writeFileAtomic(join(stateDir(cwd, project), ARTIFACT.nextStep), `# 下一步\n\n${text.trim()}\n`)
+  } catch {
+    // 写不进去只少了份副本，note 里还有
+  }
+  return text
+}
+
+/**
+ * 每阶能读什么、能写什么。
+ *
+ * 这就是隔离本身：不在 reads 里的文件，即使躺在同一个目录里，也不给这一阶看。
+ * 想给某阶加信息，改这张表，别往 prompt 里塞内存变量——那等于把墙拆了。
+ *
+ * 一个例外：第 4 阶另外还拿一份 `git diff`。那不是项目目录里的文件，是从快照仓库
+ * 两端的提交算出来的，所以不进 ARTIFACT、也不进这张表；见 attemptDiff()。
+ */
+const STAGE_IO = {
+  1: { role: '需求', reads: [], writes: ['requirement'] },
+  2: { role: '规划', reads: ['requirement'], writes: ['plan'] },
+  3: { role: '实施', reads: ['plan'], writes: ['log'] },
+  4: { role: '质检', reads: ['requirement', 'plan', 'log'], writes: ['qa'] },
+}
+
+/**
+ * 日志喂给下游时的截断长度。
+ *
+ * Execution_Log.md 是追加写的，返工几轮就越来越长。质检看的是代码，
+ * 日志只是线索，留尾巴够用了——不然每多返工一轮，第 4 阶的输入就涨一截，
+ * 省下来的 token 又烧回去。
+ */
+const LOG_TAIL_CHARS = 8000
+
+/**
+ * 预览图能喂给子会话的格式。
+ *
+ * 只认这三种：LLM 层的 ImageBlock 就这三个 mediaType，别的塞进去只会报错。
+ * 映射按扩展名，因为导出工具不会在文件名里写 MIME。
+ */
+const MEDIA_TYPES = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+}
+
+/** 一份 diff 最多给质检看多少字。再长就截断，剩下的让它自己去读文件。 */
+const DIFF_LIMIT_CHARS = 24000
+
+/**
+ * 从快照仓库算这一轮真实改了什么。
+ *
+ * 质检以前只能看实施阶的自述，自述不诚实就查不出来。这个拿的是两端提交之间的
+ * 真实内容差异，是「做了什么」而不是「说做了什么」。
+ *
+ * @returns {{ ok: boolean, text: string }} ok 为 false 表示拿不到（没有快照仓库或者没打过快照）
+ */
+async function attemptDiff(cwd, project, attempts, limitChars = DIFF_LIMIT_CHARS) {
+  const list = Array.isArray(attempts) ? attempts : []
+  const first = list.find(item => typeof item?.before === 'string' && item.before !== '')
+  const last = [...list].reverse().find(item => typeof item?.after === 'string' && item.after !== '')
+  if (first === undefined || last === undefined) return { ok: false, text: '' }
+  const result = await snapshotCommand(cwd, project, [
+    'diff', '--no-renames', first.before, last.after, '--',
+  ], { timeoutMs: 300000 })
+  if (result.ok !== true) return { ok: false, text: '' }
+  const text = result.stdout
+  if (text.trim() === '') return { ok: true, text: '' }
+  const body = text.length > limitChars
+    ? `${text.slice(0, limitChars)}\n\n…（diff 太长，只给前 ${limitChars} 字；剩下的自己读文件核）`
+    : text
+  return { ok: true, text: body }
+}
+
+/**
+ * 按 STAGE_IO 拼出某一阶该看到的全部上下文。
+ * extraKeys 只给返工用（实施阶额外读上一轮的 QA_Report）。
+ * 读不到的文件直接跳过，不报错——缺产物由调用方按各自的规则处理。
+ */
+async function stageContext(cwd, project, stage, extraKeys = []) {
+  const spec = STAGE_IO[stage]
+  const keys = [...spec.reads, ...extraKeys]
+  const parts = []
+  for (const key of keys) {
+    let text = await readArtifact(cwd, project, ARTIFACT[key])
+    if (text === undefined) continue
+    if (key === 'log' && text.length > LOG_TAIL_CHARS) {
+      text = `（只保留最后 ${LOG_TAIL_CHARS} 字，更早的轮次已省略）\n\n${text.slice(-LOG_TAIL_CHARS)}`
+    }
+    parts.push(`## ${ARTIFACT[key]}\n\n${text.trim()}`)
+  }
+  return parts.join('\n\n')
 }
 
 /** In-memory run registry so a second call on the same project cannot interleave. */
 const running = new Map()
 
+/**
+ * 数值型配置里允许小数的键。
+ *
+ * 其余数值都是毫秒数、次数、美元预算，只认非负整数；汇率天生是小数，
+ * 硬按整数收会导致 7.2 被静默忽略、折算出的钱按 7 算。
+ */
+const FLOAT_SETTINGS = new Set(['cnyRate'])
+
+/**
+ * 正在跑的项目 → 插件自己的停止开关。
+ *
+ * 之前只有一条停下来的路：DSH 的会话取消，abort 到 `exec.signal`。
+ * 状态栏上的停止按钮走不了那条路——它不持有那次工具调用的 signal，
+ * 所以每个项目自己再挂一个 AbortController，两个信号合成一个往下传。
+ */
+const panelStops = new Map()
+
+/**
+ * 把外部信号和自己的开关合成一个。
+ *
+ * 用 `AbortSignal.any` 需要 Node 20.3+，这里手写一份，不赌运行时版本。
+ * 监听器不摘：一轮跑完整个对象就丢了，回收没意义。
+ */
+function mergeSignals(...sources) {
+  const live = sources.filter(source => source !== undefined && source !== null)
+  if (live.length === 0) return undefined
+  if (live.length === 1) return live[0]
+  const merged = new AbortController()
+  for (const source of live) {
+    if (source.aborted === true) {
+      merged.abort(source.reason)
+      return merged.signal
+    }
+    source.addEventListener('abort', () => { merged.abort(source.reason) }, { once: true })
+  }
+  return merged.signal
+}
+
+/** 面板和 /flow-stop 都能用的停止请求：和真实故障分开，不当错误报。 */
+class StopRequested extends Error {
+  constructor(project) {
+    super(`${project}：已按你的要求停止`)
+    this.name = 'StopRequested'
+  }
+}
+
 /** Resolve the parent conversation's working directory without a hard dependency. */
 function cwdOf(ctx, agent) {
+  const candidates = []
   if (agent !== undefined) {
     const workingDirectory = ctx.get('workingDirectory')
     if (workingDirectory !== undefined) {
       try {
-        return workingDirectory.get(agent.session)
+        candidates.push(workingDirectory.get(agent.session))
       } catch {
-        // fall through to the session header
+        // 拿不到就靠下面那个来源
       }
     }
     const recorded = agent.session?.header?.cwd
-    if (typeof recorded === 'string' && isAbsolute(recorded)) return recorded
+    if (typeof recorded === 'string' && isAbsolute(recorded)) candidates.push(recorded)
   }
-  return process.cwd()
+  const valid = candidates.filter(item => typeof item === 'string' && item !== '')
+  // 两个来源打架时，优先选那个真在「工作流」里的。
+  // workingDirectory 有时给的是进程启动目录而不是会话目录，照它算就会得出
+  // 「工作流目录也算不在工作流里」——用户看到的状态栏永远是「未启用」。
+  const inFlow = valid.find(item => item.split(/[\\/]+/u).includes(FLOW_DIR_NAME))
+  return inFlow ?? valid[0] ?? process.cwd()
+}
+
+/**
+ * Gate for stage 1: the intent must be converged before stages 2-4 run.
+ *
+ * A prompt alone does not hold this line. In an isolated control run with no
+ * plugin and no memory, the model *thought* about asking and then built a
+ * fictional brand anyway, so the requirement has to be enforced where the model
+ * cannot talk its way past it: `project_run` refuses to start until the caller
+ * reports what it asked and how confident it is.
+ *
+ * The threshold is deliberately strict. Stage 1 is cheap (a question costs one
+ * turn); stages 2-4 are not (three child agents, three models, snapshots), and a
+ * plan built on a guessed intent multiplies the guess across every stage.
+ */
+const INTENT_CONFIDENCE_FLOOR = 95
+
+/** 五个硬性维度，顺序即提示词和 UI 的展示顺序。 */
+const BLINDSPOT_LABELS = {
+  permissions: '权限',
+  concurrency: '并发',
+  edge_cases: '异常边界',
+  stack: '技术栈',
+  data_flow: '数据流向',
+}
+
+/**
+ * 盲区清单的硬门槛：五个维度都要给出够具体的结论，空一个或写一句空话就一票否决。
+ *
+ * 这一条排在 override 前面，是刻意的：用户说「就按这个做」放开的是
+ * 「把握够不够」，不是「盲区有没有问」。两件事混在一起，override 就成了
+ * 绕过一切的万能钥匙，这正是要堵的漏洞。
+ */
+function assertNoEmptyBlindspots(blindspots) {
+  const record = blindspots !== null && typeof blindspots === 'object' && !Array.isArray(blindspots)
+    ? blindspots
+    : {}
+  const empty = []
+  const vague = []
+  for (const key of DIMENSION_KEYS) {
+    const value = record[key]
+    const line = typeof value === 'string' ? value.trim() : ''
+    if (line === '') {
+      empty.push(key)
+      continue
+    }
+    // 「已确认」「OK」这类凑数的结论，去掉标点后不够长，也算没写。
+    if (line.replace(/[\s\p{P}]/gu, '').length < MIN_CONCLUSION_LENGTH) vague.push(key)
+  }
+  if (empty.length > 0 || vague.length > 0) {
+    const parts = []
+    if (empty.length > 0) parts.push(`还没结论：${empty.map(key => BLINDSPOT_LABELS[key]).join('、')}`)
+    if (vague.length > 0) parts.push(`写得太笼统，要说具体：${vague.map(key => BLINDSPOT_LABELS[key]).join('、')}`)
+    throw new Error(
+      [
+        `盲区清单没过门控——${parts.join('；')}`,
+        '',
+        '下一步只有两条路：',
+        '· 用 ask_user_question 一个一个问掉，问一个填一条，每条写成一句真结论；',
+        '· 确实问不出来、且做错也能承受的，写进 assumptions 并写清验收时怎么核。',
+        'override 只管「把握够不够」，管不了「盲区有没有问」——这两件事分开判。',
+      ].join('\n'),
+    )
+  }
+}
+
+/** Reject an intent that has not converged, with a message that says what to do. */
+function assertIntentConverged(confirmation) {
+  if (confirmation === undefined || confirmation === null) {
+    throw new Error(
+      '还没问过用户就想开跑。先问清意图：用 ask_user_question 一次问一个问题，'
+      + `问到有把握为止（至少问到 ${INTENT_CONFIDENCE_FLOOR} 分信心），`
+      + '再把 intentConfidence、questionsAsked、assumptions 传给 project_run。',
+    )
+  }
+
+  // 一票否决：五个盲区必须先全有结论，override 也放不过去。
+  assertNoEmptyBlindspots(confirmation.blindspots)
+  // 存一份，两个 return 分支都要带出去（写进 Requirement.md 供质检核）。
+  const blindspots = confirmation.blindspots
+
+  const confidence = confirmation.confidence
+  if (confidence === undefined || confidence === null) {
+    throw new Error(
+      '还没有 intentConfidence：说明第 1 段还没走。先问清意图——用 ask_user_question '
+      + `一次只问一个问题，问到有把握为止（至少 ${INTENT_CONFIDENCE_FLOOR} 分），`
+      + '再带上 intentConfidence、questionsAsked、assumptions 调 project_run。',
+    )
+  }
+  if (typeof confidence !== 'number' || !Number.isFinite(confidence)) {
+    throw new Error('intentConfidence 要一个 0-100 的数字：你现在对用户真实意图的把握有多大。')
+  }
+
+  // The user's explicit go-ahead outranks the confidence score: when they say
+  // "stop asking, build it", the honest reading is 100, not the caller's guess.
+  // Checked before the floor so an override can never be blocked by it —
+  // but it does NOT outrank the blindspot check above: an override releases
+  // "am I sure enough", never "did I actually ask".
+  const overridden = confirmation.overridden === true
+  if (overridden) {
+    const reason = typeof confirmation.overrideReason === 'string' ? confirmation.overrideReason.trim() : ''
+    if (reason === '') {
+      throw new Error('用了 override 就要在 overrideReason 里写清用户是怎么说的，比如「用户说就按这个做」。')
+    }
+    return {
+      confidence,
+      questionsAsked: typeof confirmation.questionsAsked === 'number' ? confirmation.questionsAsked : 0,
+      assumptions: Array.isArray(confirmation.assumptions)
+        ? confirmation.assumptions.filter(line => typeof line === 'string' && line.trim() !== '')
+        : [],
+      blindspots,
+      overridden: true,
+      overrideReason: reason,
+    }
+  }
+
+  if (confidence < INTENT_CONFIDENCE_FLOOR) {
+    throw new Error(
+      `intentConfidence 只有 ${confidence}，没到 ${INTENT_CONFIDENCE_FLOOR}。`
+      + '继续问，别接着往下跑——规划段拿到的意图越含糊，实施段跑偏得越远，返工也救不回来。'
+      + '把还差的那几点问清楚，或者让用户明确说「就按这个做，别再问了」再用 override 放行。',
+    )
+  }
+
+  const asked = confirmation.questionsAsked
+  if (typeof asked !== 'number' || !Number.isInteger(asked) || asked < 1) {
+    throw new Error(
+      'questionsAsked 至少要是 1：一条都没问过就宣称有把握，通常是把猜测当成了事实。'
+      + '真的一问都不用问（用户已经把要求写成了清单），把用户原话说清楚再传 1。',
+    )
+  }
+
+  return {
+    confidence,
+    questionsAsked: asked,
+    assumptions: Array.isArray(confirmation.assumptions)
+      ? confirmation.assumptions.filter(line => typeof line === 'string' && line.trim() !== '')
+      : [],
+    blindspots,
+    overridden: false,
+    overrideReason: '',
+  }
 }
 
 function stateDir(cwd, project) {
@@ -161,6 +640,222 @@ function nowIso() {
   return new Date().toISOString()
 }
 
+/**
+ * 原子写：先写同目录临时文件，再 rename 覆盖。
+ *
+ * state.json 和 run.lock 都是「读到一半」就会误判的东西——半截 JSON 会被当成
+ * 损坏，半截锁会被当成别人的锁。进程在 writeFile 中间被杀是真实会发生的，
+ * rename 是原子的，这样最坏也只是丢掉这次更新，不会留下一个坏文件让人来修。
+ */
+async function writeFileAtomic(path, text) {
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`
+  await writeFile(tmp, text, 'utf8')
+  try {
+    await rename(tmp, path)
+  } catch (error) {
+    // Windows 上目标被别的句柄占着时 rename 会失败；退回到直接覆盖，
+    // 总比这次更新整个丢掉好。
+    await writeFile(path, text, 'utf8')
+    await rm(tmp, { force: true }).catch(() => {})
+    throw error
+  }
+}
+
+/**
+ * 把「各阶现在用什么模型」写到 `.project-flow/panel.json`。
+ *
+ * 状态栏要显示模型下拉，但它只读文件、不调命令（调命令会往会话日志里写一行）。
+ * 没有项目的时候 state.json 还不存在，下拉就没数据可显示——所以单独落一份小的，
+ * 谁改配置谁更新它。
+ */
+async function writePanelFile(cwd, settings) {
+  // 只在工作流目录里落这份：否则在普通目录改一下模型，状态栏就会在那边点亮，
+  // 而那个目录其实不接受工作模式。
+  if (!insideFlow(cwd, settings)) return undefined
+  const route = (llmProvider, model) => (model === '' ? '继承主对话' : `${llmProvider}/${model}`)
+  const payload = {
+    routes: {
+      intent: settings.intentModel === '' ? '主对话当前模型' : settings.intentModel,
+      plan: route(settings.planProvider === '' ? '默认路由' : settings.planProvider, settings.planModel),
+      build: route(settings.buildProvider === '' ? '默认路由' : settings.buildProvider, settings.buildModel),
+      check: route(settings.checkProvider === '' ? '默认路由' : settings.checkProvider, settings.checkModel),
+    },
+    maxRework: settings.maxRework,
+    concurrency: settings.maxConcurrentProjects,
+    updatedAt: nowIso(),
+  }
+  try {
+    await mkdir(join(cwd, '.project-flow'), { recursive: true })
+    await writeFileAtomic(join(cwd, '.project-flow', 'panel.json'), `${JSON.stringify(payload, null, 2)}\n`)
+  } catch {
+    // 写不进去只影响状态栏显示，不该拖累正在跑的东西
+  }
+  return payload
+}
+
+/** 工作模式只在叫这个名字的目录里开（只在 strict 模式下才管）。 */
+const FLOW_DIR_NAME = '工作流'
+
+/**
+ * 门控模式。
+ *
+ * `strict`（默认）：工作模式只在「工作流」目录里开。这是产品的核心边界，不动。
+ * `off`：不拦，任何目录都能开（给明确表示不想要这道门的人）。
+ *
+ * 和早期版本唯一的区别：**不再要求用户自己去建那个目录**。
+ * 第一次在普通目录开工时，插件自己把「工作流」建出来，然后到里面干活——
+ * 边界还在，但那一步手工操作没了。
+ */
+const FLOW_GATE_MODES = ['strict', 'off']
+
+function flowModeOf(settings) {
+  const raw = typeof settings?.flowGate === 'string' ? settings.flowGate.trim().toLowerCase() : ''
+  return FLOW_GATE_MODES.includes(raw) ? raw : 'strict'
+}
+
+/**
+ * 工作模式的地盘在哪（只有 strict 模式用它算「应该在的目录」）。
+ *
+ * `flowRoot` 配了绝对路径就只认那个路径及其子目录；没配就认 cwd 里
+ * 名为「工作流」的那一段（cwd 本身叫工作流，或者在某个 …/工作流/ 之下）。
+ */
+function flowRootOf(cwd, settings) {
+  const configured = typeof settings.flowRoot === 'string' ? settings.flowRoot.trim() : ''
+  if (configured !== '' && isAbsolute(configured)) return resolve(configured)
+  return join(resolve(cwd), configured === '' ? FLOW_DIR_NAME : configured)
+}
+
+/**
+ * flowRoot 是不是被人明确写成绝对路径了。
+ *
+ * 这代表一句表态：「只在这个目录下用」。这种时候插件不该替他挑地方——
+ * 更不能把活挪到配置根的上一层去（那会在用户工程目录旁边另起一个
+ * .project-flow，项目就散了）。配了就不动，没配才替他建。
+ */
+function flowRootConfigured(settings) {
+  const configured = typeof settings.flowRoot === 'string' ? settings.flowRoot.trim() : ''
+  return configured !== '' && isAbsolute(configured)
+}
+
+/**
+ * 「该去哪个目录」——比 flowRootOf 更准的那一个。
+ *
+ * 用户把 flowRoot 配成 D:\新建文件夹 (4)，但真正的流程数据在它下面的
+ * 「工作流」子目录里（项目全在那儿）。只报 D:\新建文件夹 (4) 会让人
+ * 在错误的层级开工作区，然后发现自己看不到任何项目。
+ *
+ * 所以：配置根下面如果真有一个「工作流」且里面已经有 .project-flow，
+ * 就指到那一层；否则才用配置根本身。
+ */
+function flowRootTargetOf(cwd, settings) {
+  const root = flowRootOf(cwd, settings)
+  try {
+    const nested = join(root, FLOW_DIR_NAME)
+    if (existsSync(join(nested, '.project-flow'))) return nested
+  } catch {
+    // 读不到就算了，退回配置根
+  }
+  return root
+}
+
+/**
+ * 这个目录能不能开工作模式。
+ *
+ * 默认能。只有两种情况会说不：
+ * 1. flowRoot 配了绝对路径 —— 这是明确表态「只在这个子树里用」，那就守它
+ * 2. flowGate=strict —— 用户主动要那道边界
+ */
+function insideFlow(cwd, settings) {
+  const configured = typeof settings.flowRoot === 'string' ? settings.flowRoot.trim() : ''
+  const here = resolve(cwd)
+  // 配了绝对路径：就是那个目录的子树，别处一律不算。这条不看 flowGate，
+  // 因为配了绝对路径本身就是比开关更强的表态。
+  if (configured !== '' && isAbsolute(configured)) {
+    const root = resolve(configured)
+    const rel = relative(root, here)
+    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+  }
+  if (flowModeOf(settings) !== 'strict') return true
+  // strict：认路径里有没有这一段。
+  // cwd 本身叫这个名字（把工作流目录直接当工作区开），或者它在某个同名目录下面。
+  const name = (configured === '' ? FLOW_DIR_NAME : configured).replace(/[\\/]+$/u, '')
+  return here.split(/[\\/]/u).includes(name)
+}
+
+/** 被拦住时给的那段话。只在 strict 模式下会出现。 */
+function flowGateMessage(cwd, settings) {
+  const target = flowRootTargetOf(cwd, settings)
+  const configured = flowRootConfigured(settings)
+  return [
+    `这个目录不是工作流目录，工作模式只在「${FLOW_DIR_NAME}」里开。`,
+    `应该在：${target}`,
+    configured
+      ? '（位置来自配置项 flowRoot。）'
+      : `（flowGate=strict，只认当前工作区下的「${FLOW_DIR_NAME}」目录。）`,
+    '',
+    configured
+      ? '把工作区切到上面那个目录再开。配置里写死了绝对路径，插件不会替你在别处另起一个。'
+      : '不用你自己建：第一次开工时插件会把这个目录建出来，然后到里面干活。',
+    '确实不想要这道边界：/flow-set 门控 off。',
+  ].join('\n')
+}
+
+/**
+ * 要开工了，先保证工作流目录在。
+ *
+ * 这是这一版唯一的改动点。以前的做法是：不在工作流目录里就拒绝，让人自己去建、自己切过去。
+ * 现在改成：不在就替他把目录建出来，然后把这次的工作目录指过去。
+ * 边界一点没松——活还是在「工作流」里干——但手工那一步没了。
+ *
+ * @returns {{ root: string, created: boolean, moved: boolean }}
+ *   root 这次该用的工作目录；created 表示这次新建了目录；moved 表示 base 从 cwd 换成了 root
+ */
+async function ensureFlowRoot(cwd, settings) {
+  if (insideFlow(cwd, settings)) {
+    return { root: cwd, created: false, moved: false }
+  }
+  const root = flowRootOf(cwd, settings)
+  let created = false
+  try {
+    await mkdir(root, { recursive: true })
+    created = true
+  } catch {
+    // 建不出来（权限、只读盘）就退回原目录，让调用方按老规矩拒绝并说清
+    return { root: cwd, created: false, moved: false }
+  }
+  return { root, created: true, moved: true }
+}
+
+/** 上次在这个工作流目录里确认过的盲区与假设，放在工作流根下的一个文件里。 */
+const CONTEXT_FILE = 'context.json'
+
+async function readRememberedContext(cwd) {
+  try {
+    const parsed = JSON.parse(await readFile(join(cwd, '.project-flow', CONTEXT_FILE), 'utf8'))
+    if (parsed === null || typeof parsed !== 'object') return undefined
+    return parsed
+  } catch {
+    return undefined
+  }
+}
+
+async function writeRememberedContext(cwd, payload) {
+  try {
+    await mkdir(join(cwd, '.project-flow'), { recursive: true })
+    const next = {
+      project: payload.project,
+      intent: typeof payload.intent === 'string' ? payload.intent.slice(0, 500) : '',
+      blindspots: payload.blindspots ?? {},
+      assumptions: Array.isArray(payload.assumptions) ? payload.assumptions : [],
+      savedAt: nowIso(),
+    }
+    await writeFileAtomic(join(cwd, '.project-flow', CONTEXT_FILE), `${JSON.stringify(next, null, 2)}\n`)
+    return next
+  } catch {
+    return undefined
+  }
+}
+
 async function writeState(cwd, project, patch) {
   const dir = stateDir(cwd, project)
   await mkdir(dir, { recursive: true })
@@ -172,7 +867,7 @@ async function writeState(cwd, project, patch) {
     previous = {}
   }
   const next = { ...previous, ...patch, project, updatedAt: nowIso() }
-  await writeFile(file, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+  await writeFileAtomic(file, `${JSON.stringify(next, null, 2)}\n`)
   return next
 }
 
@@ -190,6 +885,16 @@ async function saveArtifact(cwd, project, fileName, content) {
   await writeFile(join(dir, fileName), `${content}\n`, 'utf8')
 }
 
+/**
+ * 追加写。Execution_Log.md 用这个：返工几轮就有几条记录，
+ * 覆盖掉的话上一轮做过什么就查不到了。
+ */
+async function appendArtifact(cwd, project, fileName, content) {
+  const dir = stateDir(cwd, project)
+  await mkdir(dir, { recursive: true })
+  await appendFile(join(dir, fileName), `${content}\n`, 'utf8')
+}
+
 /** Concatenate the text blocks of a settled child result. */
 function textOf(output) {
   if (!Array.isArray(output)) return ''
@@ -201,25 +906,87 @@ function textOf(output) {
 }
 
 /** Pull the last fenced JSON block, or parse the whole text as JSON. */
-function parseJsonBlock(text) {
+/**
+ * Pull the JSON verdict out of a stage's reply.
+ *
+ * Taking the last fenced block is wrong: a stage often appends an example or a
+ * second snippet after the real answer, and the verdict then reads as
+ * `undefined` — which silently turned a passing self-check into a stop. Blocks
+ * are therefore preferred by their contract fields (`pass` for the checker,
+ * `buildTicket` for the planner, `summary` for the builder) and the last
+ * matching one wins, so a stage may still think out loud before answering.
+ */
+function parseJsonBlock(text, marker) {
   const fence = /```json\s*([\s\S]*?)```/gi
-  let last
+  const blocks = []
   let match
-  while ((match = fence.exec(text)) !== null) last = match[1]
-  const candidate = (last ?? text).trim()
-  if (candidate === '') return undefined
-  try {
-    return JSON.parse(candidate)
-  } catch {
-    const start = candidate.indexOf('{')
-    const end = candidate.lastIndexOf('}')
-    if (start === -1 || end === -1 || end <= start) return undefined
+  while ((match = fence.exec(text)) !== null) blocks.push(match[1].trim())
+
+  const parse = raw => {
+    if (raw === '') return undefined
     try {
-      return JSON.parse(candidate.slice(start, end + 1))
+      return JSON.parse(raw)
     } catch {
-      return undefined
+      const start = raw.indexOf('{')
+      const end = raw.lastIndexOf('}')
+      if (start === -1 || end === -1 || end <= start) return undefined
+      try {
+        return JSON.parse(raw.slice(start, end + 1))
+      } catch {
+        return undefined
+      }
     }
   }
+
+  if (blocks.length > 0) {
+    if (marker !== undefined) {
+      for (let index = blocks.length - 1; index >= 0; index -= 1) {
+        const parsed = parse(blocks[index])
+        if (parsed !== null && typeof parsed === 'object' && marker in parsed) return parsed
+      }
+    }
+    for (let index = blocks.length - 1; index >= 0; index -= 1) {
+      const parsed = parse(blocks[index])
+      if (parsed !== undefined) return parsed
+    }
+  }
+  return parse((blocks.at(-1) ?? text).trim())
+}
+
+/**
+ * Resolve the subagents service even after this plugin's own fiber is gone.
+ *
+ * A DSH reload (profile edit, hot patch, plugin toggle) disposes the plugin fiber
+ * while a stage loop is still awaiting its child. That loop keeps the `ctx` it
+ * captured, so `ctx.subagents` then throws
+ * `cannot get required service "subagents" in inactive context` — every retry
+ * hits the same dead context, all attempts fail in seconds, and the whole
+ * pipeline stops with the work half done.
+ *
+ * The root context outlives a plugin reload and resolves services without the
+ * inject check, so it is the fallback that lets a running stage survive the
+ * reload. Resolved on every attempt, so the retry right after a reload heals
+ * itself instead of dying three times on the same dead reference.
+ *
+ * @param ctx - the context captured by `apply`, possibly already disposed.
+ * @returns a live subagents service.
+ * @throws when neither the plugin fiber nor the root context can resolve it.
+ */
+export function subagentsOf(ctx) {
+  const usable = candidate => (candidate?.startActivation === undefined ? undefined : candidate)
+  try {
+    const own = usable(ctx?.subagents)
+    if (own !== undefined) return own
+  } catch {
+    // The plugin fiber was disposed by a reload; fall through to the root.
+  }
+  try {
+    const viaRoot = usable(ctx?.root?.subagents)
+    if (viaRoot !== undefined) return viaRoot
+  } catch {
+    // The root cannot resolve it either; report that below.
+  }
+  throw new Error('subagents 服务不可用：宿主已重载或会话已结束，请用 project_resume 从断点接着跑')
 }
 
 /**
@@ -233,55 +1000,175 @@ function parseJsonBlock(text) {
  */
 async function runStage(ctx, options) {
   const {
-    provider, model, label, prompt, parent, signal, cwd,
-    retries = 0, retryDelayMs = 0, timeoutMs = 0, onAttempt,
+    provider, llmProvider = '', model, label, prompt, promptParts, parent, signal, cwd,
+    retries = 0, retryDelayMs = 0, timeoutMs = 0, onAttempt, onFail, onHeartbeat, onBegin,
   } = options
   const notes = []
 
+  // 先把「这一阶是谁在跑」告诉守护器：它据此切静默窗口、记模型费率。
+  // 放在最前面而不是放进 attemptOnce，因为重试时阶段和模型都没变，
+  // 每试一次都报一遍只会把账单切碎。
+  try {
+    onBegin?.()
+  } catch {
+    // 记账失败不能让这一阶跑不起来
+  }
+
+  // prompt 可以是纯文本，也可以是一组内容块（文本 + 图片）。
+  // 质检要真的看见渲染结果，光靠文字描述评的不是那个东西。
+  const content = Array.isArray(promptParts) && promptParts.length > 0
+    ? promptParts
+    : [{ type: 'text', text: prompt }]
+
   const attemptOnce = async () => {
     const deadline = stageDeadline(signal, timeoutMs)
-    const start = async route => ctx.subagents.startActivation({
+    const start = async route => subagentsOf(ctx).startActivation({
       provider: route.provider,
       label,
-      prompt: [{ type: 'text', text: prompt }],
+      prompt: content,
       parent,
       signal: deadline.signal,
       delivery: 'caller',
       ...(cwd === undefined ? {} : { cwd }),
-      ...(route.model === '' ? {} : { agentOptions: { model: route.model } }),
+      // 这里要传两样东西，少一样就选不中：
+      //   provider —— LLM 路由（workbuddy / qwen-token-plan / deepseek-official…）
+      //   model    —— 该路由下的模型名
+      // 只传 model 的话，DSH 会拿父路由去找这个名字；workbuddy 的模型就永远
+      // 报「has no configured model」，明明 `llm.listModels('workbuddy')` 里列得好好的。
+      // 模型留空仍表示不覆盖父路由（继承主对话）。
+      ...(() => {
+        const agentOptions = {
+          ...(route.llmProvider === undefined || route.llmProvider === '' ? {} : { provider: route.llmProvider }),
+          ...(route.model === '' ? {} : { model: route.model }),
+        }
+        return Object.keys(agentOptions).length === 0 ? {} : { agentOptions }
+      })(),
     })
 
-    let routeNote = ''
-    try {
-      let activation
+    /**
+     * 把子会话的内部动静接到守护器上。
+     *
+     * 缺陷背景：以前只有「每阶结束」才 beat 一次心跳，一阶跑一小时，
+     * 中间那一个小时在活性探针眼里跟挂死没区别。实测踩过——实施子会话一直在
+     * 吐 token、一直在写渲染图（260k token / 114 步），却被连续 900 秒无心跳
+     * 判成 FAULT_SILENT_HANG 掐掉。
+     *
+     * 接入点选在子会话自己的 session/event 上：那是它每出一步都会响的地方，
+     * 文本增量、工具调用、工具结果都算。真正的静默是「连一个事件都不再有了」，
+     * 这一点只有接到会话流上才看得出来。
+     *
+     * 非本地的 activation（外部后端）没有 session 可接，静默窗口还是老规矩
+     * 按「每阶结束」算——那种情况下人也确实没别的信号可看。
+     */
+    const attachHeartbeat = activation => {
+      if (onHeartbeat === undefined) return () => {}
+      const child = activation?.kind === 'local' ? activation.handle?.agent : undefined
+      if (child?.ctx?.on === undefined) return () => {}
+      const session = child.session
+      let off
       try {
-        activation = await start({ provider, model })
-      } catch (error) {
-        // A route the profile does not authorize must degrade to the parent route
-        // instead of killing the whole pipeline: the work matters more than the model.
-        if (model === '') throw error
-        activation = await start({ provider, model: '' })
-        routeNote = `${label}：指定的模型 ${model} 不可用（${messageOf(error).slice(0, 160)}），已回退到当前模型`
+        off = child.ctx.on('session/event', eventSession => {
+          // 只认这个孩子自己的事件：ctx.on 挂在整个 agent 的上下文上，
+          // 不判归属的话，旁边随便谁动一下都会把心跳顶起来。
+          if (eventSession !== undefined && eventSession !== session) return
+          onHeartbeat()
+        })
+      } catch {
+        return () => {}
       }
+      return () => {
+        try {
+          off?.()
+        } catch {
+          // 摘监听失败不能影响主流程收尾
+        }
+      }
+    }
 
+    /**
+     * 等一个已经起来的 activation 结束，并且无论成败都收掉它。
+     * 单独抽出来是因为下面可能连着起两次（回退），收尾逻辑不能抄两遍。
+     */
+    const settle = async activation => {
+      const detach = attachHeartbeat(activation)
       let result
       try {
         result = await activation.result
       } finally {
+        detach()
         try {
           await activation.dispose()
         } catch {
           // teardown failure does not change the captured result
         }
       }
-      const stopReason = deadline.timedOut() ? 'timeout' : result.stopReason
+      const timedOut = deadline.timedOut()
+      // diagnostic 有时候是空的：不同 stopReason 下 DSH 把原因放在
+      // result.error / result.reason 里。只读 diagnostic 会得到一句
+      // 「直接报错退出，没给原因」，等于什么都没说。
+      const reason = result.diagnostic
+        ?? (typeof result.error === 'string' ? result.error : result.error?.message)
+        ?? (typeof result.reason === 'string' ? result.reason : undefined)
       return {
-        ok: result.stopReason === 'completed' && !deadline.timedOut(),
-        stopReason,
-        diagnostic: deadline.timedOut()
+        stopReason: timedOut ? 'timeout' : result.stopReason,
+        diagnostic: timedOut
           ? `${label}：超过 ${Math.round(timeoutMs / 1000)} 秒仍未结束，已取消`
-          : result.diagnostic,
+          : reason,
         text: textOf(result.output),
+      }
+    }
+
+    // 依次试几条路由：配置里写的 → 继承主对话 → DSH 内置 spawn。
+    // 这层兜底是为了让「模型名写错」或「换了 subagent 后端」不至于把整条流水掐死。
+    const routes = [{ provider, llmProvider, model }]
+    if (model !== '' || llmProvider !== '') routes.push({ provider, llmProvider: '', model: '' })
+    if (provider !== 'spawn') routes.push({ provider: 'spawn', llmProvider, model })
+
+    let routeNote = ''
+    try {
+      let activation
+      let used = routes[0]
+      let firstError
+      for (const route of routes) {
+        try {
+          activation = await start(route)
+          used = route
+          break
+        } catch (error) {
+          firstError ??= error
+        }
+      }
+      if (activation === undefined) throw firstError ?? new Error('所有路由都起不来')
+      const describe = route => route.model === ''
+        ? '主对话模型'
+        : `${route.llmProvider === '' ? route.provider : route.llmProvider}/${route.model}`
+      if (used !== routes[0]) {
+        routeNote = `${label}：${describe(routes[0])} 起不来`
+          + `（${messageOf(firstError).slice(0, 160)}），已改走 ${describe(used)}`
+      }
+
+      let outcome = await settle(activation)
+
+      // 模型能起来、但一起来就报错且一个字都没吐——多半是这个 profile 里
+      // 压根没有这个模型。改走主对话模型再试一次，总比让人对着一个光秃秃的
+      // error 猜半天强。只有确实没产出文本才回退，真跑崩的那种不回退。
+      if (outcome.stopReason === 'error' && used.model !== '' && outcome.text.trim() === '') {
+        try {
+          const fallback = await settle(await start({ provider: used.provider, llmProvider: '', model: '' }))
+          if (fallback.stopReason === 'completed') {
+            routeNote = `${label}：模型 ${used.model} 一起来就报错，已改走主对话模型`
+            outcome = fallback
+          }
+        } catch {
+          // 回退也起不来就维持原先的失败，不掩盖
+        }
+      }
+
+      return {
+        ok: outcome.stopReason === 'completed',
+        stopReason: outcome.stopReason,
+        diagnostic: outcome.diagnostic,
+        text: outcome.text,
         routeNote,
       }
     } catch (error) {
@@ -306,6 +1193,11 @@ async function runStage(ctx, options) {
     if (outcome.ok) {
       return { ...outcome, routeNote: notes.join('；') }
     }
+    // 没成的话把这次的原因交出去。
+    // 不记的话日志里就只剩「第 N 次尝试」，用户只能看着它一次次重跑，
+    // 完全不知道在等什么——实测过：跑了一小时，日志里三行「第 2/3 次尝试」，
+    // 每个字都对，就是没有一个是原因。
+    onFail?.(attempt, outcome)
     // A caller-side abort is the user stopping the run: never retry it.
     if (signal?.aborted === true) {
       return { ...outcome, routeNote: notes.join('；'), diagnostic: outcome.diagnostic ?? '已被取消' }
@@ -346,6 +1238,21 @@ const LOG_ROTATE_BYTES = 512 * 1024
 function messageOf(error) {
   if (error instanceof Error) return error.message
   return String(error)
+}
+
+/**
+ * 子会话直接抛 error、又没带 diagnostic 时，补一句能照着查的话。
+ *
+ * 最常见的成因是这一阶指定的模型在这个 profile 里不存在或被禁用：那种情况下
+ * 子会话连一句错误都吐不出来，只剩一个 'error' 落进 state.json 和 run.log，
+ * 人看了完全无从下手——实测踩过一次，日志里三行「实施失败：error」，没有任何线索。
+ */
+function diagnoseEmptyError(stopReason, diagnostic) {
+  if (typeof diagnostic === 'string' && diagnostic.trim() !== '') return diagnostic
+  if (diagnostic !== undefined && diagnostic !== null && diagnostic !== '') return diagnostic
+  if (stopReason !== 'error') return diagnostic
+  return '子会话直接报错退出，没给原因。多半是这一阶指定的模型在这个 profile 里不存在或被禁用：'
+    + '先看 project_models 当前路由，再用 project_set_model 或 /flow-set 换成列表里真有的模型'
 }
 
 function sleep(ms, signal) {
@@ -459,12 +1366,12 @@ async function acquireLock(cwd, project, settings) {
       // if it cannot be moved, the write below still claims it
     }
   }
-  await writeFile(file, `${JSON.stringify({
+  await writeFileAtomic(file, `${JSON.stringify({
     pid: process.pid,
     project,
     startedAt: nowIso(),
     heartbeatAt: nowIso(),
-  }, null, 2)}\n`, 'utf8')
+  }, null, 2)}\n`)
   return { ok: true, file }
 }
 
@@ -501,19 +1408,16 @@ async function repairState(cwd, project) {
   } catch {
     return undefined
   }
-  const builds = files.filter(name => /^03-build-\d+\.md$/u.test(name)).length
-  const corrections = files.filter(name => /^03-correction-\d+\.md$/u.test(name)).length
-  const checks = files.filter(name => /^04-check-\d+\.md$/u.test(name)).length
-  if (!files.includes('01-intent.md') && builds === 0) return undefined
+  const logExists = files.includes(ARTIFACT.log)
+  const qaExists = files.includes(ARTIFACT.qa)
+  if (!files.includes(ARTIFACT.requirement) && !logExists) return undefined
   let stage = 1
-  if (files.includes('02-plan.md')) stage = 2
-  if (builds > 0) stage = 3
-  if (checks > 0) stage = 4
-  if (files.includes('05-report.md')) stage = 5
+  if (files.includes(ARTIFACT.plan)) stage = 2
+  if (logExists) stage = 3
+  if (qaExists) stage = 4
 
-  // The intent and the requirement list are the only things a resume cannot
-  // re-derive, so rebuild them from 01-intent.md instead of losing them.
-  const intentArtifact = await readArtifact(cwd, project, '01-intent.md')
+  // 意图和要求是 resume 唯一没法重新推导的东西，从 Requirement.md 里捞回来。
+  const intentArtifact = await readArtifact(cwd, project, ARTIFACT.requirement)
   const intent = withoutHeading(extractSection(intentArtifact, '## 用户要求', true))
   const requirementBlock = extractSection(intentArtifact, '## 用户要求')
   const requirements = requirementBlock
@@ -528,10 +1432,13 @@ async function repairState(cwd, project) {
       // keep going even when the broken file cannot be moved
     }
   }
+  // 返工次数从 Execution_Log.md 的轮次标记数出来
+  const logText = await readArtifact(cwd, project, ARTIFACT.log) ?? ''
+  const rounds = (logText.match(/## 实施 R\d+/gu) ?? []).length
   return writeState(cwd, project, {
     stage,
     status: 'rebuilt-from-artifacts',
-    rework: Math.max(corrections, builds > 0 ? builds - 1 : 0),
+    rework: Math.max(0, rounds - 1),
     ...(intent === '' ? {} : { intent }),
     ...(requirements.length === 0 ? {} : { requirements }),
     rebuiltAt: nowIso(),
@@ -573,6 +1480,14 @@ async function sweep(cwd, settings, projectFilter, mutate = true) {
     }
     const state = await readState(cwd, project)
     if (state === undefined) {
+      // A brand-new project has no state.json yet: `project_run` creates the
+      // lock first and writes state only once the pipeline starts, so reporting
+      // "corrupt" here would fire on every first run and send the user chasing
+      // a problem that does not exist. Only a project with prior artifacts can
+      // be genuinely broken.
+      const artifacts = await readdir(stateDir(cwd, project)).catch(() => [])
+      const hasPriorRun = artifacts.includes(ARTIFACT.requirement) || artifacts.includes(ARTIFACT.plan)
+      if (!hasPriorRun) continue
       actions.push(`${project}：state.json 缺失或损坏`)
       if (mutate) {
         const repaired = await repairState(cwd, project)
@@ -597,6 +1512,119 @@ async function sweep(cwd, settings, projectFilter, mutate = true) {
   return actions
 }
 
+/**
+ * 证据包用的单价：从价目表里取所有模型里最贵的一档。
+ * 空表或写坏了就用内置兜底价——宁可估高，别估低了让人以为很便宜。
+ *
+ * 注意它和 estimateCost 的分工：这个只给「不知道是哪个模型」时用；
+ * 知道模型名的时候要用 resolvePriceTable 里的那一档，
+ * 否则实施段（flash，$0.14/$0.28）会被按最贵的 kimi 价算，虚高四倍。
+ */
+function priceOf(settings) {
+  return worstPrice(resolvePriceTable(settings.priceTable))
+}
+
+/**
+ * 各阶的 token 用量基线（单位：token）。
+ *
+ * 这些数字来自实测：wugan-30s-videos 那一轮实施段 114 步、260k 输出 token，
+ * 加上每步都要重发的上下文，输入侧落在 400k 量级。规划只读需求书、写一份
+ * 任务书，量小得多；质检要通读三份产物再逐条核，输入大、输出小。
+ *
+ * 刻意写死在代码里而不是配置里：它是「基线」，用户要的是开工前心里有个数，
+ * 不是精确账单。真要按自己的活调，返工次数那一条才是杠杆。
+ */
+const STAGE_TOKEN_BASELINE = {
+  2: { input: 60000, output: 12000, label: '规划' },
+  3: { input: 400000, output: 150000, label: '实施' },
+  4: { input: 220000, output: 30000, label: '质检' },
+}
+
+/**
+ * 开工前估算这个项目大概要花多少人民币。
+ *
+ * 用户反复提过这个要求：「执行任务前需要估算整个流程要消耗多少人民币」。
+ * 以前只有跑完的证据包里才有钱数，等于事后才知道——预算没法控。
+ *
+ * 口径：
+ *   - 每阶用自己的模型单价（配置里真填了哪个就用哪个；没填表示继承主对话，
+ *     继承时按最贵的一档估，宁高不低）；
+ *   - 基线**不含返工**：先把「一次过」的账算清楚，返工另给一行「每轮多花多少」，
+ *     由人自己判断要不要留余量。把返工预埋进基线会让数字虚高，看着像这活很贵；
+ *   - 需求书本身要进规划段输入，一条要求约 400 token。
+ *
+ * @returns {{ byStage: object[], usd: number, cny: number, perRework: object, note: string }}
+ */
+export function estimateCost(settings, { requirements = 0, models } = {}) {
+  const rate = Number.isFinite(settings.cnyRate) && settings.cnyRate > 0 ? settings.cnyRate : 7.2
+  // 价目表要把「本机实际能选的模型」都包含进来：用户换任何模型都得有数。
+  // models 显式传就用它，否则用启动时探测到的那份缓存。
+  const effectiveModels = Array.isArray(models) ? models : detectedModelIds
+  const overrides = parseOverrideTable(settings.priceTable)
+  const priceFor = model => priceForModel(model, overrides)
+  // 没指定模型（继承主对话）时按最贵估：不知道主对话用的是哪一个。
+  const unknownModelPrice = worstPrice(resolvePriceTable(settings.priceTable, effectiveModels))
+
+  const route = (provider, model) => {
+    if (model === '') return { model: '（继承主对话）', price: unknownModelPrice, confidence: 'fallback' }
+    const priced = priceFor(model)
+    return { model, price: { input: priced.input, output: priced.output }, confidence: priced.confidence }
+  }
+
+  const stages = [
+    { no: 2, ...STAGE_TOKEN_BASELINE[2], ...route(settings.planProvider, settings.planModel) },
+    { no: 3, ...STAGE_TOKEN_BASELINE[3], ...route(settings.buildProvider, settings.buildModel) },
+    { no: 4, ...STAGE_TOKEN_BASELINE[4], ...route(settings.checkProvider, settings.checkModel) },
+  ]
+
+  // 需求书本身要进规划段的输入：按用户列了几条要求加。
+  stages[0].input += Math.max(0, Number(requirements) || 0) * 400
+
+  const rows = stages.map(stage => {
+    const usd = (stage.input / 1e6) * stage.price.input + (stage.output / 1e6) * stage.price.output
+    return {
+      no: stage.no,
+      label: stage.label,
+      model: stage.model,
+      confidence: stage.confidence,
+      priceInput: stage.price.input,
+      priceOutput: stage.price.output,
+      inputTokens: stage.input,
+      outputTokens: stage.output,
+      usd: Number(usd.toFixed(6)),
+      cny: Number((usd * rate).toFixed(4)),
+    }
+  })
+
+  const usd = rows.reduce((sum, row) => sum + row.usd, 0)
+
+  // 返工一轮 = 实施 + 质检再跑一遍。单独给出来，不预埋进基线。
+  const build = rows.find(row => row.no === 3)
+  const check = rows.find(row => row.no === 4)
+  const reworkUsd = build.usd + check.usd
+
+  return {
+    byStage: rows,
+    usd: Number(usd.toFixed(6)),
+    cny: Number((usd * rate).toFixed(4)),
+    perRework: {
+      usd: Number(reworkUsd.toFixed(6)),
+      cny: Number((reworkUsd * rate).toFixed(4)),
+    },
+    note: '按各阶模型的单价分别估，不是拿最贵单价套所有 token。基线不含返工；实际以 state.json 里的 cost 为准。',
+  }
+}
+
+/** 所有轮次实施报过或快照比对出来的文件并集，快照不可用时拿它兜底。 */
+function buildSummaryFiles(attempts) {
+  const set = new Set()
+  for (const item of Array.isArray(attempts) ? attempts : []) {
+    for (const path of Array.isArray(item?.files) ? item.files : []) {
+      if (typeof path === 'string' && path !== '') set.add(path)
+    }
+  }
+  return [...set]
+}
 async function readArtifact(cwd, project, fileName) {
   try {
     return await readFile(join(stateDir(cwd, project), fileName), 'utf8')
@@ -672,6 +1700,62 @@ async function latestNumbered(cwd, project, prefix) {
 // not ask for. `info/exclude` keeps the snapshot repository and the usual
 // heavyweight directories out of its own index, so a snapshot never snapshots
 // itself.
+
+/**
+ * Snapshot cost limits.
+ *
+ * A snapshot stages the whole workspace, so its cost grows with the tree, not
+ * with what the run actually touched. On a real 21 GB / 37k-file workspace that
+ * `git add -A` did not finish inside its timeout, was killed, and left an
+ * `index.lock` that broke every later snapshot. Refusing up front with a clear
+ * reason is better than a timeout that poisons the repo: the pipeline still
+ * runs, it just reports that snapshots are unavailable.
+ */
+const SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024 * 1024
+const SNAPSHOT_MAX_FILES = 20000
+
+/**
+ * Measure the workspace cheaply enough to decide before staging anything.
+ * Returns early once a limit is passed, so a huge tree costs one shallow walk
+ * instead of a full one.
+ */
+async function measureWorkspace(dir, excludes) {
+  const skip = new Set(excludes.map(line => line.replace(/\/$/u, '')))
+  let files = 0
+  let bytes = 0
+  let queue = [{ path: '', depth: 0 }]
+  while (queue.length > 0) {
+    const next = []
+    for (const current of queue) {
+      let dirents
+      try {
+        dirents = await readdir(current.path === '' ? dir : join(dir, current.path), { withFileTypes: true })
+      } catch {
+        continue
+      }
+      for (const dirent of dirents) {
+        const relative = current.path === '' ? dirent.name : `${current.path}/${dirent.name}`
+        if (dirent.isDirectory()) {
+          if (skip.has(dirent.name)) continue
+          if (current.depth + 1 > 6) continue
+          next.push({ path: relative, depth: current.depth + 1 })
+          continue
+        }
+        if (!dirent.isFile()) continue
+        files += 1
+        if (files > SNAPSHOT_MAX_FILES) return { files, bytes, over: 'files' }
+        try {
+          bytes += (await stat(join(dir, relative))).size
+        } catch {
+          // A file that vanished mid-walk contributes nothing.
+        }
+        if (bytes > SNAPSHOT_MAX_BYTES) return { files, bytes, over: 'bytes' }
+      }
+    }
+    queue = next
+  }
+  return { files, bytes, over: '' }
+}
 
 const DEFAULT_SNAPSHOT_EXCLUDES = [
   '.project-flow/',
@@ -749,11 +1833,20 @@ async function ensureSnapshotRepo(cwd, project, excludes) {
   if (!head.ok) {
     const init = await git(['init', '--bare', '--quiet', dir], { cwd })
     if (!init.ok) return { ok: false, reason: `初始化快照仓库失败：${init.stderr.trim() || init.message}` }
+    // A bare repo with core.worktree set is contradictory: git warns on every
+    // command. Clearing core.bare keeps `--work-tree` working without the noise.
+    await git(['--git-dir', dir, 'config', 'core.bare', 'false'], { cwd })
     await git(['--git-dir', dir, 'config', 'core.worktree', cwd], { cwd })
     await git(['--git-dir', dir, 'config', 'user.name', 'dsh-project-flow'], { cwd })
     await git(['--git-dir', dir, 'config', 'user.email', 'project-flow@localhost'], { cwd })
     await git(['--git-dir', dir, 'config', 'core.autocrlf', 'false'], { cwd })
     await git(['--git-dir', dir, 'config', 'core.safecrlf', 'false'], { cwd })
+  } else {
+    // The repo already exists, but it may carry an `index.lock` from a git
+    // process that was killed mid-snapshot. Nothing of ours runs concurrently
+    // here, so a lock at this point is always stale and would otherwise make
+    // every later snapshot of this project fail forever.
+    await clearStaleIndexLock(cwd, project)
   }
   const list = excludes.length === 0 ? DEFAULT_SNAPSHOT_EXCLUDES : excludes
   await mkdir(join(dir, 'info'), { recursive: true })
@@ -777,10 +1870,57 @@ async function takeSnapshot(cwd, project, label, options = {}) {
   const prepared = await ensureSnapshotRepo(cwd, project, excludes)
   if (prepared.ok !== true) return prepared
 
+  // Refuse before staging a tree that cannot finish: a timed-out `git add` is
+  // not harmless, it dies holding `index.lock` and breaks the next snapshot too.
+  const size = await measureWorkspace(cwd, excludes)
+  if (size.over !== '') {
+    // The walk stops early once a limit is crossed, so these are lower bounds,
+    // not totals; say so rather than reporting a misleadingly small count.
+    const detail = size.over === 'files'
+      ? `文件数已超过上限 ${SNAPSHOT_MAX_FILES}`
+      : `体积已超过上限 ${Math.round(SNAPSHOT_MAX_BYTES / 1024 / 1024)} MB`
+    return {
+      ok: false,
+      reason: `工作区${detail}（扫到 ${size.files} 个文件时已 ${(size.bytes / 1024 / 1024 / 1024).toFixed(1)} GB，未扫完），`
+        + '打快照会超时并留下锁文件，因此跳过。用 snapshotExcludes 排掉大目录后可恢复回滚能力。',
+    }
+  }
+
   const add = await snapshotCommand(cwd, project, ['add', '-A'], { timeoutMs: 600000 })
   if (!add.ok) {
+    // A killed process leaves `index.lock` behind, and every later snapshot of
+    // this project then fails forever with "File exists". The lock is only ours
+    // to clear when no git is running against this snapshot repo, so retry once
+    // after removing it; the operation is idempotent, so a retry is safe.
+    if (/index\.lock/iu.test(add.stderr) && await clearStaleIndexLock(cwd, project)) {
+      const retried = await snapshotCommand(cwd, project, ['add', '-A'], { timeoutMs: 600000 })
+      if (retried.ok) return finishSnapshot(cwd, project, label, { allowEmpty })
+      return { ok: false, reason: `暂存工作区失败：${retried.stderr.trim() || retried.message}` }
+    }
     return { ok: false, reason: `暂存工作区失败：${add.stderr.trim() || add.message}` }
   }
+  return finishSnapshot(cwd, project, label, { allowEmpty })
+}
+
+/**
+ * Remove a leftover `index.lock` from the project's snapshot repo.
+ *
+ * Only called after git itself reported the lock, which means no git process of
+ * ours holds it: our own git calls are sequential. Returns whether the file is
+ * gone so the caller can decide to retry.
+ */
+async function clearStaleIndexLock(cwd, project) {
+  try {
+    await rm(join(snapshotRepo(cwd, project), 'index.lock'), { force: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Commit the staged snapshot, reusing HEAD when nothing changed. */
+async function finishSnapshot(cwd, project, label, options = {}) {
+  const { allowEmpty = false } = options
   const head = await snapshotCommand(cwd, project, ['rev-parse', 'HEAD'])
   const diff = await snapshotCommand(cwd, project, ['diff', '--cached', '--quiet'])
   const dirty = !diff.ok // `--quiet` exits 1 when there are staged changes
@@ -900,14 +2040,13 @@ const PLANNER_RULES = `你是流程里的「规划」环节。你看不到用户
 \`\`\`
 `
 
-const PLANNER_PROMPT = (intent, requirements, constraints, files) => `${PLANNER_RULES}
-## 用户确定的意图
+const PLANNER_PROMPT = (requirement, constraints, files) => `${PLANNER_RULES}
 
-${intent}
+下面是你唯一的信息来源。你和用户之间没有对话，和上一段之间也没有——只有这份文件。
 
-## 用户逐条列出的要求
+## ${ARTIFACT.requirement}
 
-${requirements.map((line, index) => `${index + 1}. ${line}`).join('\n')}
+${requirement}
 
 ## 约束
 
@@ -918,9 +2057,13 @@ ${constraints === '' ? '（无）' : constraints}
 ${files === '' ? '（空目录或未列出）' : files}
 `
 
-const BUILDER_RULES = rework => `你是流程里的「实施」环节。你看不到用户，也看不到规划者的思考过程，你只有这张施工任务书。任务书就是全部依据，不要自己扩大范围。
+const BUILDER_RULES = rework => `你是流程里的「实施」环节。你看不到用户，也看不到规划者的思考过程。
 
-${rework ? '这次是返工：任务书里写了上一版哪里不合格，只改这些地方，不要顺手重写别的。' : '这是第一版实施。'}
+${rework
+  ? `你只有两个文件：${ARTIFACT.plan} 和 ${ARTIFACT.qa}`
+  : `你只有这一个文件：${ARTIFACT.plan}`}。这是全部依据，不要自己扩大范围。
+
+${rework ? `这次是返工。上一轮质检判了 FAIL，意见在 ${ARTIFACT.qa} 里，只改这些地方，不要顺手重写别的。` : '这是第一版实施。'}
 
 完成后只输出一个 JSON 代码块：
 \`\`\`json
@@ -933,42 +2076,199 @@ ${rework ? '这次是返工：任务书里写了上一版哪里不合格，只�
 \`\`\`
 `
 
-const CHECKER_RULES = `你是流程里的「自检」环节。你的职责是挑毛病，不是确认通过。默认怀疑，逐条对照。
+/** 载体 id → 中文名，给采集环节的 prompt 用。认不出来的 id 原样带出。 */
+function AESTHETIC_CARRIER_LABELS(carriers) {
+  const labels = { ppt: 'PPT / 演示文稿', page: '网页 / 落地页', card: '图文卡片 / 封面', doc: '文档 / 报告' }
+  const list = (Array.isArray(carriers) ? carriers : []).map(id => labels[id] ?? id)
+  return list.length === 0 ? '通用' : list.join('、')
+}
 
-先看施工任务书要求的每一项是否真的做到了，再看有没有做错、做漏、做多余。必要时读文件核对，不要只信实施环节的自述。
+/**
+ * 审美采集：开工前去网上找优秀案例，只抽骨架。
+ *
+ * 这一段存在的理由：大多数人说不出「要什么风格」，也没有参照物可以给。
+ * 指望他自己有审美不现实，但让他去**看真实的好东西并抽出骨架**是可行的。
+ *
+ * 三条限制写死在规则里，因为它们直接决定这库是资产还是垃圾：
+ * 只抄骨不抄皮（撞车）、必须带来源（可追溯）、骨架要能被照做（不能是形容词）。
+ */
+const SEARCH_RULES = (carrierLabels, want, existing) => `你是流程里的「审美采集」环节。你只做一件事：找出这次要用的版式骨架。
 
-只输出一个 JSON 代码块：
+目标载体：${carrierLabels}
+要做：交 ${want} 条骨架，让后面的实施环节照着搭结构。
+
+## 怎么找
+
+用你手上的联网工具（搜索 / 抓网页）去找**真实存在的优秀案例**：设计站、作品集、品牌官网、获奖作品页都行。
+关键词别搜「好看的 PPT」，搜具体的东西：版式类型（编辑式、瑞士网格、图表主导）、行业、介质。
+
+## 只抄骨，不抄皮
+
+这是硬规矩，越界这一条就废了：
+
+- 抄：网格怎么分、层级怎么压、留白留多少、视觉重心放哪、图文怎么排关系、节奏怎么变
+- 不抄：配色、字体、文案、图片、logo、具体的装饰元素
+
+骨架要写成一句能照做的话。反例（不要这种）：「现代简约大气」。
+正例：「标题压在整幅图上，右下角一行小字注解，其余全部留白」。
+
+## 输出
+
+只输出一个 JSON 代码块，不要别的：
 \`\`\`json
 {
-  "pass": true,
-  "verdict": "一句话结论",
-  "issues": [{"item": "哪一条要求", "problem": "具体哪里不对", "evidence": "你看到的事实依据"}],
-  "correctionTicket": "若 pass 为 false：给实施环节的完整修正任务书，写清具体怎么改、改到什么样算合格。若 pass 为 true，留空字符串。"
+  "patterns": [
+    {
+      "carrier": "${carrierLabels.split('、')[0]}",
+      "name": "给这个骨架起个短名，6 字以内",
+      "structure": "一句能照着搭的话，30-60 字，必须具体到能施工",
+      "why": "适合什么场合，15 字以内",
+      "source": "你从哪个页面看到的，写 URL",
+      "tags": ["最多三个"]
+    }
+  ],
+  "notes": "搜索过程的一句话说明；如果联网工具不可用，在这里如实写明"
 }
 \`\`\`
-注意：pass 为 false 时 correctionTicket 必须是一份能直接照着干的完整任务书，不能只写「不合格」「请修改」。`
 
-const CHECKER_PROMPT = (intent, requirements, plan, buildTicket, buildSummary) => `${CHECKER_RULES}
-## 用户确定的意图
+如果没有联网工具可用，就凭你自己的判断写，并在 notes 里写明「无联网工具，凭经验」——
+不要假装搜过。
 
-${intent}
+${existing === '' ? '' : `## 库里已经有这些，重复的不要再交\n\n${existing}`}
+`
 
-## 用户逐条列出的要求
+const QA_RULES = `你是流程里的「质检」环节。你看不到用户，看不到规划和实施的过程，只拿到三个文件和一份 diff。
 
-${requirements.map((line, index) => `${index + 1}. ${line}`).join('\n')}
+你的职责是挑毛病，不是确认通过。默认怀疑，逐条对照，必要时读文件核对，不要只信实施环节的自述。
 
-## 规划环节的方案
+**diff 是事实，自述是说法。** 有 diff 就看 diff：自述里说改了、diff 里找不到的，算没做；
+diff 里改了、任务书里没要求的，算做多了。diff 拿不到的时候你只能靠自述判断，
+那就把这一点当成风险写进 reasons 或 acceptable_risks，别装作核过了。
+
+你只回答一个问题：这版能不能交。
+
+输出必须是一个 JSON 代码块，verdict 只允许 PASS 或 FAIL 两个值：
+\`\`\`json
+{
+  "verdict": "PASS",
+  "reasons": ["判 PASS 时写你核过哪几条；判 FAIL 时写具体哪里不达标，最多 5 条，每条要能被下一轮照着改"],
+  "acceptable_risks": ["判 PASS 时列你知道但没有解决、且判断可以接受的风险；没有就空数组"]
+}
+\`\`\`
+
+\`acceptable_risks\` 是给验收报告用的：这些风险会被原样写进完成证据包，
+所以每条都要写成人能看懂的一句话——「没做并发测试，单机场景够用」这种，
+不要写「可能存在风险」这种谁都能说的话。
+
+判 FAIL：有一条要求没做到、做错了、或做多了，就是 FAIL。
+判 PASS：每一条要求都能在代码里找到对应实现。
+
+不要写建议、不要写评价、不要写「基本通过」。只有 PASS 和 FAIL 两个词。`
+
+const QA_PROMPT = (requirement, plan, log, diff) => {
+
+  const diffSection = diff?.ok === true
+    ? (diff.text.trim() === ''
+      ? '没有任何文件改动。如果任务书要求的是改代码，这就是 FAIL——先去核实施阶到底动没动手。'
+      : diff.text)
+    : '拿不到 diff（这个项目没有可用的快照仓库，或者这一轮没打过快照）。'
+      + '这种情况下你只能靠 Execution_Log.md 判断，而自述不等于事实——把这点如实写进结论。'
+
+  return `${QA_RULES}
+
+## ${ARTIFACT.requirement}
+
+${requirement}
+
+## ${ARTIFACT.plan}
 
 ${plan}
 
-## 发给实施环节的施工任务书
+## ${ARTIFACT.log}
 
-${buildTicket}
+${log}
 
-## 实施环节的自述
+## 改动（从快照仓库两端算出来的 git diff）
 
-${buildSummary}
+${diffSection}
 `
+}
+
+/**
+ * 读预览图，变成能直接喂给子会话的内容块。
+ *
+ * 这是抬高审美上限最实的一步：质检评的是「看到的东西」。只给代码和自述，
+ * 它评的永远是想像出来的样子。`PromptContentPart` 支持 `{type:'image', mediaType, data}`，
+ * 所以不需要附件服务，读字节转 base64 就行。
+ *
+ * 限额是必须的：一张 4K 截图几百 KB，十几张就能把上下文顶爆。所以限制张数和总字节，
+ * 按文件名排序（p01/p02… 的命名约定就是给这里用的）。
+ *
+ * @returns {{ parts: object[], note: string }} note 说明这次喂了几张、有没有被截断
+ */
+export async function previewImageParts(cwd, project, limit = 8, budgetBytes = 6 * 1024 * 1024) {
+  // 提示词让子会话导出到「项目目录下的 preview/」，也就是 cwd/preview。
+  // 之前这里读的是 stateDir(cwd, project) —— 那是 .project-flow/<项目>/，
+  // 里面只有 snap.git 和几个 md，一张图都没有。于是 40 张预览图躺在
+  // cwd/preview 里没人看，质检每次都判「没有预览图」然后 FAIL、返工，
+  // 白烧几轮。读的地方必须和写的地方是同一个。
+  const primary = join(cwd, PREVIEW_DIR)
+  const first = await collectPreviewParts(primary, limit, budgetBytes)
+  if (first.parts.length > 0) return first
+  // 有任务会把图放进状态目录，两种都认，先认约定的那个
+  const fallback = await collectPreviewParts(join(stateDir(cwd, project), PREVIEW_DIR), limit, budgetBytes)
+  return fallback.parts.length > 0 ? fallback : first
+}
+
+/**
+ * 从目录里读出能喂的图片块。拆出来是为了能单测：不经过项目状态，直接给个目录就行。
+ *
+ * @param dir 预览图目录
+ * @param limit 最多几张
+ * @param budgetBytes 总字节上限（base64 之后会再涨 1/3，所以这里按原始字节算）
+ */
+export async function collectPreviewParts(dir, limit = 8, budgetBytes = 6 * 1024 * 1024) {
+  let names = []
+  try {
+    names = (await readdir(dir)).filter(name => MEDIA_TYPES[name.slice(name.lastIndexOf('.')).toLowerCase()] !== undefined)
+  } catch {
+    return { parts: [], note: '没有预览图' }
+  }
+  names.sort()
+  const parts = []
+  let bytes = 0
+  let skipped = 0
+  for (const name of names) {
+    if (parts.length >= limit) {
+      skipped += 1
+      continue
+    }
+    const path = join(dir, name)
+    try {
+      const info = await stat(path)
+      if (info.size > budgetBytes - bytes) {
+        skipped += 1
+        continue
+      }
+      const data = (await readFile(path)).toString('base64')
+      bytes += info.size
+      parts.push({
+        type: 'image',
+        mediaType: MEDIA_TYPES[name.slice(name.lastIndexOf('.')).toLowerCase()],
+        data,
+        name,
+      })
+    } catch {
+      skipped += 1
+    }
+  }
+  if (parts.length === 0) return { parts: [], note: `preview/ 里有 ${names.length} 个文件但一个都读不出来` }
+  const size = Math.round(bytes / 1024)
+  return {
+    parts,
+    note: `喂了 ${parts.length} 张预览图（共 ${size}KB）${skipped === 0 ? '' : `，另有 ${skipped} 张因限额跳过`}`,
+  }
+}
 
 /** Compact one-line status, used by both the runner and the status tool. */
 function statusLine(state) {
@@ -1049,6 +2349,397 @@ async function listFiles(dir, limit = 60) {
   return found.slice(0, limit)
 }
 
+/**
+ * 从一个项目的磁盘产物算出「从哪一阶接着跑」。
+ *
+ * 只有一份：工具 project_resume、命令 /flow-continue、状态栏的「继续」按钮
+ * 全部走这里。上一轮的做法是三处各写一遍，改一处另外两处就对不上。
+ *
+ * @returns { kind: 'plan' | 'no-state' | 'no-intent' | 'already-passed' | 'no-ticket', ... }
+ */
+async function buildResumePlan(cwd, project, settings) {
+  let state = await readState(cwd, project)
+  let healed = []
+  if (state === undefined) {
+    // state 没了就按产物重建一次，这是自愈，不是覆盖
+    healed = await sweep(cwd, settings, project, true)
+    state = await readState(cwd, project)
+    if (state === undefined) return { kind: 'no-state', healed }
+  }
+
+  const intent = typeof state.intent === 'string' ? state.intent : ''
+  const requirements = Array.isArray(state.requirements) ? state.requirements.map(String) : []
+  if (intent === '' || requirements.length === 0) return { kind: 'no-intent', state, healed }
+
+  const planArtifact = await readArtifact(cwd, project, ARTIFACT.plan)
+  const planText = withoutHeading(extractSection(planArtifact, '## 施工任务书', true))
+  const currentTicket = extractSection(planArtifact, '## 施工任务书')
+  // 实施自述从 Execution_Log.md 的尾巴上取，日志是追加写的
+  const logText = await readArtifact(cwd, project, ARTIFACT.log)
+  const buildSummary = logText === undefined ? '' : logText.slice(-3000)
+
+  const stage = typeof state.stage === 'number' ? state.stage : 0
+  if (stage >= 4 && state.status === 'passed') {
+    return { kind: 'already-passed', state, healed, stage, planText, buildSummary }
+  }
+  // 停在规划段的时候 Plan.md 还没写出来，没有施工任务书是正常的：
+  // 从第 2 阶重跑规划就行，不该拦在这里。只有已经进过实施段才真的需要任务书。
+  if (stage >= 3 && currentTicket === '') return { kind: 'no-ticket', state, healed, stage }
+
+  return {
+    kind: 'plan',
+    state,
+    healed,
+    stage,
+    options: {
+      cwd,
+      project,
+      intent,
+      requirements,
+      constraints: '',
+      maxRework: typeof state.maxRework === 'number' ? state.maxRework : settings.maxRework,
+      seed: {
+        startStage: Math.max(2, Math.min(stage, 4)),
+        planText,
+        currentTicket,
+        buildSummary,
+        rework: typeof state.rework === 'number' ? state.rework : 0,
+        verdict: typeof state.verdict === 'string' ? state.verdict : '',
+        issues: [],
+        attempts: Array.isArray(state.attempts) ? state.attempts : [],
+      },
+      mode: `resume-from-stage-${stage}`,
+    },
+  }
+}
+
+/**
+ * 挑一个「停住了、可以接着跑」的项目：优先最近中断的那个。
+ *
+ * 状态栏的继续按钮和 /flow-continue 不带项目名时用它，
+ * 免得用户还得先记住项目叫什么。
+ */
+async function pickResumable(cwd, settings) {
+  let names = []
+  try {
+    const entries = await readdir(join(cwd, '.project-flow'), { withFileTypes: true })
+    names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name)
+  } catch {
+    return undefined
+  }
+  let best
+  for (const name of names) {
+    if (panelStops.has(name)) continue
+    const state = await readState(cwd, name)
+    if (state === undefined) continue
+    const stage = typeof state.stage === 'number' ? state.stage : 0
+    if (stage >= 4 && state.status === 'passed') continue
+    const at = typeof state.interruptedAt === 'string' ? state.interruptedAt : ''
+    const score = `${at}|${typeof state.updatedAt === 'string' ? state.updatedAt : ''}`
+    if (best === undefined || score > best.score) best = { name, score }
+  }
+  return best?.name
+}
+
+/** 上次用过的那个工作流目录记在这儿，一行路径。 */
+const LAST_ROOT_FILE = 'project-flow.last-root'
+
+/** 临时目录里算出来的东西不算数——测试和 e2e 都在那儿跑。 */
+function isScratchPath(cwd) {
+  try {
+    const scratch = resolve(tmpdir()).toLowerCase()
+    return resolve(cwd).toLowerCase().startsWith(scratch)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 最近一次算出来的状态栏快照。
+ *
+ * 只留在内存里，给 /plugins/dsh-project-flow/diag 读。
+ * 状态栏不显示时，光看界面分不清「宿主算错了」还是「浏览器没拿到」，
+ * 摆着这个至少能一眼分清。
+ */
+let lastPanelReport = null
+
+/**
+ * 最近一次算出来的完整快照，给 HTTP 读。
+ *
+ * 为什么要多这一份：命令那条路的返回值形状在不同 DSH 版本里不一样，
+ * 客户端拿到的是 ok=false（实测过，宿主这边明明算成功了）。数据本身没问题，
+ * 是那个包装不可靠。所以命令只负责触发计算，数据从 HTTP 取。
+ */
+/**
+ * 最近一次算出来的状态栏数据，**按工作流根分开存**。
+ *
+ * 以前是整进程一个变量。于是：会话 A（工作流栏）算完写进去，
+ * 会话 B（默认工作区栏）没算就把它读走了，两栏显示同一份内容。
+ * 用户说的「两个项目的状态栏显示一样」有一半出在这里。
+ */
+const lastPanelByRoot = new Map()
+/** 兼容旧调用方：最近一次写的那个快照（诊断接口还在读）。 */
+let lastPanelFull = null
+
+/**
+ * 本机检测到的模型 id（去重后）。
+ *
+ * 价目表要覆盖「用户实际能选的模型」，而能选哪些只有 LLM 注册表知道。
+ * 每次读到注册表就把这份缓存刷新一遍，预估和分钟级记账都读它。
+ * 空数组是正常状态（还没探测过，或这台机器一个模型都没有）。
+ */
+let detectedModelIds = []
+
+function stateHome() {
+  return process.env.DSH_HOME ?? join(homedir(), '.dsh')
+}
+
+/**
+ * 从一个会话 id 问出它当时的目录——磁盘版。
+ *
+ * 为什么要这个兜底：状态栏只带 sid 来（浏览器那边拿不到自己的路径），
+ * 活着的会话表又可能取不到（服务没注入、或者会话已经不在内存里）。
+ * 这时唯一还留着线索的就是磁盘。
+ *
+ * 数据源是 `.dsh/storages/session_projcache/sessions/<sid>.json`：
+ * 那是明文 JSON，里面 `record.identity.cwd` 就是会话的目录。
+ *
+ * 为什么不解析 `.dsh/sessions/<转义目录名>/<sid>/`：那个目录名把 `-` 当分隔符，
+ * 而真实路径里本来就可能有 `-`（deepseek-harness、default-workspace），
+ * 反解出来是不准的，宁可不用。
+ */
+async function cwdFromSessionStore(sid) {
+  if (typeof sid !== 'string' || sid === '') return undefined
+  // sid 只可能是 id，不该带路径分隔符；挡一下，别让它变成越界读文件
+  if (sid.includes('/') || sid.includes('\\') || sid.includes('..')) return undefined
+  const file = join(stateHome(), 'storages', 'session_projcache', 'sessions', `${sid}.json`)
+  try {
+    const parsed = JSON.parse(await readFile(file, 'utf8'))
+    const cwd = parsed?.record?.identity?.cwd
+    return typeof cwd === 'string' && cwd !== '' && isAbsolute(cwd) ? cwd : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 记住这次用的是哪个工作流目录。
+ *
+ * 只记「真的在工作流里」的路径。临时目录、测试沙箱、被删掉的目录一律不记——
+ * 以前不设这道闸，跑一次自动化测试就能把这个文件写成
+ * `C:\...\Temp\工作流\pf-stop-XXXX`，之后用户在别的目录开会话，
+ * 状态栏就冲着那个早就没了的临时目录去认，看着像插件坏了。
+ */
+async function rememberRoot(cwd) {
+  try {
+    if (typeof cwd !== 'string' || cwd === '' || !isAbsolute(cwd)) return
+    // 临时区里的东西不算「我的工作流」：测试、eval、沙箱全在那儿。
+    const scratch = resolve(tmpdir())
+    const here = resolve(cwd)
+    if (here === scratch || here.startsWith(`${scratch}${sep}`)) return
+    if (!here.split(/[\\/]+/u).includes(FLOW_DIR_NAME)) return
+    const file = join(stateHome(), LAST_ROOT_FILE)
+    const current = await readFile(file, 'utf8').catch(() => '')
+    if (current.trim() === here) return
+    await mkdir(stateHome(), { recursive: true })
+    await writeFileAtomic(file, `${here}\n`)
+  } catch {
+    // 记不住只影响跨目录显示，不该拖累任何正常流程
+  }
+}
+
+async function dirExists(path) {
+  try {
+    return (await stat(path)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 从 cwd 往上找第一个叫「工作流」的祖先目录，找不到返回空。
+ *
+ * 为什么需要它：人在 `…\工作流\csv2md` 这种**项目目录**里开会话是常事，
+ * 而项目记录全在 `…\工作流\.project-flow\` 下，不在项目目录里。
+ * 只看「路径里有没有工作流」就把 cwd 当成根，等于去一个空目录里翻，
+ * 翻到什么都没有，然后说「就绪」——用户看到的就是这个。
+ */
+function flowAncestor(cwd) {
+  let current = resolve(cwd)
+  for (;;) {
+    if (basename(current) === FLOW_DIR_NAME) return current
+    const parent = dirname(current)
+    if (parent === current) return ''
+    current = parent
+  }
+}
+
+/** cwd 落在工作流根下面的第几层，就是哪个项目；不在下面返回空。 */
+function focusOf(cwd, root) {
+  if (root === '') return ''
+  const here = resolve(cwd)
+  if (here === resolve(root)) return ''
+  const rel = relative(resolve(root), here)
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return ''
+  return rel.split(/[\\/]+/u)[0] ?? ''
+}
+
+/**
+ * 状态栏该盯着哪个目录看。
+ *
+ * **只看当前目录**，绝不跨目录去抓别处的项目。
+ *
+ * 这条是用户明确要求的：他把工作区分成了「工作流」「aurabot」「默认工作区」
+ * 几栏，工作模式的状态只属于工作流那一栏。在默认工作区里打开会话时，
+ * 状态栏不该冒出工作流那边的「已通过」——那既不对应他眼前的东西，也是噪音。
+ *
+ * 唯一的例外是**工作流内部**的子目录：在 …\工作流\csv2md 里干活时，
+ * 项目记录在上一层的 .project-flow 里，得回到根上去扫。
+ */
+async function watchRootOf(cwd, settings) {
+  if (!insideFlow(cwd, settings)) return cwd
+  // 工作区根本身：流程数据通常在它下面的「工作流」子目录里。
+  // 用户的工作区根是 D:\新建文件夹 (4)，流程在 D:\新建文件夹 (4)\工作流——
+  // 那才是他说的「工作流这一栏」，父目录自己的 .project-flow 是另一回事。
+  const nested = join(resolve(cwd), FLOW_DIR_NAME)
+  if (await dirExists(join(nested, '.project-flow'))) return nested
+  // cwd 自己就有 .project-flow：它本身就是一个完整工作区，别再往上找
+  if (await dirExists(join(cwd, '.project-flow'))) return cwd
+  // 在工作流里、但落在某个项目目录下：回到工作流根
+  const root = flowAncestor(cwd)
+  return root === '' ? cwd : root
+}
+
+/**
+ * 状态栏要的那点东西，一次性算好。
+ *
+ * 客户端自己也能从 .project-flow 里读，但这个函数让模型和命令也能问
+ * 「现在什么状态」，两边口径一致。
+ */
+export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
+  const watch = await watchRootOf(cwd, settings)
+  const inside = insideFlow(cwd, settings)
+  // cwd 落在工作流根下面的哪个子目录——那就是「当前这个任务」。
+  // 人在 …\工作流\csv2md 里开会话，想看的是 csv2md，不是整张表。
+  const focus = focusOf(cwd, watch)
+  const route = (llmProvider, model) => (model === '' ? '继承主对话' : `${llmProvider}/${model}`)
+  let names = []
+  if (onlyProject !== undefined) {
+    names = [onlyProject]
+  } else {
+    try {
+      const entries = await readdir(join(watch, '.project-flow'), { withFileTypes: true })
+      names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort()
+    } catch {
+      names = []
+    }
+  }
+  const projects = []
+  for (const name of names) {
+    const state = await readState(watch, name)
+    if (state === undefined) continue
+    const stage = typeof state.stage === 'number' ? state.stage : 0
+    const runningEntry = panelStops.get(name)
+    projects.push({
+      project: name,
+      stage,
+      stageLabel: STAGE_LABEL[stage] ?? '?',
+      status: typeof state.status === 'string' ? state.status : '',
+      rework: typeof state.rework === 'number' ? state.rework : 0,
+      maxRework: typeof state.maxRework === 'number' ? state.maxRework : settings.maxRework,
+      running: runningEntry !== undefined,
+      /**
+       * 这个项目是不是「你这个会话」开的。
+       *
+       * 两个项目同时跑的时候，running 会有两条，客户端以前取第一个，
+       * 于是两个会话的状态栏显示同一个项目——看起来就像状态栏不独立。
+       * 有了 mine，每个会话先认自己开的那个。
+       */
+      mine: runningEntry !== undefined
+        && sessionId !== undefined
+        && runningEntry.sessionId === sessionId,
+      // 已花掉的钱：每阶结束都会落盘，状态栏直接读，不用再算
+      cost: state.cost === undefined ? undefined : {
+        cny: state.cost.spentCny,
+        usd: state.cost.spentUsd,
+      },
+      interruptedAt: state.interruptedAt ?? null,
+      updatedAt: state.updatedAt ?? null,
+      verdict: typeof state.verdict === 'string' ? state.verdict : '',
+    })
+  }
+  const snapshot = {
+    // 算出来的时间。客户端靠它判断这份是不是自己刚触发的那一次——
+    // 缓存是全进程共用的，不校验时间就会读到别的栏（工作流/默认工作区）的数据。
+    at: nowIso(),
+    // root 是「状态栏正在看的那个目录」，不一定等于当前工作目录：
+    // 人在别处开会话时，看的仍然是他那个工作流。
+    root: watch,
+    // 只有「当前目录不能开工、而且看的确实是另一个目录」才算在看别处。
+    // 在 …\工作流\csv2md 里开会话时 root 虽然是上一层的根，但那还是自己家，
+    // 不能提示「当前目录不在工作流里」；反过来，没线索时看的就是当前目录，
+    // 也不算「看别处」。
+    watching: inside !== true && watch !== cwd,
+    // 当前会话落在工作流里的哪个项目目录下；空表示没对着具体项目
+    focus,
+    // inside 只回答「能不能在当前目录开工」，和上面那个是两件事。
+    inside,
+    // 当前会话自己的目录。用户看到状态栏写「在看 C:\…」时要能分辨
+    // 那是「我现在在哪儿」，不是「我的工作流在哪」。
+    cwd,
+    /**
+     * 你的工作流到底在哪个目录。
+     *
+     * 配置里写死的 flowRoot 优先，并且会往下找一层真的装着 .project-flow 的
+     * 「工作流」子目录。状态栏拿它来告诉用户「该切到哪儿」，
+     * 不再把会话所在的 C 盘目录当成工作流位置——那正是用户报的那个疑问：
+     * 「为什么工作流的目录是在 C 盘」。
+     */
+    wherePath: flowRootTargetOf(cwd, settings),
+    flowRootConfigured: flowRootConfigured(settings),
+    gate: flowModeOf(settings),
+    // 不在工作流目录、但会自动建的时候，把该建的路径告诉界面。
+    // 三个条件缺一不可：不在工作流里、确实在看当前目录（正在看别处时
+    // 不该劝人在当前位置再建一个）、而且那个目录真的还不存在——
+    // 它已经在那儿了还写「会自动建」就是在骗人。
+    willCreate: inside !== true
+      && watch === cwd
+      && settings.autoCreateFlowDir === true
+      && flowModeOf(settings) === 'strict'
+      && !await dirExists(flowRootOf(cwd, settings))
+      ? flowRootOf(cwd, settings)
+      : undefined,
+    domain: settings.domain ?? 'auto',
+    routes: {
+      intent: settings.intentModel === '' ? '主对话当前模型' : settings.intentModel,
+      plan: route(settings.planProvider === '' ? '默认路由' : settings.planProvider, settings.planModel),
+      build: route(settings.buildProvider === '' ? '默认路由' : settings.buildProvider, settings.buildModel),
+      check: route(settings.checkProvider === '' ? '默认路由' : settings.checkProvider, settings.checkModel),
+    },
+    concurrency: { running: panelStops.size, limit: settings.maxConcurrentProjects },
+    projects,
+  }
+  lastPanelReport = {
+    at: nowIso(),
+    cwd,
+    root: watch,
+    focus,
+    inside,
+    watching: watch !== cwd,
+    gate: flowModeOf(settings),
+    willCreate: snapshot.willCreate ?? null,
+    projects: projects.map(item => `${item.project}:第${item.stage}阶 ${item.status}`),
+  }
+  // 临时目录里算出来的不算数：测试、e2e 全在那儿跑。
+  // 让它覆盖缓存的话，真实会话会读到一份「没有项目的就绪」——
+  // 这个坑刚踩过：跑完测试，每个会话的状态栏都变成「就绪」。
+  if (!isScratchPath(cwd)) {
+    lastPanelByRoot.set(watch, snapshot)
+    lastPanelFull = snapshot
+  }
+  return snapshot
+}
+
 export function apply(ctx, config) {
   const pick = (value, fallback) => (value === undefined || value === '' ? fallback : value)
 
@@ -1074,6 +2765,29 @@ export function apply(ctx, config) {
     staleLockMs: config.staleLockMs ?? 1800000,
     snapshotEnabled: config.snapshotEnabled === undefined ? true : config.snapshotEnabled,
     snapshotExcludes: config.snapshotExcludes ?? '',
+    flowRoot: config.flowRoot ?? '',
+    flowGate: config.flowGate ?? 'strict',
+    autoCreateFlowDir: config.autoCreateFlowDir === undefined ? true : config.autoCreateFlowDir,
+    desktopTools: config.desktopTools ?? 'auto',
+    aesthetic: config.aesthetic ?? 'auto',
+    aestheticImages: config.aestheticImages === undefined ? true : config.aestheticImages,
+    aestheticSearch: config.aestheticSearch ?? 'auto',
+    aestheticPatterns: config.aestheticPatterns ?? 3,
+    aestheticLibrary: config.aestheticLibrary ?? '',
+    domain: config.domain ?? 'auto',
+    domainsDir: config.domainsDir ?? '',
+    // 执行守护器和完成证据包的配置。这几个键少一个，settingsOf() 就会把它读成
+    // undefined，配置文件里写什么都不生效——默认值必须和 Config 里的一一对齐。
+    watchdogEnabled: config.watchdogEnabled === undefined ? true : config.watchdogEnabled,
+    maxRepeatErrors: config.maxRepeatErrors ?? 3,
+    silentMsPlan: config.silentMsPlan ?? 300000,
+    silentMsBuild: config.silentMsBuild ?? 900000,
+    silentMsCheck: config.silentMsCheck ?? 900000,
+    budgetUsd: config.budgetUsd ?? 10,
+    priceTable: config.priceTable ?? '',
+    testCommand: config.testCommand ?? 'auto',
+    testTimeoutMs: config.testTimeoutMs ?? 600000,
+    cnyRate: config.cnyRate ?? 7,
   }
 
   const overridePaths = () => {
@@ -1108,6 +2822,28 @@ export function apply(ctx, config) {
   }
 
   /** The effective settings: patch values overlaid with any saved override. */
+  /**
+ * 把 "provider model" / "provider/model" 拆成 { provider, model }。
+ *
+ * 界面的模型下拉给的是带前缀的整串，而子会话要的是分开的两样东西：
+ * `startActivation` 的 provider 和 `agentOptions.model`。不拆就会把整串
+ * 当模型名塞进去，pi-ai 会报 `has no configured model "qwen-token-plan deepseek-v4-pro"`
+ * ——实测踩过，三段全卡死，日志里只有一句「起不来」。
+ */
+function splitRoute(value) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  if (text === '') return { provider: '', model: '' }
+  const slash = text.indexOf('/')
+  if (slash > 0) {
+    return { provider: text.slice(0, slash).trim(), model: text.slice(slash + 1).trim() }
+  }
+  const space = text.indexOf(' ')
+  if (space > 0) {
+    return { provider: text.slice(0, space).trim(), model: text.slice(space + 1).trim() }
+  }
+  return { provider: '', model: text }
+}
+
   const settingsOf = () => {
     const override = readOverride()
     const merged = { ...base }
@@ -1115,7 +2851,12 @@ export function apply(ctx, config) {
       const value = override[key]
       if (value === undefined || value === null || value === '') continue
       if (typeof base[key] === 'number') {
-        if (typeof value === 'number' && Number.isInteger(value) && value >= 0) merged[key] = value
+        // 毫秒数、次数、美元预算只收非负整数。汇率是例外：7.2 / 0.85 这种
+        // 小数要能进来，否则只能用整数汇率，折算出来的钱永远是错的。
+        const accepted = FLOAT_SETTINGS.has(key)
+          ? typeof value === 'number' && Number.isFinite(value) && value > 0
+          : typeof value === 'number' && Number.isInteger(value) && value >= 0
+        if (accepted) merged[key] = value
         continue
       }
       if (typeof base[key] === 'boolean') {
@@ -1123,6 +2864,28 @@ export function apply(ctx, config) {
         continue
       }
       if (typeof value === 'string') merged[key] = value
+    }
+    // 模型字段允许写成 "provider model" 或 "provider/model"：界面的下拉给的就是
+    // 这种带前缀的串。直接把它当模型名传给子会话会失败得很难看——
+    // pi-ai 会报 "has no configured model \"qwen-token-plan deepseek-v4-pro\""，
+    // 整串被当成一个模型 id。这里拆开，provider 归 provider，model 归 model。
+    for (const [modelKey, providerKey] of [
+      ['planModel', 'planProvider'],
+      ['buildModel', 'buildProvider'],
+      ['checkModel', 'checkProvider'],
+    ]) {
+      const split = splitRoute(merged[modelKey])
+      if (split.provider === '') continue
+      merged[modelKey] = split.model
+      if (merged[providerKey] === '') merged[providerKey] = split.provider
+    }
+    merged.intentModel = splitRoute(merged.intentModel).model
+    // 旧的 xxxProvider 里可能写着 spawn —— 那是 subagent 后端名，不是 LLM 路由。
+    // 混在一起用会得到 "no subagent provider registered for workbuddy" 这种错。
+    // 这里统一：xxxProvider 只表示 LLM provider，后端名一律归空。
+    const BACKEND_NAMES = new Set(['spawn', 'fork', 'in-process', 'cli', 'acp'])
+    for (const key of ['planProvider', 'buildProvider', 'checkProvider']) {
+      if (BACKEND_NAMES.has(merged[key])) merged[key] = ''
     }
     return merged
   }
@@ -1153,7 +2916,7 @@ export function apply(ctx, config) {
 
   const runTool = defineTool({
     name: 'project_run',
-    description: '跑一个项目的规划、实施、自检三段流水，返回一份压缩结果。三段各开独立子会话，彼此只传任务书不传过程，所以对话里只留这一个结果。要在和用户确认完意图、列好要求清单之后再调用。',
+    description: '跑一个项目的规划、实施、质检三段流水，返回一份压缩结果。三段各开独立子会话，彼此只传任务书不传过程，所以对话里只留这一个结果。要在和用户确认完意图、列好要求清单之后再调用。',
     parameters: {
       project: {
         type: 'string',
@@ -1169,15 +2932,55 @@ export function apply(ctx, config) {
         type: 'array',
         required: true,
         items: { type: 'string' },
-        description: '用户的要求，一条一行，要能逐条核对。自检环节会照着这些逐项验。',
+        description: '用户的要求，一条一行，要能逐条核对。质检环节会照着这些逐项验。',
       },
       constraints: {
         type: 'string',
         description: '边界：不能碰的文件、不要用的技术、预算或风格限制。',
       },
+      intentConfidence: {
+        type: 'integer',
+        required: true,
+        description: `你现在对用户真实意图的把握，0-100。低于 ${INTENT_CONFIDENCE_FLOOR} 会直接拒绝执行——继续问，别硬跑。`,
+      },
+      questionsAsked: {
+        type: 'integer',
+        required: true,
+        description: '第 1 段你实际问过用户几个问题（一次一个）。0 会被拒：没问过就宣称有把握，通常是拿猜测当事实。',
+      },
+      blindspots: {
+        type: 'object',
+        required: true,
+        additionalProperties: false,
+        description: '《需求完备度自查表》的盲区清单。五个键都要给结论，留空一个就拒绝执行，override 也放不过去。',
+        properties: {
+          permissions: { type: 'string', description: '权限：谁来做、要不要授权、账号凭证归谁、有没有动不到的东西。' },
+          concurrency: { type: 'string', description: '并发：同时几个人用、会不会撞车、要不要排队加锁、量级多大。' },
+          edge_cases: { type: 'string', description: '异常边界：出错怎么办、空数据、超时、重试、失败能不能回滚。' },
+          stack: { type: 'string', description: '技术栈：用什么语言框架、跑在哪、能不能加依赖、跟现有代码怎么接。' },
+          data_flow: { type: 'string', description: '数据流向：数据从哪来到哪去、存哪儿、谁能读、要不要脱敏或留存。' },
+        },
+      },
+      assumptions: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '你没问、但按默认值定了的地方，一条一句。这些会写进 Requirement.md，质检时逐条核。',
+      },
+      override: {
+        type: 'boolean',
+        description: `用户明确说「就按这个做、别再问了」时传 true，跳过 ${INTENT_CONFIDENCE_FLOOR} 分门槛。必须同时给 overrideReason。`,
+      },
+      overrideReason: {
+        type: 'string',
+        description: 'override 放行的依据：用户原话。没写会被拒。',
+      },
       maxRework: {
         type: 'integer',
         description: '最多返工几次，超过就停机问你。不填用配置里的值。',
+      },
+      restart: {
+        type: 'boolean',
+        description: '默认 false：同一个项目再跑一次会自动接上未完成的那一段，已经跑过的不重做。true 才是真的推倒重来，Requirement.md 会按这次的意图重写。',
       },
       cwd: {
         type: 'string',
@@ -1200,34 +3003,113 @@ export function apply(ctx, config) {
           issues: { type: 'array', items: { type: 'string' } },
           artifacts: { type: 'string' },
           note: { type: 'string' },
+          evidence: { type: 'string' },
+          evidenceDigest: { type: 'string' },
+          // 钱：开工前是预估，跑完是实际。两个都要给——用户明确要求过
+          // 「执行前估算、完成后按各模型费率统计成人民币」。
+          estimate: { type: 'string' },
+          cost: { type: 'string' },
         },
       },
       render: (_args, value) => [{
         type: 'text',
-        text: `${statusLine({ project: value.project, stage: value.stage, status: value.outcome, rework: value.rework })}\n${value.verdict}\n${value.note}`,
+        text: [
+          statusLine({ project: value.project, stage: value.stage, status: value.outcome, rework: value.rework }),
+          value.verdict,
+          value.note,
+          value.estimate === undefined || value.estimate === '' ? '' : value.estimate,
+          value.cost === undefined || value.cost === '' ? '' : value.cost,
+        ].filter(part => part !== '').join('\n'),
       }],
     },
     async execute(args, exec) {
       const parent = exec.agent
       if (parent === undefined) throw new Error('project_run requires a calling agent')
+      // Stage 1 gate: refuse to spend three child agents on a guessed intent.
+      const confirmation = assertIntentConverged({
+        confidence: args.intentConfidence,
+        questionsAsked: args.questionsAsked,
+        blindspots: args.blindspots,
+        assumptions: args.assumptions,
+        overridden: args.override,
+        overrideReason: args.overrideReason,
+      })
       const settings = settingsOf()
       if (running.has(args.project)) throw new Error(`项目 ${args.project} 正在运行，等这一轮结束`)
       if (running.size >= settings.maxConcurrentProjects) {
         throw new Error(`同时只能跑 ${settings.maxConcurrentProjects} 个项目，先等一个跑完`)
       }
-      const cwd = args.cwd !== undefined && isAbsolute(args.cwd) ? args.cwd : cwdOf(ctx, parent)
+      let cwd = args.cwd !== undefined && isAbsolute(args.cwd) ? args.cwd : cwdOf(ctx, parent)
+      // 这道门是给人的，不是给模型的。但「建目录」这一步不该也压给人：
+      // 不在工作流目录里就先替他建出来，然后把这次的工作目录指过去。
+      // 边界没松——活还是在「工作流」里干——只是不用他自己去 mkdir 再切工作区。
+      //
+      // 但**配了绝对 flowRoot 就不许挪**：那代表用户明确表态「只在那儿用」。
+      // 擅自把活挪过去，会在用户工程目录旁边另起一个 .project-flow，
+      // 项目就散了——用户的原话是「默认工作区里不可以跑工作流」。
+      if (!flowRootConfigured(settings)
+        && settings.autoCreateFlowDir === true
+        && flowModeOf(settings) === 'strict'
+        && !insideFlow(cwd, settings)) {
+        const ensured = await ensureFlowRoot(cwd, settings)
+        if (ensured.created === true) cwd = ensured.root
+      }
+      // 在这儿开过工就记下来：下次在别的目录打开会话，状态栏照样知道该看哪儿。
+      // 不记的话，人一换目录，那边就只剩一句「未启用」——正是用户报的那个问题。
+      if (insideFlow(cwd, settings)) void rememberRoot(cwd)
+      if (!insideFlow(cwd, settings)) {
+        return {
+          project: args.project,
+          outcome: 'blocked',
+          stage: 0,
+          rework: 0,
+          plan: '',
+          buildSummary: '',
+          verdict: `不在「${FLOW_DIR_NAME}」目录里`,
+          issues: [],
+          artifacts: stateDir(cwd, args.project),
+          note: flowGateMessage(cwd, settings),
+        }
+      }
+      // 门控过了就记下来：下次在同一个目录开工，五格能直接沿用，不用再问用户一遍。
+      void writeRememberedContext(cwd, {
+        project: args.project,
+        intent: args.intent,
+        blindspots: confirmation.blindspots,
+        assumptions: confirmation.assumptions,
+      })
+      // 幂等入口：同一个项目再调一次 project_run，不该把已经跑过的段推倒重来。
+      // 有未完成的 state 就自动接上去，要真正重开才传 restart: true。
+      if (args.restart !== true) {
+        const existing = await readState(cwd, args.project)
+        const unfinished = existing !== undefined
+          && !(typeof existing.stage === 'number' && existing.stage >= 4 && existing.status === 'passed')
+        if (unfinished) {
+          const plan = await buildResumePlan(cwd, args.project, settings)
+          if (plan.kind === 'plan') {
+            await logLine(cwd, args.project, `project_run 命中未完成的第 ${plan.stage} 段，自动改走续跑`)
+            return executeRun({
+              ...plan.options,
+              parent,
+              signal: exec.signal,
+              mode: `${plan.options.mode}（project_run 自动续跑）`,
+            }).then(result => decorateCost(result, settings, args.requirements, cwd))
+          }
+        }
+      }
       return executeRun({
         cwd,
         project: args.project,
         intent: args.intent,
         requirements: args.requirements,
         constraints: args.constraints ?? '',
+        confirmation,
         maxRework: args.maxRework ?? settings.maxRework,
         parent,
         signal: exec.signal,
         seed: undefined,
         mode: 'run',
-      })
+      }).then(result => decorateCost(result, settings, args.requirements, cwd))
     },
   })
 
@@ -1263,6 +3145,8 @@ export function apply(ctx, config) {
           issues: { type: 'array', items: { type: 'string' } },
           artifacts: { type: 'string' },
           note: { type: 'string' },
+          evidence: { type: 'string' },
+          evidenceDigest: { type: 'string' },
         },
       },
       render: (_args, value) => [{
@@ -1274,9 +3158,35 @@ export function apply(ctx, config) {
       const parent = exec.agent
       if (parent === undefined) throw new Error('project_resume requires a calling agent')
       const settings = settingsOf()
-      const cwd = args.cwd !== undefined && isAbsolute(args.cwd) ? args.cwd : cwdOf(ctx, parent)
+      let cwd = args.cwd !== undefined && isAbsolute(args.cwd) ? args.cwd : cwdOf(ctx, parent)
       const project = args.project
+      // 续跑同一个道理：配了绝对 flowRoot 就不挪，让调用方按门控拒绝并说清该去哪。
+      if (!flowRootConfigured(settings)
+        && settings.autoCreateFlowDir === true
+        && flowModeOf(settings) === 'strict'
+        && !insideFlow(cwd, settings)) {
+        const ensured = await ensureFlowRoot(cwd, settings)
+        if (ensured.created === true) cwd = ensured.root
+      }
+      // 在这儿开过工就记下来：下次在别的目录打开会话，状态栏照样知道该看哪儿。
+      // 不记的话，人一换目录，那边就只剩一句「未启用」——正是用户报的那个问题。
+      if (insideFlow(cwd, settings)) void rememberRoot(cwd)
       const artifacts = stateDir(cwd, project)
+      if (!insideFlow(cwd, settings)) {
+        const gate = flowGateMessage(cwd, settings)
+        return {
+          project,
+          outcome: 'blocked',
+          stage: 0,
+          rework: 0,
+          plan: '',
+          buildSummary: '',
+          verdict: `不在「${FLOW_DIR_NAME}」目录里`,
+          issues: [],
+          artifacts,
+          note: gate,
+        }
+      }
       const give = note => ({
         project,
         outcome: 'blocked',
@@ -1294,72 +3204,30 @@ export function apply(ctx, config) {
         throw new Error(`同时只能跑 ${settings.maxConcurrentProjects} 个项目，先等一个跑完`)
       }
 
-      let state = await readState(cwd, project)
-      let healed = []
-      if (state === undefined) {
-        healed = await sweep(cwd, settings, project, true)
-        state = await readState(cwd, project)
-        if (state === undefined) {
-          return give(`找不到 ${project} 的 state.json，按产物也重建不出来。先跑 project_doctor 看诊断，必要时重新 project_run。${healed.join('；')}`)
-        }
+      const plan = await buildResumePlan(cwd, project, settings)
+      if (plan.kind === 'no-state') {
+        return give(`找不到 ${project} 的 state.json，按产物也重建不出来。先跑 project_doctor 看诊断，必要时重新 project_run。${plan.healed.join('；')}`)
       }
-
-      const intent = typeof state.intent === 'string' ? state.intent : ''
-      const requirements = Array.isArray(state.requirements) ? state.requirements.map(String) : []
-      if (intent === '' || requirements.length === 0) {
-        return give('state.json 里没记下当初的意图和要求。把 01-intent.md 补成一份完整任务书改掉 state.json，或者重新 project_run 一遍。')
+      if (plan.kind === 'no-intent') {
+        return give(`state.json 里没记下当初的意图和要求。把 ${ARTIFACT.requirement} 补成一份完整任务书改掉 state.json，或者重新 project_run 一遍。`)
       }
-
-      const planArtifact = await readArtifact(cwd, project, '02-plan.md')
-      const planText = withoutHeading(extractSection(planArtifact, '## 施工任务书', true))
-      const planTicket = extractSection(planArtifact, '## 施工任务书')
-      const corrections = await latestNumbered(cwd, project, '03-correction')
-      const builds = await latestNumbered(cwd, project, '03-build')
-      const currentTicket = corrections === undefined
-        ? planTicket
-        : withoutHeading(await readArtifact(cwd, project, corrections.name))
-      const buildSummary = builds === undefined
-        ? ''
-        : withoutHeading(await readArtifact(cwd, project, builds.name))
-
-      const stage = typeof state.stage === 'number' ? state.stage : 0
-      if (stage >= 5) {
+      if (plan.kind === 'already-passed') {
         return {
           ...give(''),
           outcome: 'passed',
-          stage: 5,
-          rework: typeof state.rework === 'number' ? state.rework : 0,
-          plan: planText,
-          buildSummary,
-          verdict: typeof state.verdict === 'string' ? state.verdict : '这一轮已经通过自检',
-          note: '第 5 段已经完成，没有要续的活。直接在主对话里做验收汇报。',
+          stage: 4,
+          rework: typeof plan.state.rework === 'number' ? plan.state.rework : 0,
+          plan: plan.planText,
+          buildSummary: plan.buildSummary,
+          verdict: typeof plan.state.verdict === 'string' ? plan.state.verdict : '这一轮已经过了质检',
+          note: `四阶已经走完，没有要续的活。产物在 ${stateDir(cwd, project)}。`,
         }
       }
-      if (currentTicket === '') {
-        return give('没有可用的施工任务书（02-plan.md 缺失或格式不对），从实施段接不上。跑 project_doctor 检查产物，或重新 project_run。')
+      if (plan.kind === 'no-ticket') {
+        return give(`没有可用的施工任务书（${ARTIFACT.plan} 缺失或格式不对），从实施段接不上。跑 project_doctor 检查产物，或重新 project_run。`)
       }
 
-      return executeRun({
-        cwd,
-        project,
-        intent,
-        requirements,
-        constraints: '',
-        maxRework: typeof state.maxRework === 'number' ? state.maxRework : settings.maxRework,
-        parent,
-        signal: exec.signal,
-        seed: {
-          startStage: Math.max(2, Math.min(stage, 4)),
-          planText,
-          currentTicket,
-          buildSummary,
-          rework: typeof state.rework === 'number' ? state.rework : 0,
-          verdict: typeof state.verdict === 'string' ? state.verdict : '',
-          issues: [],
-          attempts: Array.isArray(state.attempts) ? state.attempts : [],
-        },
-        mode: `resume-from-stage-${stage}`,
-      })
+      return executeRun({ ...plan.options, parent, signal: exec.signal })
     },
   })
 
@@ -1417,11 +3285,24 @@ export function apply(ctx, config) {
    * project wedged for the next attempt.
    */
   const executeRun = async options => {
-    const { cwd, project, signal } = options
+    const { cwd, project } = options
     // Every tool that writes under `.project-flow/<project>` funnels through
     // here, so one check covers them all.
     assertProjectName(project)
     const settings = settingsOf()
+    // 顺手把模型配置落一份给状态栏：它只读文件，不调命令
+    void writePanelFile(cwd, settings)
+    // 状态栏的停止按钮要有东西可停。这一轮自己的开关，和外面传进来的信号合成一份，
+    // 任何一个 abort 都算数。
+    const stop = new AbortController()
+    // 连 sessionId 一起记：状态栏要回答「这个项目是不是我这个会话开的」。
+    // 两个项目同时跑时，光看 running 的话每个会话都会看到同一个（排在前面的那个），
+    // 于是两条状态栏显示一模一样的内容——用户报的就是这个。
+    panelStops.set(project, {
+      controller: stop,
+      sessionId: options.parent?.id ?? options.parent?.session?.id,
+    })
+    const signal = mergeSignals(options.signal, stop.signal)
     const claim = await acquireLock(cwd, project, settings)
     if (claim.ok !== true) {
       const holder = claim.holder ?? {}
@@ -1436,10 +3317,113 @@ export function apply(ctx, config) {
     }, 60000)
     heartbeat.unref?.()
 
+    // 守护器每个项目一个。三个熔断共享同一个 AbortController，
+    // 谁先触发都是 abort 掉这一整轮。
+    const watchdog = settings.watchdogEnabled === false
+      ? undefined
+      : new Watchdog({
+        cwd,
+        logPath: join(stateDir(cwd, project), ARTIFACT.log),
+        // 价目表带上本机检测到的模型：换任何模型都算得出钱，
+        // 不会因为查不到就一律按最贵兜底。
+        settings: { ...settings, priceTable: priceTableNow(settings) },
+      })
+    watchdog?.setWindows({
+      plan: settings.silentMsPlan,
+      build: settings.silentMsBuild,
+      check: settings.silentMsCheck,
+    })
+
     const task = (async () => {
       try {
-        return await runPipeline({ ...options, settings, healed })
+        const outcome = await runPipeline({ ...options, signal, settings, healed, watchdog })
+        // runStage 见到 abort 会把这一阶当成「没正常结束」退回来，不走异常，
+        // 所以除了 catch，这里也要认一次：用户按了停止，就不该报成阶段失败。
+        if (stop.signal.aborted === true && outcome.outcome !== 'passed') {
+          const stoppedAt = typeof outcome.stage === 'number' ? outcome.stage : 2
+          await logLine(cwd, project, `按你的要求停止，停在第 ${stoppedAt} 段`)
+          await writeState(cwd, project, {
+            status: 'stopped',
+            interruptedAt: nowIso(),
+            lastError: '用户手动停止',
+          })
+          return {
+            ...outcome,
+            outcome: 'stopped',
+            verdict: `已停止，停在第 ${stoppedAt} 段（第${STAGE_LABEL[stoppedAt] ?? '?'}）`,
+            issues: [],
+            note: await writeNextStep(cwd, project, explainStop({
+            stage: stoppedAt,
+            verdict: '你按的停止',
+            reason: '是你让它停的，不是它自己坏了，也不是判定失败。',
+            resumable: true,
+            next: `点状态栏的「继续」，或者直接跟我说「继续」，从第 ${stoppedAt} 阶接着跑，前面跑过的不重做。`,
+          })),
+          }
+        }
+        return outcome
       } catch (error) {
+        // 面板或 /flow-stop 按的停止：不是故障。写清状态、留住进度，正常返回，
+        // 这样聊天里不会多一张红色的错误卡，用户点「继续」就能接着跑。
+        if (stop.signal.aborted === true && !(error instanceof WatchdogFault)) {
+          const done = await readState(cwd, project)
+          const stoppedAt = typeof done?.stage === 'number' ? done.stage : 2
+          await logLine(cwd, project, `按你的要求停止，停在第 ${stoppedAt} 段`)
+          await writeState(cwd, project, {
+            status: 'stopped',
+            interruptedAt: nowIso(),
+            lastError: '用户手动停止',
+          })
+          return {
+            project,
+            artifacts: stateDir(cwd, project),
+            outcome: 'stopped',
+            stage: stoppedAt,
+            rework: typeof done?.rework === 'number' ? done.rework : 0,
+            plan: '',
+            buildSummary: '',
+            verdict: `已停止，停在第 ${stoppedAt} 段（第${STAGE_LABEL[stoppedAt] ?? '?'}）`,
+            issues: [],
+            evidence: '',
+            evidenceDigest: '',
+            note: await writeNextStep(cwd, project, explainStop({
+            stage: stoppedAt,
+            verdict: '你按的停止',
+            reason: '是你让它停的，不是它自己坏了，也不是判定失败。',
+            resumable: true,
+            next: `点状态栏的「继续」，或者直接跟我说「继续」，从第 ${stoppedAt} 阶接着跑，前面跑过的不重做。`,
+          })),
+          }
+        }
+        // 熔断不是故障重试能解决的事：存好进度、停机、等人接手。
+        if (error instanceof WatchdogFault) {
+          await logLine(cwd, project, `执行守护器熔断：${error.detail}`)
+          await writeState(cwd, project, {
+            stage: 3,
+            status: 'watchdog-tripped',
+            interruptedAt: nowIso(),
+            lastError: `[${error.code}] ${error.detail}`,
+            watchdog: watchdog?.snapshot(),
+          })
+          return {
+            project,
+            artifacts: stateDir(cwd, project),
+            outcome: 'stopped',
+            stage: 3,
+            rework: typeof options.seed?.rework === 'number' ? options.seed.rework : 0,
+            plan: '',
+            buildSummary: '',
+            verdict: `执行守护器熔断：${error.detail}`,
+            issues: [error.code],
+            note: await writeNextStep(cwd, project, explainStop({
+            stage: 3,
+            verdict: `守护器熔断：${error.code}`,
+            reason: `执行守护器把这一轮掐了——${error.detail}。累计约 $${(watchdog?.spentUsd ?? 0).toFixed(4)}。`,
+            resumable: true,
+            next: '「继续」会从第 3 阶接着跑。但先想一件事：触发熔断说明这活要么太散、要么在原地打转，直接把断点接上多半还会再熔一次。',
+          })),
+          }
+        }
         await logLine(cwd, project, `异常退出：${messageOf(error)}`)
         if (signal?.aborted === true) {
           await writeState(cwd, project, { interruptedAt: nowIso(), lastError: `已取消：${messageOf(error)}` })
@@ -1448,7 +3432,9 @@ export function apply(ctx, config) {
         }
         throw error
       } finally {
+        watchdog?.dispose()
         clearInterval(heartbeat)
+        panelStops.delete(project)
         await releaseLock(cwd, project)
       }
     })()
@@ -1462,12 +3448,12 @@ export function apply(ctx, config) {
   }
 
   /**
-   * The actual five-stage body. `seed` continues an interrupted run: it supplies
+   * The actual four-stage body. `seed` continues an interrupted run: it supplies
    * the plan ticket, the current ticket, the last build summary and the rework
    * count, and says which stage to start from.
    */
   const runPipeline = async options => {
-    const { cwd, project, intent, requirements, constraints, maxRework, parent, signal, seed, settings, healed, mode } = options
+    const { cwd, project, intent, requirements, constraints, confirmation, maxRework, parent, signal, seed, settings, healed, mode, watchdog } = options
     const artifacts = stateDir(cwd, project)
     const routeNotes = []
     const noteRoute = note => {
@@ -1503,18 +3489,165 @@ export function apply(ctx, config) {
     }
     const stageOptions = extra => ({
       parent,
-      signal,
+      // 三条路都得接上：用户的会话取消、状态栏的停止按钮、守护器的熔断。
+      // 原先是 `watchdog === undefined ? signal : watchdog.signal`，守护器一开，
+      // 外面那个信号就被整个丢掉了——子会话在飞的时候谁也停不住它，
+      // 只能等这一阶自己跑完，到 cancelled() 那个检查点才停。
+      signal: mergeSignals(signal, watchdog?.signal),
       cwd,
       retries: settings.maxStageRetries,
       retryDelayMs: settings.stageRetryDelayMs,
       timeoutMs: settings.stageTimeoutMs,
       onAttempt: attempt => {
+        // 每次 API 调用前查一次预算；超了直接抛，runStage 不会重试。
+        watchdog?.beforeAttempt(extra.prompt)
+        bumpAttempt(extra.stageKey, attempt)
         if (attempt > 0) void logLine(cwd, project, `${extra.label} 第 ${attempt + 1} 次尝试`)
+      },
+      /**
+       * 告诉守护器「这一阶用的是哪个模型」。
+       *
+       * 以前压根没调过 beginStage，于是：
+       *   - 模型一个都没登记，计费永远用最贵的兜底价（$0.60/$2.40）套全部 token，
+       *     实施那几百万 token 按 kimi 的价算，报出来的钱能虚高四五倍；
+       *   - 分阶静默窗口（规划 5 分钟 / 实施 15 分钟）从未生效，
+       *     全部退回构造时的 silentMsBuild。
+       * 两个毛病同源：守护器不知道自己在跑哪一阶、用的是谁。
+       */
+      onBegin: () => watchdog?.beginStage(STAGE_NO_OF[extra.stageKey], extra.model),
+      // 子会话每出一步就顶一下心跳。这一条是修「静默挂死误判」的关键：
+      // 没有它，一阶跑过静默窗口（实施/质检 900 秒）就必被判死，哪怕它一直在干活。
+      onHeartbeat: () => watchdog?.touch(),
+      onFail: (attempt, outcome) => {
+        // 每次没成都写清原因：是超时、是被取消、还是子会话自己报错。
+        // 没有这一行，日志读起来就是「又跑了一遍」，看不出问题在哪。
+        const why = outcome.diagnostic ?? outcome.stopReason
+        void logLine(cwd, project, `${extra.label} 第 ${attempt + 1} 次没成：${why}`)
       },
       ...extra,
     })
-    const cancelled = () => (signal?.aborted === true ? signal.reason ?? new Error('aborted') : undefined)
+    const cancelled = () => {
+      // 守护器熔断要抛自己的错，不能被「用户取消」那个分支吞掉。
+      if (watchdog?.fault !== undefined) throw watchdog.fault
+      return signal?.aborted === true ? signal.reason ?? new Error('aborted') : undefined
+    }
+    /**
+     * 每阶结束把花费落盘。
+     *
+     * 以前只有熔断那一支才写 watchdog 快照，正常跑到一半停住、
+     * 或者用户点状态栏看「这单花了多少」，都读不到任何数字——
+     * 唯一有钱的地方是 PASS 之后的证据包。中间任何一步中断就等于没有账。
+     * 现在每阶结束都写一次，随时能查。
+     */
+    const recordCost = async () => {
+      if (watchdog === undefined) return
+      try {
+        const snap = watchdog.snapshot()
+        await writeState(cwd, project, {
+          cost: {
+            spentUsd: snap.spentUsd,
+            spentCny: snap.spentCny,
+            cnyRate: snap.cnyRate,
+            totalTokens: snap.totalTokens,
+            tokens: snap.tokens,
+            breakdown: snap.breakdown,
+            updatedAt: nowIso(),
+          },
+        })
+      } catch {
+        // 记账失败不能拖垮流水
+      }
+    }
+    /**
+     * 生成完成证据包。只在质检 PASS 之后调一次。
+     *
+     * 五个字段各有来源，拿不到就如实写 null —— 比赛看的是证据，不是好看。
+     */
+    const emitEvidence = async ({ verdict: qaVerdict, issues: qaIssues, acceptableRisks, confirmation }) => {
+      try {
+        // testCommand 默认 auto：先猜一条能跑的，猜不到才算没跑。
+        // 猜出来的命令要连同依据一起记进日志，否则事后看不懂这条命令哪来的。
+        const chosen = settings.testCommand === '' || settings.testCommand === 'auto'
+          ? await detectTestCommand(cwd)
+          : { command: settings.testCommand, why: '配置里写的' }
+        const test = await runTestCommand(
+          chosen.command,
+          // 产物常落在子目录里，探测会把该在哪跑一并告诉我
+          chosen.cwd === undefined || chosen.cwd === '' ? cwd : chosen.cwd,
+          settings.testTimeoutMs,
+        )
+        await logLine(cwd, project, `外部测试（${chosen.why}）：${test.command === '' ? '' : `${test.command} → `}${test.reason}`)
 
+        // 拿不到就用 0 顶上。这里必须写成 ?. 再兜底：watchdog 关掉时是 undefined，
+        // 老版本 Watchdog 上也没有 tokens，少一层兜底整份证据包就写不出来。
+        const tokens = watchdog?.tokens ?? { input: 0, output: 0 }
+        const price = priceOf(settings)
+        const cost = costOf({
+          inputTokens: tokens.input,
+          outputTokens: tokens.output,
+          pricing: price,
+          cnyRate: settings.cnyRate,
+        })
+
+        // 文件行数从快照仓库取；没快照就只给清单，行数 null
+        const gitRun = args => snapshotCommand(cwd, project, args, { timeoutMs: 300000 })
+        const files = await collectFileChanges(gitRun, attempts, buildSummaryFiles(attempts))
+        // 顺手从落盘的 QA_Report.md 再抠一遍风险，防止内存里的那份被截断
+        const qaText = await readArtifact(cwd, project, ARTIFACT.qa)
+        const fromFile = extractRisks(qaText)
+        const state = await readState(cwd, project)
+
+        const built = await buildEvidence({
+          project,
+          artifacts,
+          startedAt: state0StartedAt,
+          intent,
+          requirements,
+          test,
+          cost,
+          counters: {
+            stageRetries: counters.retries,
+            stageCalls: counters.calls,
+            byStage: counters.byStage,
+            reworks: rework,
+            // state.rollbacks 是回滚记录数组（每项带 to/mode/at），长度就是次数。
+            // 别在这儿写数字进去，会把这个数组覆盖掉。
+            rollbacks: Array.isArray(state?.rollbacks) ? state.rollbacks.length : 0,
+            // 返工次数真用完了才算 reached；一次没返工过不算
+            maxReworkReached: maxRework > 0 && rework >= maxRework,
+          },
+          files,
+          qa: {
+            verdict: qaVerdict,
+            reasons: qaIssues,
+            acceptableRisks: fromFile.length > 0 ? fromFile : acceptableRisks,
+          },
+          assumptions: confirmation?.assumptions ?? [],
+        })
+
+        const path = await writeEvidence(artifacts, built)
+        await logLine(cwd, project, `完成证据包：${path}`)
+        return { path, digest: evidenceSummary(built, path) }
+      } catch (error) {
+        // 证据包生成失败不该把已经通过的验收打回去，但必须在日志里留痕
+        await logLine(cwd, project, `证据包生成失败：${messageOf(error)}`)
+        return { path: '', digest: `证据包生成失败：${messageOf(error)}` }
+      }
+    }
+
+    // 证据包要的计数：calls 是每阶调了几次子会话（含第一次），
+    // retries 才是多试的那几次——两者混用会让一次跑通的流程报「重试 3 次」。
+    const counters = { calls: 0, retries: 0, byStage: { plan: 0, build: 0, check: 0 } }
+    const bumpAttempt = (stageKey, attempt) => {
+      counters.calls += 1
+      if (attempt > 0) {
+        counters.retries += 1
+        if (counters.byStage[stageKey] !== undefined) counters.byStage[stageKey] += 1
+      }
+    }
+    // 开局时间取 state.json 里的旧值；第一次跑没有旧值，就用现在。
+    // 下面 writeState 写回同一个值，否则一续跑就把原始开工时间冲掉了。
+    const state0StartedAt = (await readState(cwd, project))?.startedAt ?? nowIso()
     let planText = seed?.planText ?? ''
     let currentTicket = seed?.currentTicket ?? ''
     let buildSummary = seed?.buildSummary ?? ''
@@ -1524,45 +3657,156 @@ export function apply(ctx, config) {
     let needBuild = fromStage <= 3
     const attempts = Array.isArray(seed?.attempts) ? [...seed.attempts] : []
 
+    // 这次有没有视觉产出，一次算准，往下一路带着走——规划、实施、质检三阶都要用。
+    // 判断依据是意图加要求：那是唯一能说明「要交什么」的东西。
+    const aesthetic = resolveAesthetic(settings.aesthetic, intent, requirements.join('\n'))
+    // 这一轮用到的版式骨架，和库的位置。三阶都要引用，所以必须在函数级——
+    // 放进 `if (fromStage <= 2)` 里面，实施和质检会抛 ReferenceError，
+    // 而 node --check 查不出来（那是作用域问题，不是语法问题）。
+    let patterns = []
+    const libraryFile = settings.aestheticLibrary === '' ? libraryPath() : settings.aestheticLibrary
+    // 这次按哪个行当的口径做。用户加在 domainsDir 里的领域也算数——
+    // 这是他改这个插件最省事的一条路：不改代码，加个 JSON。
+    const domainsDir = settings.domainsDir === ''
+      ? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'project-flow', 'domains')
+      : settings.domainsDir
+    const userDomains = await loadUserDomains(readdir, readFile, domainsDir)
+    const picked = resolveDomain(settings.domain, [intent, requirements.join('\n')], userDomains.domains)
+    const domain = picked.domain
+    // 桌面工具要不要露面：有视觉产出、或者行当本来就要在软件里核对时才提。
+    // 写后端这种活提它纯属噪音，会让模型去翻一堆跟任务无关的工具。
+    const useDesktop = shouldUseDesktop(settings.desktopTools, aesthetic.enabled, domain.id)
+
     await logLine(cwd, project, `开工（${mode}），从第 ${fromStage} 段起`)
+    await logLine(cwd, project, `行当：${domain.name}（${picked.reason}）`)
     await writeState(cwd, project, {
+      domain: { id: domain.id, name: domain.name, reason: picked.reason },
       stage: Math.min(fromStage, 4),
       status: 'running',
       intent,
       requirements,
       maxRework,
-      startedAt: nowIso(),
+      startedAt: state0StartedAt,
       interruptedAt: undefined,
       lastError: undefined,
       routes: {
         intent: settings.intentModel === '' ? '继承主对话' : settings.intentModel,
-        plan: `${settings.planProvider === '' ? settings.provider : settings.planProvider}/${settings.planModel === '' ? '继承' : settings.planModel}`,
-        build: `${settings.buildProvider === '' ? settings.provider : settings.buildProvider}/${settings.buildModel === '' ? '继承' : settings.buildModel}`,
-        check: `${settings.checkProvider === '' ? settings.provider : settings.checkProvider}/${settings.checkModel === '' ? '继承' : settings.checkModel}`,
+        plan: `${settings.planProvider === '' ? '默认路由' : settings.planProvider}/${settings.planModel === '' ? '继承' : settings.planModel}`,
+        build: `${settings.buildProvider === '' ? '默认路由' : settings.buildProvider}/${settings.buildModel === '' ? '继承' : settings.buildModel}`,
+        check: `${settings.checkProvider === '' ? '默认路由' : settings.checkProvider}/${settings.checkModel === '' ? '继承' : settings.checkModel}`,
       },
     })
 
     if (fromStage <= 2) {
-      await saveArtifact(cwd, project, '01-intent.md', ticketBlock(
-        '确定的意图',
-        `${intent}\n\n## 用户要求\n\n${requirements.map((line, index) => `${index + 1}. ${line}`).join('\n')}`,
-      ))
+      // Record what stage 1 actually established, not just its conclusion: the
+      // acceptance step needs to see whether the intent was asked for or guessed,
+      // and every assumption named here is something to verify at the end.
+      const convergence = confirmation === undefined
+        ? ''
+        : [
+          '',
+          '## 意图确认',
+          '',
+          `- 问过用户 ${confirmation.questionsAsked} 个问题`,
+          `- 开跑时的把握：${confirmation.confidence} / 100`,
+          ...(confirmation.overridden
+            ? [`- 低于门槛放行，依据：${confirmation.overrideReason}`]
+            : []),
+          '- 盲区清单（五个维度都有结论才放行）：',
+          ...Object.entries(confirmation.blindspots ?? {})
+            .map(([key, line]) => `  - ${BLINDSPOT_LABELS[key] ?? key}：${line}`),
+          ...(confirmation.assumptions.length === 0
+            ? ['- 没有未确认的假设']
+            : ['- 未提问、按默认值定的地方：', ...confirmation.assumptions.map(line => `  - ${line}`)]),
+        ].join('\n')
+      const existingRequirement = await readArtifact(cwd, project, ARTIFACT.requirement)
+      // 续跑时 confirmation 是空的：这时候 requriement 已经在磁盘上，而且带着
+      // 第 1 阶的盲区清单。用内存里那点 intent/requirements 盖一遍，只会把
+      // 意图确认那段弄丢，第 4 阶质检就没得核了。所以只有真开跑（有 confirmation）
+      // 或者文件根本不在的时候才写。
+      if (confirmation !== undefined || existingRequirement === undefined || existingRequirement.trim() === '') {
+        await saveArtifact(cwd, project, ARTIFACT.requirement, ticketBlock(
+          '需求',
+          `${intent}\n\n## 用户要求\n\n${requirements.map((line, index) => `${index + 1}. ${line}`).join('\n')}${convergence}`,
+        ))
+      }
       await writeState(cwd, project, { stage: 2, status: 'planning' })
+      // ── 审美采集：去网上找骨架，攒进库 ──────────────────
+      //
+      // 放在规划之前，因为它要影响任务书。搜不到不影响后面：库里已有的照用，
+      // 库是空的就按老样子跑，只是这次没有骨架可借。
+      if (aesthetic.enabled === true) {
+        let library = await loadLibrary(libraryFile)
+        const wantsSearch = settings.aestheticSearch === 'always'
+          || (settings.aestheticSearch === 'auto' && aesthetic.enabled === true)
+        if (wantsSearch) {
+          const existing = library.patterns
+            .filter(pattern => aesthetic.carriers.includes(pattern.carrier))
+            .slice(0, 8)
+            .map(pattern => `- ${pattern.name}：${pattern.structure}`)
+            .join('\n')
+          const carrierLabels = AESTHETIC_CARRIER_LABELS(aesthetic.carriers)
+          const collected = await runStage(ctx, stageOptions({
+            provider: settings.provider,
+            llmProvider: settings.planProvider,
+            model: settings.planModel,
+            label: `${project} 审美采集`,
+            stageKey: 'search',
+            prompt: SEARCH_RULES(carrierLabels, Math.max(settings.aestheticPatterns + 2, 5), existing),
+          }))
+          noteRoute(collected.routeNote)
+          const parsed = collected.ok ? parseJsonBlock(collected.text, 'patterns') : undefined
+          const incoming = Array.isArray(parsed?.patterns) ? parsed.patterns : []
+          if (incoming.length > 0) {
+            const merged = mergePatterns(library, incoming)
+            library = merged.library
+            await saveLibrary(library, libraryFile)
+            await logLine(cwd, project, `审美采集：新增 ${merged.added} 条骨架，合并 ${merged.merged} 条`)
+          } else {
+            await logLine(cwd, project, `审美采集：这次没拿到新骨架${collected.ok ? '' : `（${collected.diagnostic ?? collected.stopReason}）`}`)
+          }
+        }
+        patterns = pickPatterns(library, aesthetic.carriers, settings.aestheticPatterns)
+        if (patterns.length > 0) {
+          await writeState(cwd, project, {
+            aestheticPatterns: patterns.map(pattern => ({ id: pattern.id, name: pattern.name })),
+          })
+        }
+        await logLine(cwd, project, `用上 ${patterns.length} 条骨架：${patterns.map(pattern => pattern.name).join('、') || '（库还是空的）'}`)
+      }
+      // 记一笔：这一轮为什么启用了审美约束、命中的是哪类载体。
+      // 质检和事后复盘都要看得到，否则「为什么这次多了这些要求」会说不清。
+      if (aesthetic.enabled === true) {
+        await writeState(cwd, project, {
+          aesthetic: { mode: aesthetic.mode, carriers: aesthetic.carriers, reason: aesthetic.reason },
+        })
+        await logLine(cwd, project, `审美约束：${aesthetic.reason}`)
+      }
+      // 规划不再从内存拿 intent 变量，而是读刚落的 Requirement.md——
+      // 这样它和用户之间就只剩这一个文件。
+      const requirementText = await readArtifact(cwd, project, ARTIFACT.requirement)
       const planned = await runStage(ctx, stageOptions({
-        provider: settings.planProvider === '' ? settings.provider : settings.planProvider,
+        provider: settings.provider,
+        llmProvider: settings.planProvider,
         model: settings.planModel,
         label: `${project} 规划`,
-        prompt: PLANNER_PROMPT(intent, requirements, constraints, (await listFiles(cwd)).join('\n')),
+        stageKey: 'plan',
+        prompt: PLANNER_PROMPT(requirementText, constraints, (await listFiles(cwd)).join('\n'))
+          + (aesthetic.enabled === true ? `${planNote(aesthetic.carriers)}\n${ceilingPlanNote(aesthetic.carriers)}\n${describePatterns(patterns)}` : '')
+          + domainPlanNote(domain),
       }))
       noteRoute(planned.routeNote)
+      await watchdog?.afterStage(planned)
+      await recordCost()
       cancelled()
       if (!planned.ok) {
+        const why = diagnoseEmptyError(planned.stopReason, planned.diagnostic)
         await writeState(cwd, project, {
           stage: 2,
           status: `规划失败：${planned.stopReason}`,
-          lastError: planned.diagnostic ?? planned.stopReason,
+          lastError: why,
         })
-        await logLine(cwd, project, `规划失败：${planned.stopReason} ${planned.diagnostic ?? ''}`)
+        await logLine(cwd, project, `规划失败：${planned.stopReason}｜${why}`)
         return craft({
           outcome: 'blocked',
           stage: 2,
@@ -1570,16 +3814,22 @@ export function apply(ctx, config) {
           plan: '',
           buildSummary: '',
           verdict: `规划环节重试 ${settings.maxStageRetries} 次后仍未正常结束（${planned.stopReason}）`,
-          issues: planned.diagnostic === undefined ? [] : [planned.diagnostic],
-          note: '停在这里，没有进入实施，避免无效消耗。修好上游后跑 project_resume 从这一段接着来。',
+          issues: [why],
+          note: await writeNextStep(cwd, project, explainStop({
+            stage: 2,
+            verdict: '规划没跑完',
+            reason: `规划这一阶连续试了 ${settings.maxStageRetries + 1} 次都没正常结束：${why}。`,
+            resumable: true,
+            next: '直接「继续」会重试规划，Requirement.md 不动——前面问过你的东西不用再答一遍。',
+          })),
         })
       }
-      const plan = parseJsonBlock(planned.text)
+      const plan = parseJsonBlock(planned.text, 'buildTicket')
       planText = typeof plan?.plan === 'string' ? plan.plan : planned.text.slice(0, 600)
       currentTicket = typeof plan?.buildTicket === 'string' && plan.buildTicket.trim() !== ''
         ? plan.buildTicket
         : planned.text
-      await saveArtifact(cwd, project, '02-plan.md', ticketBlock(
+      await saveArtifact(cwd, project, ARTIFACT.plan, ticketBlock(
         '规划与施工任务书',
         `${planText}\n\n## 施工任务书\n\n${currentTicket}`,
       ))
@@ -1594,7 +3844,13 @@ export function apply(ctx, config) {
         plan: planText,
         buildSummary: '',
         verdict: '没有拿到施工任务书，进不了实施',
-        note: '02-plan.md 里没有可用的施工任务书。补上之后跑 project_resume。',
+        note: await writeNextStep(cwd, project, explainStop({
+          stage: 2,
+          verdict: '没拿到施工任务书',
+          reason: `规划跑完了，但 ${ARTIFACT.plan} 里没有「## 施工任务书」这一节，实施阶照着做的东西不存在。`,
+          resumable: true,
+          next: `要么你自己把任务书补进 ${ARTIFACT.plan} 再「继续」，要么让它重跑规划。`,
+        })),
       })
     }
 
@@ -1609,21 +3865,31 @@ export function apply(ctx, config) {
         // The pre-build snapshot is what "roll this attempt back" means later.
         const before = await snap(`实施前 R${rework + 1}`)
         const built = await runStage(ctx, stageOptions({
-          provider: settings.buildProvider === '' ? settings.provider : settings.buildProvider,
+          provider: settings.provider,
+          llmProvider: settings.buildProvider,
           model: settings.buildModel,
-          label: `${project} 实施${rework === 0 ? '' : ` R${rework}`}`,
-          prompt: `# 施工任务书\n\n${currentTicket}\n\n${BUILDER_RULES(rework > 0)}`,
+          // 轮次用 rework+1：rework 是「已经返工过几次」，返工 1 次说明这是第 2 轮。
+          // 之前写成 R${rework}，结果快照说「实施前 R2」、日志标签说「实施 R1」，
+          // 对着日志数轮次会数错。
+          label: `${project} 实施${rework === 0 ? '' : ` R${rework + 1}`}`,
+          stageKey: 'build',
+          // 实施只读 Plan.md；返工时额外读上一轮的 QA_Report.md。
+          // 读什么由 STAGE_IO 决定，不在这里手工拼内存变量。
+          prompt: `${BUILDER_RULES(rework)}${aesthetic.enabled === true ? `\n${buildRules(aesthetic.carriers)}\n${describePatterns(patterns)}` : ''}${domainBuildRules(domain)}${useDesktop ? desktopBuildNote() : ''}\n\n${await stageContext(cwd, project, 3, rework > 0 ? ['qa'] : [])}`,
         }))
         noteRoute(built.routeNote)
+        await watchdog?.afterStage(built)
+        await recordCost()
         cancelled()
         if (!built.ok) {
+          const why = diagnoseEmptyError(built.stopReason, built.diagnostic)
           await writeState(cwd, project, {
             stage: 3,
             status: `实施失败：${built.stopReason}`,
             rework,
-            lastError: built.diagnostic ?? built.stopReason,
+            lastError: why,
           })
-          await logLine(cwd, project, `实施失败：${built.stopReason}`)
+          await logLine(cwd, project, `实施失败：${built.stopReason}｜${why}`)
           return craft({
             outcome: 'blocked',
             stage: 3,
@@ -1631,13 +3897,19 @@ export function apply(ctx, config) {
             plan: planText,
             buildSummary: '',
             verdict: `实施环节重试 ${settings.maxStageRetries} 次后仍未正常结束（${built.stopReason}）`,
-            issues: built.diagnostic === undefined ? [] : [built.diagnostic],
-            note: '停在这里，等你决定下一步。任务书和产物都在磁盘上，修好上游后跑 project_resume 接着干。',
+            issues: [why],
+            note: await writeNextStep(cwd, project, explainStop({
+            stage: 3,
+            verdict: '实施没跑完',
+            reason: `实施这一阶连续试了 ${settings.maxStageRetries + 1} 次都没正常结束：${why}。`,
+            resumable: true,
+            next: '「继续」会重跑实施，规划那一段不重做。如果同一个错反复出现，多半是任务书写得没法照着做，先看 run.log 再决定改任务书。',
+          })),
           })
         }
-        const build = parseJsonBlock(built.text)
+        const build = parseJsonBlock(built.text, 'summary')
         buildSummary = typeof build?.summary === 'string' ? build.summary : built.text.slice(0, 800)
-        await saveArtifact(cwd, project, `03-build-${rework + 1}.md`, ticketBlock('实施自述', buildSummary))
+        await appendArtifact(cwd, project, ARTIFACT.log, ticketBlock(`实施 R${rework + 1}`, buildSummary))
         // Record what this attempt touched, so a precise rollback knows which
         // files to put back without needing the builder to be honest later.
         const claimed = normalizePaths(build?.files)
@@ -1664,71 +3936,175 @@ export function apply(ctx, config) {
         status: rework === 0 ? 'checking' : `checking R${rework}`,
         rework,
       })
+
+      // 先把质检要看的东西准备好：三个文件 + diff，视觉类任务再加预览图。
+      const qaText = `${QA_PROMPT(
+        await readArtifact(cwd, project, ARTIFACT.requirement) ?? '',
+        await readArtifact(cwd, project, ARTIFACT.plan) ?? '',
+        await readArtifact(cwd, project, ARTIFACT.log) ?? '',
+        await attemptDiff(cwd, project, attempts),
+      )}${aesthetic.enabled === true ? checkRules(aesthetic.carriers) : ''}${domainQaChecks(domain)}${useDesktop ? desktopQaNote() : ''}`
+
+      // 有预览图就喂进去。喂不了（模型不支持看图）也有退路：prompt 里已经写了
+      // 「没有预览图就写审美未核」，不会静默放行。
+      const preview = aesthetic.enabled === true && settings.aestheticImages === true
+        // 只喂 3 张、总量压到 2MB：8 张 922KB 的图 base64 之后 1.2MB，
+        // 请求会被直接拒掉（0.4 秒就 error，不是超时）。质检看的是整体观感，
+        // 三张代表性页面足够判断，再多只会把请求撑爆。
+        ? await previewImageParts(cwd, project, 3, 2 * 1024 * 1024)
+        : { parts: [], note: '没启用' }
+      if (aesthetic.enabled === true) {
+        await logLine(cwd, project, `质检输入：${preview.note}`)
+      }
+
       const checked = await runStage(ctx, stageOptions({
-        provider: settings.checkProvider === '' ? settings.provider : settings.checkProvider,
+        provider: settings.provider,
+        llmProvider: settings.checkProvider,
         model: settings.checkModel,
-        label: `${project} 自检${rework === 0 ? '' : ` R${rework}`}`,
-        prompt: CHECKER_PROMPT(intent, requirements, planText, currentTicket, buildSummary),
+        label: `${project} 质检${rework === 0 ? '' : ` R${rework}`}`,
+        stageKey: 'check',
+        // 质检只读三个文件加一份 diff，不碰内存里的 intent / planText / buildSummary。
+        // 它要判断的是「落盘的东西够不够」，不是「有人在对话里说了什么」。
+        // diff 从快照仓库算，是这一轮真实改了什么——自述可以说假话，diff 不会。
+        // 视觉类任务还要把预览图一并塞进去：看不见就别评。
+        prompt: qaText,
+        promptParts: qaText === '' ? undefined : [
+          { type: 'text', text: qaText },
+          ...preview.parts,
+        ],
       }))
       noteRoute(checked.routeNote)
+      await watchdog?.afterStage(checked)
+      await recordCost()
       cancelled()
       if (!checked.ok) {
+        const why = diagnoseEmptyError(checked.stopReason, checked.diagnostic)
         await writeState(cwd, project, {
           stage: 4,
-          status: `自检失败：${checked.stopReason}`,
+          status: `质检失败：${checked.stopReason}`,
           rework,
-          lastError: checked.diagnostic ?? checked.stopReason,
+          lastError: why,
         })
-        await logLine(cwd, project, `自检失败：${checked.stopReason}`)
+        await logLine(cwd, project, `质检失败：${checked.stopReason}｜${why}`)
         return craft({
           outcome: 'blocked',
           stage: 4,
           rework,
           plan: planText,
           buildSummary,
-          verdict: `自检环节重试 ${settings.maxStageRetries} 次后仍未正常结束（${checked.stopReason}）`,
-          issues: checked.diagnostic === undefined ? [] : [checked.diagnostic],
-          note: '停在这里，等你决定下一步。跑 project_resume 可以从自检段重来。',
+          verdict: `质检环节重试 ${settings.maxStageRetries} 次后仍未正常结束（${checked.stopReason}）`,
+          issues: [why],
+          note: await writeNextStep(cwd, project, explainStop({
+            stage: 4,
+            verdict: '质检没跑完',
+            reason: `质检这一阶连续试了 ${settings.maxStageRetries + 1} 次都没正常结束：${why}。注意这不是判了 FAIL，是这个环节本身没跑完。`,
+            resumable: true,
+            next: '「继续」会重跑质检，实施那一段不重做，省一次子会话。',
+          })),
         })
       }
 
-      const check = parseJsonBlock(checked.text)
-      verdict = typeof check?.verdict === 'string' ? check.verdict : checked.text.slice(0, 400)
-      const issues = Array.isArray(check?.issues)
-        ? check.issues.map(item => (typeof item === 'string'
-          ? item
-          : `${item?.item ?? ''}：${item?.problem ?? ''}`.trim()))
+      const check = parseJsonBlock(checked.text, 'verdict')
+      let rawVerdict = typeof check?.verdict === 'string' ? check.verdict.trim().toUpperCase() : ''
+      // 模型偶尔不按 JSON 给结论，但判词一般是写了的。
+      //
+      // 实测踩过：质检老老实实跑了五分钟、把每一页都核了，最后没用 ```json 围栏，
+      // 于是一句结论都解析不到，整轮被判「没给出 PASS/FAIL」白扔。
+      // 这里退一步：正文里找判词，取最后出现的那个——结论通常写在末尾。
+      if (rawVerdict === '') {
+        const text = typeof checked.text === 'string' ? checked.text : ''
+        const upper = text.toUpperCase()
+        const lastFail = upper.lastIndexOf('FAIL')
+        const lastPass = upper.lastIndexOf('PASS')
+        if (lastFail > lastPass) rawVerdict = 'FAIL'
+        else if (lastPass > -1) rawVerdict = 'PASS'
+        await logLine(cwd, project, rawVerdict === ''
+          ? `质检既没 JSON 也没判词，正文 ${text.length} 字：${text.slice(0, 200).replace(/\s+/gu, ' ')}`
+          : `质检没按 JSON 回，从正文里认出结论 ${rawVerdict}（正文 ${text.length} 字）`)
+      }
+      const passed = rawVerdict === 'PASS'
+      verdict = rawVerdict === '' ? '质检没给出 PASS/FAIL' : rawVerdict
+
+      // 骨架的反馈：这一轮用过的那几条，质检过了加分，没过减分。
+      // 没有这个闭环，库只会越来越多，不会越来越准。
+      if (patterns.length > 0 && aesthetic.enabled === true) {
+        try {
+          const current = await loadLibrary(libraryFile)
+          const judged = feedbackPatterns(current, patterns.map(pattern => pattern.id), passed ? 'PASS' : 'FAIL')
+          if (judged.touched > 0) {
+            await saveLibrary(judged.library, libraryFile)
+            await logLine(cwd, project, `骨架反馈：${judged.touched} 条记为 ${passed ? 'PASS' : 'FAIL'}`)
+          }
+        } catch {
+          // 反馈失败不该影响这一轮结论
+        }
+      }
+      // 只收 reasons，最多 5 条。上一轮那份「修正任务书」不再存在，
+      // 返工依据就是这几条意见，所以每条都得写清哪里不达标。
+      const parsedIssues = Array.isArray(check?.reasons)
+        ? check.reasons.filter(item => typeof item === 'string' && item.trim() !== '').slice(0, 5)
         : []
-      await saveArtifact(cwd, project, `04-check-${rework + 1}.md`, ticketBlock(
-        '自检结论',
-        `${verdict}\n\n${issues.map(line => `- ${line}`).join('\n')}`,
+      // 没解析出 JSON、但正文里确实写了东西：把正文前一段当理由留下来。
+      // 一条理由都没有的 FAIL 只能停机，那一轮质检的五分钟就白跑了。
+      const rawText = typeof checked.text === 'string' ? checked.text.trim() : ''
+      const issues = parsedIssues.length > 0 || rawText === ''
+        ? parsedIssues
+        : [`质检没按 JSON 回，以下是它的原文（前 1200 字）：\n${rawText.slice(0, 1200)}`]
+      // 质检自己说「知道但接受」的风险，进证据包的 remaining_risks
+      const acceptableRisks = Array.isArray(check?.acceptable_risks)
+        ? check.acceptable_risks.filter(item => typeof item === 'string' && item.trim() !== '').slice(0, 8)
+        : []
+      await saveArtifact(cwd, project, ARTIFACT.qa, ticketBlock(
+        `质检结论：${verdict}`,
+        [
+          verdict,
+          issues.length === 0 ? '' : `## 核过 / 不达标\n\n${issues.map(line => `- ${line}`).join('\n')}`,
+          // 单列一节，格式固定，证据包按标题抠条目
+          `## 可接受的风险\n\n${acceptableRisks.length === 0
+            ? '（无）'
+            : acceptableRisks.map(line => `- ${line}`).join('\n')}`,
+        ].filter(part => part !== '').join('\n\n'),
       ))
 
-      if (check?.pass === true) {
-        await writeState(cwd, project, { stage: 5, status: 'ready-for-acceptance', rework, verdict })
-        await saveArtifact(cwd, project, '05-report.md', ticketBlock(
-          '交接给验收',
-          `结论：${verdict}\n\n## 方案\n\n${planText}\n\n## 实施自述\n\n${buildSummary}`,
-        ))
-        await logLine(cwd, project, `通过（返工 ${rework} 次）`)
+      if (passed) {
+        await writeState(cwd, project, { stage: 4, status: 'passed', rework, verdict })
+        await logLine(cwd, project, `质检通过（返工 ${rework} 次）`)
+
+        // 验收的最后一步：跑外部测试拿 exit code，再把整轮的事实写成 JSON。
+        // 质检说 PASS 只代表「按需求做的」，测试才是「能不能跑」——两件事分开记。
+        // 落盘失败多半是瞬时问题（临时文件被占、git 还没写完索引），重试一次再认。
+        let evidence
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          evidence = await emitEvidence({
+            verdict,
+            issues,
+            acceptableRisks,
+            confirmation,
+          })
+          if (evidence.path !== '') break
+          if (attempt === 0) await logLine(cwd, project, '证据包没落盘，重试一次')
+        }
         return craft({
           outcome: 'passed',
-          stage: 5,
+          stage: 4,
           rework,
           plan: planText,
           buildSummary,
           verdict,
           issues,
+          evidence: evidence?.path ?? '',
+          evidenceDigest: evidence?.digest ?? '',
           note: rework === 0
-            ? '一次自检通过。接下来在主对话里对照用户原始要求做验收汇报。'
-            : `返工 ${rework} 次后通过。验收时说明返工原因。`,
+            ? `一次质检通过。产物在 ${artifacts}。\n${evidence?.digest ?? ''}`
+            : `返工 ${rework} 次后通过。\n${evidence?.digest ?? ''}`
         })
       }
 
-      const correction = typeof check?.correctionTicket === 'string' ? check.correctionTicket.trim() : ''
-      if (correction === '') {
-        await writeState(cwd, project, { stage: 4, status: 'check-failed-no-ticket', rework })
-        await logLine(cwd, project, '自检判不合格但没给修正任务书')
+      // 质检只给 PASS/FAIL。一条 reason 都没有的 FAIL 没法照着改，
+      // 按规则停机，不盲目返工。
+      if (issues.length === 0) {
+        await writeState(cwd, project, { stage: 4, status: 'qa-failed-no-reasons', rework })
+        await logLine(cwd, project, '质检判 FAIL 但没给原因')
         return craft({
           outcome: 'blocked',
           stage: 4,
@@ -1736,8 +4112,14 @@ export function apply(ctx, config) {
           plan: planText,
           buildSummary,
           verdict,
-          issues,
-          note: '自检判不合格但没给出可执行的修正任务书，按规则停机，不盲目返工。',
+          issues: [],
+          note: await writeNextStep(cwd, project, explainStop({
+            stage: 4,
+            verdict: '质检判 FAIL 但没给理由',
+            reason: `质检判了 FAIL，但 ${ARTIFACT.qa} 里一条能照着改的修改点都没有。没有修改点的返工只能瞎改，所以不返。`,
+            resumable: true,
+            next: '「继续」会让它重跑质检，通常能拿到具体理由；要是老这样，说明任务书里的要求太抽象，得先把要求写具体。',
+          })),
         })
       }
       rework += 1
@@ -1752,11 +4134,18 @@ export function apply(ctx, config) {
           buildSummary,
           verdict,
           issues,
-          note: `连续 ${rework - 1} 次返工仍未通过，按规则停机交给你定夺：放宽要求、改方案，还是放弃。继续循环只会空烧。`,
+          note: await writeNextStep(cwd, project, explainStop({
+            stage: 4,
+            verdict: `返工 ${rework - 1} 次仍未通过`,
+            reason: issues.length === 0
+              ? `返工上限 ${maxRework} 次用完了，最后一次是「${verdict}」但没留下具体修改点。`
+              : `返工上限 ${maxRework} 次用完了，最后一次仍卡在：${issues.slice(0, 3).join('；')}`,
+            resumable: true,
+            next: '三条路：你自己动手改；把要求放宽（改 Requirement.md）再「继续」；或者放弃这个项目。继续循环下去只会空烧钱，所以故意停在这里。',
+          })),
         })
       }
-      currentTicket = correction
-      await saveArtifact(cwd, project, `03-correction-${rework}.md`, ticketBlock('修正任务书', correction))
+      // 修正任务书不再生成：第三阶返工时读的是 QA_Report.md 本身。
       needBuild = true
     }
   }
@@ -2042,6 +4431,164 @@ export function apply(ctx, config) {
     },
   })
 
+  /**
+   * 开工前先看要花多少钱。
+   *
+   * 这是用户反复提的那个要求：「执行任务前需要估算整个流程要消耗多少人民币」。
+   * 做成工具而不是只塞进 project_run 的返回值，是因为开工前的决定点在这里——
+   * 用户看过这个数才好决定要不要跑、要不要先砍几条要求。
+   */
+  const estimateTool = defineTool({
+    name: 'project_estimate',
+    description: '开工前估算这个项目跑完四阶要花多少人民币（按各阶模型单价分别算）。回答「这活大概多少钱」用这个，别用 project_status——那个只有已经花掉的。',
+    parameters: {
+      requirements: {
+        type: 'integer',
+        description: '这次列了几条要求，影响规划段的输入量。不填按 8 条估。',
+      },
+      cwd: {
+        type: 'string',
+        description: '.project-flow 所在的绝对目录；不填就用当前对话的工作目录。',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['line', 'cny', 'usd'],
+        properties: {
+          line: { type: 'string' },
+          cny: { type: 'number' },
+          usd: { type: 'number' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.line }],
+    },
+    async execute(args) {
+      const settings = settingsOf()
+      const estimate = estimateCost(settings, { requirements: args.requirements ?? 8 })
+      // 每个模型都要标清楚这个价是怎么来的：估的就是估的，不能拿去对账。
+      const mark = row => CONFIDENCE_LABEL[row.confidence] ?? row.confidence
+      const estimatedCount = estimate.byStage.filter(row => row.confidence === 'family' || row.confidence === 'fallback').length
+      const lines = [
+        `开工前预估：约 ¥${estimate.cny}（$${estimate.usd}，汇率 ${settings.cnyRate}）——这是「一次过」的账，不含返工`,
+        '',
+        '| 阶段 | 模型 | 单价 $/M（入·出） | 输入 token | 输出 token | 估算 | 价的来源 |',
+        '|---|---|---|---|---|---|---|',
+        ...estimate.byStage.map(row => `| ${row.label} | ${row.model} | ${row.priceInput}·${row.priceOutput} | ${row.inputTokens.toLocaleString()} | ${row.outputTokens.toLocaleString()} | ¥${row.cny} | ${mark(row)} |`),
+        '',
+        `返工一轮（重跑实施+质检）约再加 ¥${estimate.perRework.cny}。配置里返工上限 ${settings.maxRework} 次，真全用满最多约 ¥${(estimate.cny + estimate.perRework.cny * settings.maxRework).toFixed(2)}。`,
+        estimatedCount === 0
+          ? ''
+          : `其中 ${estimatedCount} 档的单价是按型号族估算的，不是厂商报价——按它算的预算要留余量；要精确就用 /flow-set 价格 模型名 输入价 输出价。`,
+        '',
+        estimate.note,
+        '跑起来之后，每阶结束会把真实 token 和分模型账单写进 state.json 的 cost，用 project_status 或 /flow-cost 看实际数。',
+      ].filter(line => line !== '')
+      return { line: lines.join('\n'), cny: estimate.cny, usd: estimate.usd }
+    },
+  })
+
+  /**
+ * 把「开工前预估」和「跑完之后实际花了多少」两段文字挂到 project_run 的返回上。
+ *
+ * 用户提过两件事，都在这里兑现：
+ *   1) 执行任务前要能估算整个流程要花多少人民币；
+ *   2) 项目完成后要按各个模型的费率统计成人民币。
+ *
+ * 实际值从 state.json 的 cost 字段读——那是每阶结束落盘的，比内存里的
+ * watchdog 快照可靠：进程中途重启过，内存那份就没了，磁盘那份还在。
+ */
+async function decorateCost(result, settings, requirements, cwd) {
+  if (result === null || typeof result !== 'object') return result
+  const money = value => `¥${Number(value ?? 0).toFixed(2)}`
+
+  // 预估：开工前那一份。跑完了也留着，好跟实际比一比估得准不准。
+  const estimate = estimateCost(settings, {
+    requirements: Array.isArray(requirements) ? requirements.length : 0,
+  })
+  const estimateLine = [
+    `开工前预估：约 ${money(estimate.cny)}（$${estimate.usd}，不含返工）`,
+    ...estimate.byStage.map(row => `  ${row.label}（${row.model}）：${money(row.cny)} · ${CONFIDENCE_LABEL[row.confidence] ?? row.confidence}`),
+    `  返工一轮约再加 ${money(estimate.perRework.cny)}`,
+  ].join('\n')
+
+  // 实际：从 state.json 读回来。
+  let costLine = ''
+  try {
+    const state = await readState(cwd, result.project)
+    const cost = state?.cost
+    if (cost !== undefined && cost !== null) {
+      const rows = Array.isArray(cost.breakdown) ? cost.breakdown : []
+      costLine = [
+        `实际花费：${money(cost.spentCny)}（$${Number(cost.spentUsd ?? 0).toFixed(4)}，汇率 ${cost.cnyRate ?? 7.2}）`,
+        ...(rows.length === 0
+          ? []
+          : [
+            `  按模型分账：`,
+            ...rows.map(row => `    ${row.model}：${money(row.estimatedCny)}（输入 ${Number(row.inputTokens).toLocaleString()} / 输出 ${Number(row.outputTokens).toLocaleString()} token）`),
+          ]),
+      ].join('\n')
+    }
+  } catch {
+    // 读不到就不写这一段，别让记账拖垮结果
+  }
+
+  return { ...result, estimate: estimateLine, cost: costLine }
+}
+
+// 开新项目前先看这里：同一个目录里上次确认过的五格结论，能沿用就别再问一遍。
+  // 这道门控的初衷是别拿猜测当事实，不是让用户每次开工都重填一张表。
+  const contextTool = defineTool({
+    name: 'project_context',
+    description: '取这个工作流目录上次确认过的五个盲区结论和假设。开新任务前先调它：能沿用的直接沿用、照原样交给 project_run，只问这次确实变了的那几格。',
+    parameters: {
+      cwd: {
+        type: 'string',
+        description: '.project-flow 所在的绝对目录；不填就用当前对话的工作目录。',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['found', 'line'],
+        properties: {
+          found: { type: 'boolean' },
+          line: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{ type: 'text', text: value.line }],
+    },
+    async execute(args, exec) {
+      const cwd = args.cwd !== undefined && isAbsolute(args.cwd) ? args.cwd : cwdOf(ctx, exec.agent)
+      const remembered = await readRememberedContext(cwd)
+      if (remembered === undefined) {
+        return {
+          found: false,
+          line: [
+            '这个目录还没有确认过的结论，五格要一个一个问。',
+            `问完之后把它们交给 project_run，会自动记到 .project-flow/${CONTEXT_FILE}，下次就能沿用。`,
+          ].join('\n'),
+        }
+      }
+      const blindspots = remembered.blindspots ?? {}
+      const assumptions = Array.isArray(remembered.assumptions) ? remembered.assumptions : []
+      const labelOf = key => BLINDSPOT_LABELS[key] ?? key
+      const line = [
+        `上次确认于 ${remembered.savedAt ?? '未知时间'}${remembered.project === undefined ? '' : `（项目 ${remembered.project}）`}：`,
+        ...DIMENSION_KEYS.map(key => `- ${labelOf(key)}：${typeof blindspots[key] === 'string' && blindspots[key] !== '' ? blindspots[key] : '（上次没结论）'}`),
+        ...(assumptions.length === 0
+          ? ['- 假设：无']
+          : ['- 假设：', ...assumptions.map(item => `  - ${item}`)]),
+        '',
+        '能沿用的照原样交上去，别改字；只有这次确实变了的才重新问用户。',
+        '五格仍然要全部有结论——门控看的是「有没有具体结论」，不是「是不是这次写的」。',
+      ].join('\n')
+      return { found: true, line }
+    },
+  })
+
   const statusTool = defineTool({
     name: 'project_status',
     description: '看一个项目现在跑到第几段，或者列出全部项目。只给状态灯，不给过程日志。',
@@ -2063,18 +4610,34 @@ export function apply(ctx, config) {
         properties: {
           line: { type: 'string' },
           projects: { type: 'array', items: { type: 'string' } },
+          evidence: { type: 'string' },
+          evidenceText: { type: 'string' },
         },
       },
       render: (_args, value) => [{
         type: 'text',
-        text: value.projects.length === 0 ? value.line : [value.line, ...value.projects].join('\n'),
+        text: [
+          value.projects.length === 0 ? value.line : [value.line, ...value.projects].join('\n'),
+          ...(value.evidenceText === undefined || value.evidenceText === '' ? [] : ['', value.evidenceText]),
+        ].join('\n'),
       }],
     },
     async execute(args, exec) {
       const cwd = args.cwd !== undefined && isAbsolute(args.cwd) ? args.cwd : cwdOf(ctx, exec.agent)
       if (args.project !== undefined) {
-        const state = await readState(cwd, assertProjectName(args.project))
-        return { line: statusLine(state), projects: [] }
+        const project = assertProjectName(args.project)
+        const state = await readState(cwd, project)
+        // 验收过的项目顺手把证据包读回来：比赛要取数，不该让人去翻目录。
+        const evidence = await readEvidence(stateDir(cwd, project))
+        const path = join(stateDir(cwd, project), EVIDENCE_FILE)
+        return {
+          line: statusLine(state),
+          projects: [],
+          evidence: evidence === undefined ? '' : path,
+          evidenceText: evidence === undefined
+            ? '还没有完成证据包（跑通一次质检 PASS 才会生成）'
+            : `${evidenceSummary(evidence, path)}\n\n${JSON.stringify(evidence, null, 2)}`,
+        }
       }
       const lines = await listProjectLines(cwd)
       return { line: lines.length === 0 ? '还没有项目' : `${lines.length} 个项目：`, projects: lines }
@@ -2083,7 +4646,7 @@ export function apply(ctx, config) {
 
   const modelsTool = defineTool({
     name: 'project_models',
-    description: '看五段各用什么模型。第 1 段标了插件改不了，只能你在界面顶部切。只读。',
+    description: '看四阶各用什么模型。第 1 阶标了插件改不了，只能你在界面顶部切。只读。',
     parameters: {},
     output: {
       schema: {
@@ -2099,7 +4662,9 @@ export function apply(ctx, config) {
     async execute() {
       const settings = settingsOf()
       const stage = (number, label, provider, model, note) => {
-        const route = model === '' ? `继承主对话模型（${provider}）` : `${provider}/${model}`
+        // provider 说的是「这个子会话怎么起」（spawn 是本地起一个），不是模型。
+        // 模型留空时子会话直接继承主对话正在用的那个，别把 spawn 当作模型前缀显示。
+        const route = model === '' ? '继承主对话模型' : `${provider}/${model}`
         return `${number} ${label}：${route}${note === '' ? '' : ` —— ${note}`}`
       }
       return {
@@ -2108,12 +4673,13 @@ export function apply(ctx, config) {
           stage(1, '问意图', '主对话', settings.intentModel, settings.intentModel === ''
             ? '由界面顶部的模型选择决定，插件改不了'
             : `期望 ${settings.intentModel}，但实际仍由界面顶部决定，插件改不了`),
-          stage(2, '规划', settings.planProvider === '' ? settings.provider : settings.planProvider, settings.planModel, ''),
-          stage(3, '实施', settings.buildProvider === '' ? settings.provider : settings.buildProvider, settings.buildModel, ''),
-          stage(4, '自检', settings.checkProvider === '' ? settings.provider : settings.checkProvider, settings.checkModel, ''),
+          stage(2, '规划', settings.planProvider === '' ? '默认路由' : settings.planProvider, settings.planModel, ''),
+          stage(3, '实施', settings.buildProvider === '' ? '默认路由' : settings.buildProvider, settings.buildModel, ''),
+          stage(4, '质检', settings.checkProvider === '' ? '默认路由' : settings.checkProvider, settings.checkModel, ''),
           stage(5, '验收', '主对话', '', '由界面顶部的模型选择决定，插件改不了'),
           `返工上限：${settings.maxRework} 次；并发项目：${settings.maxConcurrentProjects}`,
           `自愈：单段失败重试 ${settings.maxStageRetries} 次，单段超时 ${Math.round(settings.stageTimeoutMs / 1000)} 秒，锁超过 ${Math.round(settings.staleLockMs / 60000)} 分钟无心跳算遗留`,
+          '换模型：在界面顶部切主对话模型，没单独指定的段就都跟着变；只想换某一段用 project_set_model',
           `快照：${settings.snapshotEnabled === true ? '每次实施前后各打一张，可用 project_rollback 回滚' : '已关闭（snapshotEnabled=false）'}`,
           `版权：${COPYRIGHT}`,
           `许可：${LICENSE_NOTICE}`,
@@ -2126,12 +4692,12 @@ export function apply(ctx, config) {
   // conversation, while a command's `text` has no surface that displays it.
   const setTool = defineTool({
     name: 'project_set_model',
-    description: '改某一阶段用的模型，改完立即生效不用重启。stage 取 规划/实施/自检 或 plan/build/check；model 留空表示恢复成继承当前模型。',
+    description: '改某一阶段用的模型，改完立即生效不用重启。stage 取 规划/实施/质检 或 plan/build/check；model 留空表示恢复成继承当前模型。',
     parameters: {
       stage: {
         type: 'string',
         required: true,
-        description: '要改的阶段：规划（第2段）、实施（第3段）、自检（第4段）。',
+        description: '要改的阶段：规划（第2阶）、实施（第3阶）、质检（第4阶）。',
       },
       model: {
         type: 'string',
@@ -2154,11 +4720,11 @@ export function apply(ctx, config) {
       const map = {
         规划: 'planModel', plan: 'planModel',
         实施: 'buildModel', build: 'buildModel',
-        自检: 'checkModel', check: 'checkModel',
+        质检: 'checkModel', check: 'checkModel',
       }
       const key = map[args.stage]
       if (key === undefined) {
-        return { ok: false, line: `不认识的阶段「${args.stage}」。用 规划 / 实施 / 自检。` }
+        return { ok: false, line: `不认识的阶段「${args.stage}」。用 规划 / 实施 / 质检。` }
       }
       const value = (args.model ?? '').trim()
       if (value === '' || value === '清空' || value === 'reset') {
@@ -2182,6 +4748,8 @@ export function apply(ctx, config) {
     const offSnapshots = ctx.tools.register(snapshotsTool)
     const offRollback = ctx.tools.register(rollbackTool)
     const offStatus = ctx.tools.register(statusTool)
+    const offContext = ctx.tools.register(contextTool)
+    const offEstimate = ctx.tools.register(estimateTool)
     const offModels = ctx.tools.register(modelsTool)
     const offSet = ctx.tools.register(setTool)
     return () => {
@@ -2191,6 +4759,8 @@ export function apply(ctx, config) {
       offSnapshots()
       offRollback()
       offStatus()
+      offContext()
+      offEstimate()
       offModels()
       offSet()
     }
@@ -2198,21 +4768,345 @@ export function apply(ctx, config) {
 
   // Human-facing slash commands: the fastest route from the composer,
   // with no panel to crash and no client bundle to keep in sync.
-  const commands = ctx.get('commands')
-  if (commands !== undefined) {
-    ctx.effect(() => {
+  // Deferred injection, not a one-shot probe: `ctx.get('commands')` is
+  // evaluated once during apply, so a commands service that becomes available
+  // later would leave every slash command permanently unregistered with no
+  // error. `ctx.inject` runs this block whenever the service appears.
+  // 客户端入口表在宿主这边：`ctx.clientModules.graph()` 就是页面启动时拿到的那份。
+  // 面板不出现有两种可能——宿主没把这一行放进图里，或者放进去了但浏览器没加载。
+  // 这两条修法完全不同，所以先把它变成一个能问出来的问题，别再靠猜。
+  let clientModules
+  ctx.inject(['clientModules'], modulesCtx => {
+    clientModules = modulesCtx.get('clientModules')
+  })
+
+  // 浏览器那半边到底跑到哪一步了，从这边看不见。所以让它反过来打这个宿主路由：
+  // apply 跑起来打一次（stage=apply），第一次渲染打一次（stage=render）。
+  // 宿主记一笔，/flow-diag 读出来——不用开控制台就能分辨
+  // 「bundle 没物化」和「物化了但没渲染」这两件完全不同的事。
+  const clientHits = []
+  // LLM 注册表：本机装了哪些 provider、每个 provider 下有哪些模型，只有它能回答。
+  // 之前客户端把三个模型名写死在代码里——别人的 dsh 里可能一个都没有。
+  let llm
+  ctx.inject(['llm'], llmCtx => {
+    llm = llmCtx.get('llm')
+  })
+
+  /**
+   * 活着的会话表：用它把一个 sessionId 反查成「这个会话在哪个目录」。
+   *
+   * 必须走 ctx.inject 拿到，不能直接 ctx.get('agents')——Cordis 对没在 inject
+   * 里声明的服务是「访问即抛」，外面再包 try/catch 也只会得到 undefined。
+   * 之前就是栽在这儿：状态栏只带着 sid 来问目录，宿主这边 quietly 拿不到 agents，
+   * 于是每次都回 empty，状态栏整块空着。
+   */
+  let agents
+  ctx.inject(['agents'], agentsCtx => {
+    agents = agentsCtx.get('agents')
+  })
+
+  /** 本机可用的模型，按 provider 分组。取不到的 provider 单独记下，不静默丢掉。 */
+  const listModelCatalog = async () => {
+    if (llm === undefined) return { providers: [], error: 'llm 服务取不到' }
+    let providers = []
+    try {
+      providers = llm.listProviders() ?? []
+    } catch (error) {
+      return { providers: [], error: `listProviders 失败：${messageOf(error)}` }
+    }
+    const groups = []
+    for (const provider of providers) {
+      try {
+        const models = await llm.listModels(provider.id)
+        groups.push({
+          id: provider.id,
+          name: typeof provider.name === 'string' ? provider.name : provider.id,
+          models: (models ?? []).map(model => ({
+            id: model.id,
+            name: typeof model.name === 'string' && model.name !== '' ? model.name : model.id,
+          })),
+        })
+      } catch {
+        // 单个 provider 挂了不该连累整张表，但要让调用方知道它存在过
+        groups.push({ id: provider.id, name: provider.id, models: [], failed: true })
+      }
+    }
+    return { providers: groups.filter(group => group.models.length > 0 || group.failed === true) }
+  }
+
+  /**
+   * 刷新「本机有哪些模型」这份缓存。
+   *
+   * 价目表要覆盖用户真能选的模型，否则换个模型就没法估预算——
+   * 这是用户明确提过的要求：「检测设备中的可用模型，都做出费率，
+   * 释放选择模型的自由」。
+   *
+   * 探测失败不是错误：留着上一次的结果，实在没有就空着，
+   * 价目表仍然按内置 + 型号族给每个模型定价。
+   */
+  const refreshDetectedModels = async () => {
+    try {
+      const catalog = await listModelCatalog()
+      const ids = []
+      const seen = new Set()
+      for (const group of catalog.providers ?? []) {
+        for (const model of group.models ?? []) {
+          if (typeof model?.id !== 'string' || model.id === '' || seen.has(model.id)) continue
+          seen.add(model.id)
+          ids.push(model.id)
+        }
+      }
+      // 一个都没读到时别把上一次的好数据冲掉
+      if (ids.length > 0) detectedModelIds = ids
+      return { ids, error: catalog.error }
+    } catch (error) {
+      return { ids: detectedModelIds, error: messageOf(error) }
+    }
+  }
+
+  /**
+   * 生效的价目表：用户配置 + 内置已知 + 本机检测到的模型逐个定价。
+   * 预算熔断和开工预估都从这里取，保证同一个模型只有一种价。
+   */
+  const priceTableNow = settings => resolvePriceTable(settings.priceTable, detectedModelIds)
+
+  // 插件一装好就把本机的模型探一遍：第一次估价时就有数，不用等用户点开面板。
+  // 不 await——探测失败也不该拖慢插件启动。
+  void refreshDetectedModels().catch(() => undefined)
+  ctx.inject(['webServer'], webCtx => {
+    const webServer = webCtx.get('webServer')
+    if (webServer === undefined) return
+    webCtx.effect(() => {
+      const offPing = webServer.register({
+        kind: 'exact',
+        path: '/plugins/dsh-project-flow/ping',
+        handler: (req, res) => {
+          let stage = ''
+          try {
+            stage = new URL(req.url ?? '/', 'http://localhost').searchParams.get('stage') ?? ''
+          } catch {
+            stage = ''
+          }
+          clientHits.push({ stage, at: nowIso() })
+          // 留够条数：现在客户端每一步都报，20 条装不下一次刷新
+          while (clientHits.length > 80) clientHits.shift()
+          // 只留在内存里给 /flow-diag 读。
+          // 之前还往插件安装目录写 client-hits.jsonl，那是排查期间的自救手段——
+          // 装到别人机器上，往自己的安装目录写文件是不该做的事（可能只读、也会留垃圾）。
+          res.writeHead(204, { 'cache-control': 'no-store' })
+          res.end()
+        },
+      })
+
+      // 模型清单：客户端下拉的选项全部来自这里，代码里不再写死模型名。
+      // 别人的 dsh 里装了什么就用什么；一个都没有就如实返回空表。
+      const offModels = webServer.register({
+        kind: 'exact',
+        path: '/plugins/dsh-project-flow/models',
+        handler: (req, res) => {
+          void (async () => {
+            try {
+              const catalog = await listModelCatalog()
+              const body = JSON.stringify(catalog)
+              res.writeHead(200, {
+                'content-type': 'application/json; charset=utf-8',
+                'cache-control': 'no-store',
+              })
+              res.end(body)
+            } catch (error) {
+              res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
+              res.end(JSON.stringify({ providers: [], error: messageOf(error) }))
+            }
+          })()
+        },
+      })
+
+      // 状态栏不显示的时候，光盯着界面分不清三件事：
+      // 宿主算错了、宿主算对了但浏览器没拿到、浏览器拿到了但没渲染。
+      // 这个路由把它们一次说清——顺带报出当前真正在跑的是哪个版本。
+      const offDiag = webServer.register({
+        kind: 'exact',
+        path: '/plugins/dsh-project-flow/diag',
+        handler: (req, res) => {
+          void (async () => {
+            let version = ''
+            try {
+              const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+              version = typeof pkg.version === 'string' ? pkg.version : ''
+            } catch {
+              version = '读不到'
+            }
+            // 带 ?cwd= 就现场算那一个目录，省得为了验证一个路径去开会话：
+            // 宿主的逻辑对不对，一条 URL 就能问清楚。
+            // 带 ?sid= 则走「会话 → 目录」那条真正的解析链，把中间每一步报出来。
+            let probe = null
+            try {
+              const url = new URL(req.url ?? '/', 'http://localhost')
+              const cwd = url.searchParams.get('cwd')
+              const sid = url.searchParams.get('sid')
+              if (typeof cwd === 'string' && cwd !== '') {
+                const snap = await panelSnapshot(cwd, settingsOf())
+                probe = {
+                  cwd,
+                  root: snap.root,
+                  inside: snap.inside,
+                  watching: snap.watching,
+                  willCreate: snap.willCreate ?? null,
+                  projects: snap.projects.map(item => `${item.project}:第${item.stage}阶 ${item.status}`),
+                }
+              } else if (typeof sid === 'string' && sid !== '') {
+                // 状态栏走的就是这条：只有 sid，没有路径。
+                const liveAgent = agents?.get?.(sid)
+                const fromAgent = liveAgent === undefined ? undefined : cwdOf(ctx, liveAgent)
+                const fromDisk = await cwdFromSessionStore(sid)
+                probe = {
+                  sid,
+                  agentsService: agents === undefined ? '取不到' : '有',
+                  agentFound: liveAgent !== undefined,
+                  cwdFromAgent: fromAgent ?? null,
+                  cwdFromDisk: fromDisk ?? null,
+                  resolved: (fromAgent ?? fromDisk) ?? null,
+                }
+              }
+            } catch (error) {
+              probe = { error: messageOf(error) }
+            }
+            const body = JSON.stringify({
+              version,
+              clientHits: clientHits.slice(),
+              lastPanel: lastPanelReport,
+              probe,
+            }, null, 2)
+            res.writeHead(200, {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            })
+            res.end(body)
+          })()
+        },
+      })
+
+      // 状态栏的数据出口。命令那条路只用来触发计算，真数据从这儿取——
+      // commands.execute 的返回值形状不可靠，实测宿主算成功了客户端却拿到 ok=false。
+      // 走 HTTP 就绕开了那层包装，不依赖任何插件间的调用约定。
+      //
+      // 用一个会话 id 问出它的工作目录。状态栏那条 HTTP 路只有 sid，没有路径；
+      // 宿主这边认得会话，可以直接问。会话不在内存里就问不出来，返回 undefined，
+      // 调用方如实回 empty，而不是拿别人的数据顶上。
+      const resolveSessionCwd = async sid => {
+        try {
+          // 优先用活着的会话表：注入了才拿得到，见上面 agents 的说明。
+          const live = agents?.get?.(sid)
+          if (live !== undefined) {
+            const fromLive = cwdOf(ctx, live)
+            if (typeof fromLive === 'string' && isAbsolute(fromLive) && fromLive !== '') return fromLive
+          }
+          // 会话不在内存里（冷会话、刚重启、或者 agents 没注入上）：
+          // 退到磁盘上的会话记录，它的 identity.cwd 就是当时的目录。
+          return await cwdFromSessionStore(sid)
+        } catch {
+          return undefined
+        }
+      }
+      const offPanel = webServer.register({
+        kind: 'exact',
+        path: '/plugins/dsh-project-flow/panel',
+        handler: (req, res) => {
+          void (async () => {
+            let body
+            try {
+              const url = new URL(req.url ?? '/', 'http://localhost')
+              const cwd = url.searchParams.get('cwd')
+              const sessionId = url.searchParams.get('sid')
+              const sid = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined
+
+              // 有 cwd 就用；没有就拿 sid 去问宿主「这个会话的工作目录在哪」。
+              //
+              // 这一步是必须的：客户端那边的 workspaceFiles 服务在有些 profile 里
+              // 根本不存在（实测本项目就是 svc-nofiles），它连自己的目录都读不到，
+              // 更别说把 cwd 传上来了。状态栏因此整块空着——数据在这边明明算得出来。
+              // 宿主自己认得会话，就别要求浏览器先知道路径。
+              let resolved = typeof cwd === 'string' && cwd !== '' ? cwd : undefined
+              if (resolved === undefined && sid !== undefined) {
+                resolved = await resolveSessionCwd(sid)
+              }
+
+              const snap = resolved === undefined
+                ? undefined
+                : await panelSnapshot(resolved, settingsOf(), undefined, sid)
+              body = JSON.stringify(snap === null || snap === undefined ? { empty: true } : snap)
+            } catch (error) {
+              body = JSON.stringify({ empty: true, error: messageOf(error) })
+            }
+            res.writeHead(200, {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            })
+            res.end(body)
+          })()
+        },
+      })
+
+      return () => {
+        offPing()
+        offModels()
+        offDiag()
+        offPanel()
+      }
+    })
+  })
+
+  ctx.inject(['commands'], commandsCtx => {
+    const commands = commandsCtx.get('commands')
+    commandsCtx.effect(() => {
       const offFlow = commands.register({
         name: 'flow',
-        description: '开工作模式：把当前任务按五段跑（问意图→规划→实施→自检→验收）',
+        description: '开工作模式：把当前任务按四阶跑（需求→规划→实施→质检）',
         input: { hint: '直接描述任务；留空则先问你' },
-        handler: invocation => {
+        handler: async invocation => {
+          let gateCwd = cwdOf(commandsCtx, invocation.agent)
+          const gateSettings = settingsOf()
+          // 不在工作流目录里就先替他建出来，然后把这次的工作目录指过去。
+          // 之后调 project_run 时会显式带上 cwd，所以这里改的值要一路传下去。
+          //
+          // 但配了绝对 flowRoot 就不挪：那代表用户明确说了「只在那儿用」。
+          // 擅自换地方等于把他带到一个错的目录里开工，底下会另起一个
+          // .project-flow，项目就散了。
+          let created = false
+          if (!flowRootConfigured(gateSettings)
+            && gateSettings.autoCreateFlowDir === true
+            && flowModeOf(gateSettings) === 'strict'
+            && !insideFlow(gateCwd, gateSettings)) {
+            const ensured = await ensureFlowRoot(gateCwd, gateSettings)
+            if (ensured.created === true) {
+              gateCwd = ensured.root
+              created = true
+            }
+          }
+          if (!insideFlow(gateCwd, gateSettings)) {
+            return { kind: 'error', text: flowGateMessage(gateCwd, gateSettings) }
+          }
+          // 一旦确认在工作流目录里，就把模型配置落一份：状态栏立刻从「未启用」变成可用
+          void writePanelFile(gateCwd, gateSettings)
           const text = invocation.rawInput.trim()
           const ask = text === ''
             ? '我要开工作模式跑一个任务，但我还没说是什么。请先问我一个问题，问出我要做什么。'
             : `我要开工作模式跑这个任务：${text}`
           return {
             kind: 'success',
-            text: `${ask}\n\n从现在起按工作模式执行：一次只问一个问题，问清意图，和我确认逐条要求清单，然后调用 project_run。`,
+            text: [
+              ask,
+              '',
+              '从现在起按工作模式执行。第 1 段是硬门槛，不是走过场：',
+              `· 用 ask_user_question 一次只问一个问题，问到你对我的真实意图有 ${INTENT_CONFIDENCE_FLOOR} 分把握为止；`,
+              '· 每答一次重新评估，够了就停，别凑问题；',
+              '· 我问过几个问题、你最后的把握是多少、哪些地方是你自己定的默认值，都要在调 project_run 时交上来，',
+              `  低于 ${INTENT_CONFIDENCE_FLOOR} 分或一个问题都没问过，工具会直接报错、不开跑；`,
+              '· 如果我说「就按这个做、别再问了」，传 override: true 并把我这句话写进 overrideReason。',
+              ...(created === true
+                ? [`· 调 project_run 时带上 cwd: "${gateCwd}"——工作目录已经建在这里，别再用会话默认目录。`]
+                : []),
+            ].join('\n'),
           }
         },
       })
@@ -2220,7 +5114,7 @@ export function apply(ctx, config) {
         name: 'flow-status',
         description: '看当前项目跑到第几段、返工几次',
         handler: async invocation => {
-          const cwd = cwdOf(ctx, invocation.agent)
+          const cwd = cwdOf(commandsCtx, invocation.agent)
           const lines = await listProjectLines(cwd)
           return {
             kind: 'success',
@@ -2230,24 +5124,39 @@ export function apply(ctx, config) {
       })
       const offModelsCmd = commands.register({
         name: 'flow-models',
-        description: '看五段各用什么模型',
-        handler: () => {
+        description: '看四阶各用什么模型',
+        handler: async () => {
           const settings = settingsOf()
-          const route = (provider, model) => (model === '' ? `继承（${provider}）` : `${provider}/${model}`)
+          const route = (llmProvider, model) => (model === '' ? '继承主对话' : `${llmProvider}/${model}`)
+          // 可用模型从 LLM 注册表现读，不写死。别人的 dsh 里装了什么就显示什么。
+          const catalog = await listModelCatalog()
+          const available = catalog.providers.length === 0
+            ? [`  （没读到可用模型${catalog.error === undefined ? '' : `：${catalog.error}`}）`]
+            : catalog.providers.map(group => group.failed === true
+              ? `  ${group.name}（${group.id}）：读取失败`
+              : `  ${group.name}（${group.id}）：${group.models.map(model => model.id).join(', ')}`)
           return {
             kind: 'success',
             text: [
-              '五段分工与模型：',
-              `1 问意图：${settings.intentModel === '' ? '主对话当前模型' : settings.intentModel}（问清你要什么；主对话模型，插件改不了）`,
-              `2 规划：${route(settings.planProvider === '' ? settings.provider : settings.planProvider, settings.planModel)}（出施工任务书）`,
-              `3 实施：${route(settings.buildProvider === '' ? settings.provider : settings.buildProvider, settings.buildModel)}（照任务书干活）`,
-              `4 自检：${route(settings.checkProvider === '' ? settings.provider : settings.checkProvider, settings.checkModel)}（挑毛病，不合格打回）`,
-              '5 验收：主对话当前模型（对照你的要求逐条核；主对话模型，插件改不了）',
+              '四阶分工与模型：',
+              `1 需求：${settings.intentModel === '' ? '主对话当前模型' : settings.intentModel}（问清你要什么；主对话模型，插件改不了）`,
+              `2 规划：${route(settings.planProvider === '' ? '默认路由' : settings.planProvider, settings.planModel)}（出施工任务书）`,
+              `3 实施：${route(settings.buildProvider === '' ? '默认路由' : settings.buildProvider, settings.buildModel)}（照任务书干活）`,
+              `4 质检：${route(settings.checkProvider === '' ? '默认路由' : settings.checkProvider, settings.checkModel)}（挑毛病，不合格打回）`,
               `返工上限 ${settings.maxRework} 次，并发 ${settings.maxConcurrentProjects} 个项目`,
               `自愈：单段失败重试 ${settings.maxStageRetries} 次，单段超时 ${Math.round(settings.stageTimeoutMs / 1000)} 秒，锁超过 ${Math.round(settings.staleLockMs / 60000)} 分钟无心跳算遗留`,
               `快照：${settings.snapshotEnabled === true ? '每次实施前自动打一张，可回滚' : '已关闭（snapshotEnabled=false）'}`,
+              `审美：${settings.aesthetic === 'off'
+                ? '关掉了，不注入排版规矩'
+                : settings.aesthetic === 'always'
+                  ? '一律注入（PPT/网页/卡片/文档的硬规矩 + 中文排版）'
+                  : 'auto：只在做 PPT/网页/卡片/文档时才注入'}`,
+              '',
+              '本机可用模型（现读的，不是写死的）：',
+              ...available,
               '',
               '改模型：/flow-set 实施 hy4flash',
+              '带 provider 的模型写成：/flow-set 实施 deepseek deepseek-v4.1-flash',
               `配置存于：${overrideFile()}`,
               `版权：${COPYRIGHT}　dsh-project-flow 由刘适开发与维护`,
               `许可：${LICENSE_NOTICE}`,
@@ -2261,7 +5170,7 @@ export function apply(ctx, config) {
         description: '接续被中断的项目：按磁盘上的产物重建上下文，从中断那段接着跑',
         input: { hint: '项目名；留空则先列出所有项目' },
         handler: async invocation => {
-          const cwd = cwdOf(ctx, invocation.agent)
+          const cwd = cwdOf(commandsCtx, invocation.agent)
           const project = invocation.rawInput.trim()
           if (project === '') {
             const lines = await listProjectLines(cwd)
@@ -2290,7 +5199,7 @@ export function apply(ctx, config) {
         description: '体检 .project-flow：遗留锁、损坏的 state.json、没收尾的阶段',
         input: { hint: 'fix 表示顺手修；留空只报告' },
         handler: async invocation => {
-          const cwd = cwdOf(ctx, invocation.agent)
+          const cwd = cwdOf(commandsCtx, invocation.agent)
           const fix = invocation.rawInput.trim().toLowerCase() === 'fix'
           const actions = await sweep(cwd, settingsOf(), undefined, fix)
           return {
@@ -2301,6 +5210,348 @@ export function apply(ctx, config) {
           }
         },
       })
+      // ── 状态栏的三个动作 ────────────────────────────────────
+      // 状态栏（client.js）通过 remote.commands.execute 调这三个。
+      // 它们都是用户点的，进会话日志是该有的：用户做过什么要留痕。
+      const offStopCmd = commands.register({
+        name: 'flow-stop',
+        description: '停掉正在跑的项目：进度存盘，之后可以直接继续，已经跑过的段不重做',
+        input: { hint: '项目名；留空则停掉当前所有在跑的' },
+        handler: invocation => {
+          if (panelStops.size === 0) {
+            return { kind: 'success', text: '现在没有正在跑的项目，没有可停的。' }
+          }
+          const want = invocation.rawInput.trim()
+          const targets = want === '' ? [...panelStops.keys()] : [want]
+          const lines = []
+          for (const name of targets) {
+            const entry = panelStops.get(name)
+            if (entry === undefined) {
+              lines.push(`${name}：没在跑`)
+              continue
+            }
+            entry.controller.abort(new StopRequested(name))
+            lines.push(`${name}：已停，进度都在磁盘上。点状态栏的「继续」，或者跑 /flow-continue ${name}，从断点接着来。`)
+          }
+          return { kind: 'success', text: lines.join('\n') }
+        },
+      })
+
+      const offContinueCmd = commands.register({
+        name: 'flow-continue',
+        description: '从断点继续一个停住的项目：已经跑过的段不重做',
+        input: { hint: '项目名；留空则自动挑最近停住的那个' },
+        handler: async invocation => {
+          const cwd = cwdOf(commandsCtx, invocation.agent)
+          const settings = settingsOf()
+          if (!insideFlow(cwd, settings)) {
+            return { kind: 'error', text: flowGateMessage(cwd, settings) }
+          }
+          const wanted = invocation.rawInput.trim()
+          const project = wanted === '' ? await pickResumable(cwd, settings) : wanted
+          if (project === undefined) {
+            return { kind: 'success', text: '没有停住的项目可续。用 /flow 开一个新的。' }
+          }
+          if (panelStops.has(project) || running.has(project)) {
+            return { kind: 'error', text: `${project} 正在跑。要重新开始就先 /flow-stop ${project}。` }
+          }
+          if (running.size >= settings.maxConcurrentProjects) {
+            return { kind: 'error', text: `同时只能跑 ${settings.maxConcurrentProjects} 个项目，先等一个跑完。` }
+          }
+          const plan = await buildResumePlan(cwd, project, settings)
+          if (plan.kind === 'no-state') {
+            return { kind: 'error', text: `找不到 ${project} 的 state.json，按产物也重建不出来。${plan.healed.join('；')}` }
+          }
+          if (plan.kind === 'no-intent') {
+            return { kind: 'error', text: `${project} 的 state.json 里没记下当初的意图和要求，接不上。` }
+          }
+          if (plan.kind === 'already-passed') {
+            return { kind: 'success', text: `${project} 四阶已经走完，没有要续的活。` }
+          }
+          if (plan.kind === 'no-ticket') {
+            return { kind: 'error', text: `${project} 没有可用的施工任务书（${ARTIFACT.plan} 缺失或格式不对），从实施段接不上。` }
+          }
+          // 不 await：命令要立刻返回，状态栏靠 .project-flow 的文件变化自己刷。
+          // 也故意不用 invocation.signal——那个信号跟着这次命令请求走，
+          // 请求一结束就把整轮续跑掐了。
+          const run = executeRun({ ...plan.options, parent: invocation.agent, signal: undefined })
+          run.catch(error => { void logLine(cwd, project, `续跑失败：${messageOf(error)}`) })
+          return {
+            kind: 'success',
+            text: `${project}：从第 ${plan.stage} 段接着跑（第${STAGE_LABEL[plan.stage] ?? '?'}）。已经跑过的段不重做。`,
+          }
+        },
+      })
+
+      /**
+       * 看钱。用户明确要求过「项目完成后按各个模型的费率统计成人民币」。
+       *
+       * 数据源是 state.json 里的 cost 字段（每阶结束落盘），不是证据包——
+       * 证据包只有 PASS 之后才有，中途停住就查不到账，等于白记。
+       */
+      const offCostCmd = commands.register({
+        name: 'flow-cost',
+        description: '看一个项目花了多少：分模型统计的 token 与人民币',
+        input: { hint: '项目名；留空则列出全部有账的项目' },
+        handler: async invocation => {
+          const cwd = cwdOf(commandsCtx, invocation.agent)
+          const wanted = invocation.rawInput.trim()
+          const money = value => `¥${Number(value ?? 0).toFixed(2)}`
+
+          const renderOne = (name, state) => {
+            const cost = state?.cost
+            if (cost === undefined || cost === null) {
+              // 还在跑、或者这个项目是旧版本跑的：没有分模型账单，只有熔断快照里的总数。
+              const spent = state?.watchdog?.spentUsd
+              return spent === undefined || spent === null
+                ? `${name}：还没有花费记录（第 ${state?.stage ?? '?'} 阶）。跑到第 2 阶结束就会开始记。`
+                : `${name}：约 $${Number(spent).toFixed(4)}（旧版记录，没有分模型明细）`
+            }
+            const rows = Array.isArray(cost.breakdown) ? cost.breakdown : []
+            return [
+              `${name}：${money(cost.spentCny)}（约 $${Number(cost.spentUsd ?? 0).toFixed(4)}，汇率 ${cost.cnyRate ?? 7.2}）`,
+              `累计 ${Number(cost.totalTokens ?? 0).toLocaleString()} token（输入 ${Number(cost.tokens?.input ?? 0).toLocaleString()} / 输出 ${Number(cost.tokens?.output ?? 0).toLocaleString()}）`,
+              ...(rows.length === 0
+                ? ['（没有分模型明细）']
+                : [
+                  '| 模型 | 输入 | 输出 | 单价（$/M 入·出） | 估算 |',
+                  '|---|---|---|---|---|',
+                  ...rows.map(row => `| ${row.model} | ${Number(row.inputTokens).toLocaleString()} | ${Number(row.outputTokens).toLocaleString()} | ${row.priceInput}·${row.priceOutput} | ${money(row.estimatedCny)} |`),
+                ]),
+              cost.updatedAt === undefined ? '' : `更新于 ${cost.updatedAt}`,
+            ].filter(line => line !== '').join('\n')
+          }
+
+          if (wanted !== '') {
+            const state = await readState(cwd, wanted)
+            if (state === undefined) return { kind: 'error', text: `没有「${wanted}」这个项目。` }
+            return { kind: 'success', text: renderOne(wanted, state) }
+          }
+
+          const watch = await watchRootOf(cwd, settingsOf())
+          let names = []
+          try {
+            const entries = await readdir(join(watch, '.project-flow'), { withFileTypes: true })
+            names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort()
+          } catch {
+            names = []
+          }
+          const blocks = []
+          let totalCny = 0
+          for (const name of names) {
+            const state = await readState(watch, name)
+            if (state === undefined) continue
+            if (state.cost === undefined && state.watchdog?.spentUsd === undefined) continue
+            totalCny += Number(state.cost?.spentCny ?? 0)
+            blocks.push(renderOne(name, state))
+          }
+          if (blocks.length === 0) {
+            return { kind: 'success', text: '还没有任何花费记录。跑到第 2 阶结束就会开始记。' }
+          }
+          return {
+            kind: 'success',
+            text: [...blocks, '', `合计：${money(totalCny)}`].join('\n\n'),
+          }
+        },
+      })
+
+      /**
+       * 本机每个可选模型的费率，以及这个数是怎么来的。
+       *
+       * 用户的要求是「检测设备中的可用模型，都做出费率，释放选择模型的自由」。
+       * 所以这里把注册表读到的模型逐个列出来，标清楚哪个是内置价、
+       * 哪个是估算、哪个是兜底——估的就是估的，不能让人当成报价去算预算。
+       */
+      const offPricesCmd = commands.register({
+        name: 'flow-prices',
+        description: '看本机所有可用模型的费率：哪个是已知价、哪个是估算',
+        handler: async invocation => {
+          const settings = settingsOf()
+          const probed = await refreshDetectedModels()
+          const models = detectedModelIds
+          if (models.length === 0) {
+            return {
+              kind: 'success',
+              text: [
+                '没读到本机可用模型，价目表只能用内置的那几个。',
+                probed.error === undefined ? '' : `原因：${probed.error}`,
+                '这只影响「估价」，不影响跑任务——模型路由是 DSH 自己管的。',
+              ].filter(line => line !== '').join('\n'),
+            }
+          }
+          const overrides = parseOverrideTable(settings.priceTable)
+          const catalog = priceCatalog(models, overrides)
+          const grouped = { exact: [], builtin: [], family: [], fallback: [] }
+          for (const row of catalog.rows) grouped[row.confidence].push(row)
+
+          const fmt = row => `  ${row.model}  ${row.input}/${row.output}  ${CONFIDENCE_LABEL[row.confidence]}${row.confidence === 'family' ? `（${row.label}）` : ''}`
+          const lines = [
+            `本机可用模型 ${models.length} 个，费率单位是「美元/百万 token」，写作 输入/输出：`,
+            '',
+            ...(grouped.exact.length === 0 ? [] : ['你配的：', ...grouped.exact.map(fmt)]),
+            ...(grouped.builtin.length === 0 ? [] : ['内置已知价：', ...grouped.builtin.map(fmt)]),
+            ...(grouped.family.length === 0 ? [] : ['按型号族估算：', ...grouped.family.map(fmt)]),
+            ...(grouped.fallback.length === 0 ? [] : ['认不出型号，按最贵兜底：', ...grouped.fallback.map(fmt)]),
+            '',
+            `汇率 ${settings.cnyRate}（美元 → 人民币）。`,
+            '要精确就写进配置的 priceTable，或者：/flow-set 价格 模型名 输入价 输出价',
+            '「估算」那几档只是量级参考，不是厂商报价——按它算出来的预算要留余量。',
+          ]
+          return { kind: 'success', text: lines.join('\n') }
+        },
+      })
+
+      /**
+       * 这里原来注册过一个 `/flow-panel` 命令，专门给状态栏取数据用。
+       *
+       * 已经删掉，原因很重要：命令服务每执行一次都会往会话里追加
+       * `command/run` 和带 text 的 `command/done`，界面把它们当消息渲染——
+       * 于是「打开状态栏」这个纯查看动作，会在对话框里留下一条 JSON。
+       * 用户报的「点一下对话框里就多一段看不懂的字」，根子就在这儿。
+       *
+       * 现在状态栏只走 HTTP 端口取数据，一次调用都不进会话。
+       * 这个命令不再注册，所以就算某个旧缓存的前端还在调它，
+       * 也只会得到「没有这个命令」——按宿主的规则，未知命令不写日志，
+       * 对话里不会再出现任何东西。
+       */
+
+      // 一条命令回答「为什么看不见状态栏」，不用开浏览器控制台。
+      const offPatternsCmd = commands.register({
+        name: 'flow-patterns',
+        description: '看版式库：攒了多少条骨架、哪些真被用过并过关',
+        handler: async () => {
+          const settings = settingsOf()
+          const file = settings.aestheticLibrary === '' ? libraryPath() : settings.aestheticLibrary
+          const library = await loadLibrary(file)
+          const summary = librarySummary(library)
+          const lines = [
+            `版式库：${file}`,
+            summary.total === 0
+              ? '库还是空的。做一次视觉类任务就会去网上搜骨架，搜到的会存进来。'
+              : `共 ${summary.total} 条（内置 ${summary.builtin} 条 + 采集 ${summary.learned} 条）`
+                + ` · 按载体：${Object.entries(summary.byCarrier).map(([id, count]) => `${AESTHETIC_CARRIER_LABELS([id])} ${count}`).join('，')}`,
+            summary.total === 0 ? '' : `被用过 ${summary.tried} 条，其中过关过 ${summary.proven} 条`,
+            '',
+            ...(summary.total === 0
+              ? []
+              : library.patterns
+                .slice()
+                .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
+                .slice(0, 20)
+                .map(pattern => `- [${(pattern.score ?? 0) >= 0 ? '+' : ''}${pattern.score ?? 0}] ${pattern.name}（${AESTHETIC_CARRIER_LABELS([pattern.carrier])}）用 ${pattern.used ?? 0} 次 / 过 ${pattern.wins ?? 0} 次：${pattern.structure}`)),
+            '',
+            `审美模式：${settings.aesthetic}；采集：${settings.aestheticSearch}；每次取 ${settings.aestheticPatterns} 条`,
+          ]
+          return { kind: 'success', text: lines.filter(line => line !== '').join('\n') }
+        },
+      })
+      const offDomainCmd = commands.register({
+        name: 'flow-domain',
+        description: '看领域配置：内置有哪些行当、你自己加的在不在、这次会用哪个',
+        handler: async () => {
+          const settings = settingsOf()
+          const dir = settings.domainsDir === ''
+            ? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'project-flow', 'domains')
+            : settings.domainsDir
+          const user = await loadUserDomains(readdir, readFile, dir)
+          const lines = [
+            `领域目录：${dir}`,
+            `当前配置：domain=${settings.domain}`,
+            '',
+            `内置 ${BUILTIN_DOMAINS.length} 个：${DOMAIN_IDS.join(' / ')}`,
+            ...BUILTIN_DOMAINS.map(item => `  - ${item.id}（${item.name}）：交付 ${item.deliverables.length} 项，验收 ${item.qaChecks.length} 条`),
+            '',
+            user.domains.length === 0
+              ? '你自己加的领域：还没有。放一个 JSON 到上面那个目录就行，不用改代码。'
+              : `你自己加的 ${user.domains.length} 个：${user.domains.map(item => `${item.id}（${item.name}）`).join(' / ')}`,
+            ...(user.problems.length === 0 ? [] : ['', '有问题的文件：', ...user.problems.map(line => `  - ${line}`)]),
+            '',
+            '一个领域 JSON 长这样（最少这四个字段）：',
+            '{',
+            '  "id": "bakery",',
+            '  "name": "烘焙",',
+            '  "keywords": ["面包", "配方", "发酵"],',
+            '  "deliverables": ["配方表", "工艺曲线"],',
+            '  "planNote": ["写清发酵温度与时间"],',
+            '  "buildRules": ["配方按烘焙百分比写"],',
+            '  "qaChecks": ["含水率是否一致"]',
+            '}',
+            '',
+            '切法：/flow-set 领域 fashion　（或 auto 让它自己认）',
+          ]
+          return { kind: 'success', text: lines.join('\n') }
+        },
+      })
+      const offDiagCmd = commands.register({
+        name: 'flow-diag',
+        description: '状态栏自检：宿主有没有把 dsh-project-flow 的客户端入口放进启动图里',
+        handler: () => {
+          const lines = [`包名：dsh-project-flow（package.json 的 dsh.client 声明的客户端半边）`]
+          const applyHits = clientHits.filter(hit => hit.stage === 'apply')
+          const renderHits = clientHits.filter(hit => hit.stage === 'render')
+          if (clientHits.length === 0) {
+            lines.push('客户端回连：✗ 一次都没收到')
+            lines.push('  → 浏览器根本没执行到我的 apply。问题在物化那一步，跟槽位、样式都无关。')
+          } else {
+            const stages = [...new Set(clientHits.map(hit => hit.stage))].join(', ')
+            lines.push(`客户端回连：✓ 收到 ${clientHits.length} 次（apply ${applyHits.length} 次、render ${renderHits.length} 次，最近 ${clientHits[clientHits.length - 1].at}）`)
+            lines.push(`  见过的阶段：${stages}`)
+            if (applyHits.length > 0 && renderHits.length === 0) {
+              lines.push('  → apply 跑了，但组件一次都没渲染。这是槽位挂载这一层的事。')
+            } else if (renderHits.length > 0) {
+              lines.push('  → 组件渲染过了。界面上还是没有就是样式或被裁掉。')
+            }
+          }
+          lines.push('')
+          if (clientModules === undefined) {
+            lines.push('clientModules 服务：取不到。这个 profile 可能没挂 Web 客户端，或者服务还没起来。')
+            return { kind: 'success', text: lines.join('\n') }
+          }
+          let graph
+          try {
+            graph = clientModules.graph()
+          } catch (error) {
+            lines.push(`graph() 调用失败：${messageOf(error)}`)
+            return { kind: 'success', text: lines.join('\n') }
+          }
+          const entries = Array.isArray(graph?.entries) ? graph.entries : []
+          const mine = entries.find(entry => entry?.id === 'dsh-project-flow')
+          lines.push(`启动图里的客户端入口共 ${entries.length} 个`)
+          if (mine === undefined) {
+            lines.push('')
+            lines.push('✗ 图里没有 dsh-project-flow —— 宿主没把它当成客户端插件。')
+            lines.push('  这一侧要修的是包清单，跟浏览器无关。')
+            lines.push(`  图里现有的 id（前 40 个）：${entries.slice(0, 40).map(entry => entry.id).join(', ')}`)
+          } else {
+            lines.push('')
+            lines.push('✓ 图里有 dsh-project-flow —— 宿主认了，问题在浏览器那一侧。')
+            lines.push(`  url：${mine.url}`)
+            lines.push(`  rev：${mine.rev}`)
+            lines.push(`  immediately：${mine.immediately === true}`)
+            lines.push(`  inject：${JSON.stringify(mine.inject ?? [])}`)
+          }
+          try {
+            const clientPath = clientModules.clientPath('dsh-project-flow')
+            lines.push(`  clientPath：${clientPath ?? '（取不到：exports["./client"] 解析不出来）'}`)
+          } catch (error) {
+            lines.push(`  clientPath 取不到：${messageOf(error)}`)
+          }
+          // 落在哪个初始批次，决定它在页面启动的哪一步被取。bootstrap 是解析阻塞那一批，
+          // 只有模块系统自己该在那儿；插件入口正常应该落在 application 里。
+          const batches = Array.isArray(graph?.batches) ? graph.batches : []
+          const mineBatch = batches.find(item => Array.isArray(item?.entries) && item.entries.includes('dsh-project-flow'))
+          lines.push(mineBatch === undefined
+            ? '  批次：不在任何初始批次里（要靠别的包带进来）'
+            : `  批次：${mineBatch.phase} · 同批 ${mineBatch.entries.length} 个入口 · ${mineBatch.url}`)
+          const mineWait = Array.isArray(mine.inject) ? mine.inject : []
+          const missingDeps = mineWait.filter(dep => !entries.some(entry => entry?.id === dep))
+          lines.push(missingDeps.length === 0
+            ? `  inject 的包都在图里：${mineWait.join(', ') || '（无）'}`
+            : `  ✗ inject 里这些包不在图里，它会一直等：${missingDeps.join(', ')}`)
+          return { kind: 'success', text: lines.join('\n') }
+        },
+      })
+
       // Change a stage's model at runtime; no restart, no config editing.
       const offSetCmd = commands.register({
         name: 'flow-set',
@@ -2316,17 +5567,17 @@ export function apply(ctx, config) {
                 '当前模型：',
                 `2 规划：${settings.planModel === '' ? '继承' : settings.planModel}`,
                 `3 实施：${settings.buildModel === '' ? '继承' : settings.buildModel}`,
-                `4 自检：${settings.checkModel === '' ? '继承' : settings.checkModel}`,
+                `4 质检：${settings.checkModel === '' ? '继承' : settings.checkModel}`,
                 `返工上限：${settings.maxRework} 次`,
                 '',
-                '改法（阶段 + 空格 + 模型名）：',
-                '  /flow-set 规划 deepseek-v4.1-flash',
-                '  /flow-set 实施 hy4flash',
-                '  /flow-set 自检 deepseek-v4.1-flash',
-                '  /flow-set 重试 3',
-                '  /flow-set 清空          某段回到继承当前模型',
+                '改法（先写阶段，再写值）：',
+                '  /flow-set 实施 deepseek-v4.1-flash   只让实施段用这个模型',
+                '  /flow-set 实施 清空                  这段回到继承主对话模型',
+                '  /flow-set 重试 3                     返工上限',
+                '  /flow-set 门控 off                    关掉工作流目录检查',
                 '',
-                '注意：第 1 段问意图和第 5 段验收跑在主对话，模型只能用界面顶部的选择器切，这里改不了。',
+                '模型名得是这个 profile 里真有的一个。写错了不会卡死，会自动退回主对话模型，但要多花一次调用。',
+                '注意：第 1 阶需求跑在主对话，模型只能用界面顶部的选择器切，这里改不了。',
               ].join('\n'),
             }
           }
@@ -2335,20 +5586,108 @@ export function apply(ctx, config) {
           const stageMap = {
             规划: 'planModel', plan: 'planModel',
             实施: 'buildModel', build: 'buildModel',
-            自检: 'checkModel', check: 'checkModel',
+            质检: 'checkModel', check: 'checkModel',
             意图: 'intentModel', intent: 'intentModel',
             重试: 'maxRework', rework: 'maxRework',
             并发: 'maxConcurrentProjects', concurrent: 'maxConcurrentProjects',
+            审美: 'aesthetic', aesthetic: 'aesthetic',
+            领域: 'domain', domain: 'domain',
+            门控: 'flowGate', gate: 'flowGate',
+            价格: 'priceTable', price: 'priceTable',
           }
           const key = stageMap[stageRaw]
           if (key === undefined) {
-            return { kind: 'error', text: `不认识的阶段「${stageRaw}」。用 规划 / 实施 / 自检 / 重试 / 并发。` }
+            return { kind: 'error', text: `不认识的阶段「${stageRaw}」。用 规划 / 实施 / 质检 / 重试 / 并发 / 价格。` }
           }
           if (value === '') return { kind: 'error', text: `要给「${stageRaw}」一个值。` }
 
+          // 价格：/flow-set 价格 模型名 输入价 输出价
+          // 用自己配的真价覆盖估算——估算那几档只是量级参考，不能拿来对账。
+          if (key === 'priceTable') {
+            const [modelName, inputRaw, outputRaw] = value.split(/\s+/u).filter(part => part !== '')
+            if (modelName === undefined || inputRaw === undefined || outputRaw === undefined) {
+              return {
+                kind: 'error',
+                text: '写法：/flow-set 价格 模型名 输入价 输出价（单位：美元/百万 token，例如 /flow-set 价格 glm-5.3 0.69 2.76）',
+              }
+            }
+            const input = Number(inputRaw)
+            const output = Number(outputRaw)
+            if (!Number.isFinite(input) || !Number.isFinite(output) || input < 0 || output < 0) {
+              return { kind: 'error', text: `价格要两个非负数，你给的是「${inputRaw}」「${outputRaw}」。` }
+            }
+            const current = parseOverrideTable(settingsOf().priceTable)
+            const next = { ...current, [modelName]: { input, output } }
+            await writeOverride({ priceTable: JSON.stringify(next) })
+            return {
+              kind: 'success',
+              text: `已把 ${modelName} 的价设成 ${input}/${output}（美元/百万 token），下一轮生效。现在配了 ${Object.keys(next).length} 个模型的价。`,
+            }
+          }
+
           if (value === '清空' || value === 'reset') {
             await writeOverride({ [key]: '' })
+            await writePanelFile(cwdOf(commandsCtx, invocation.agent), settingsOf())
             return { kind: 'success', text: `已把「${stageRaw}」恢复成继承当前模型。` }
+          }
+          if (key === 'flowGate') {
+            const mode = value.trim().toLowerCase()
+            if (!FLOW_GATE_MODES.includes(mode)) {
+              return {
+                kind: 'error',
+                text: `门控只认 ${FLOW_GATE_MODES.join(' / ')}。strict = 只在工作流目录里开（默认，目录会自动建），off = 不拦也不看名字。`,
+              }
+            }
+            await writeOverride({ flowGate: mode })
+            return {
+              kind: 'success',
+              text: mode === 'strict'
+                ? '已开启目录门控：只在工作流目录（或配置的 flowRoot）里能开工作模式。目录还不在登记，第一次开工会自动建好。'
+                : '已关掉目录门控：哪个目录都能开工作模式，产物落在当前工作区。',
+            }
+          }
+          if (key === 'domain') {
+            // auto 或者任何已存在的领域 id（含用户自己加的）
+            if (value !== 'auto') {
+              const dir = settingsOf().domainsDir === ''
+                ? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'project-flow', 'domains')
+                : settingsOf().domainsDir
+              const user = await loadUserDomains(readdir, readFile, dir)
+              const known = [...user.domains.map(item => item.id), ...DOMAIN_IDS]
+              if (!known.includes(value)) {
+                return {
+                  kind: 'error',
+                  text: `没有「${value}」这个领域。内置：${DOMAIN_IDS.join(' / ')}`
+                    + (user.domains.length === 0 ? '' : `；你自己加的：${user.domains.map(item => item.id).join(' / ')}`)
+                    + '。也可以写 auto 让它按任务内容自己认。',
+                }
+              }
+            }
+            await writeOverride({ domain: value })
+            return {
+              kind: 'success',
+              text: value === 'auto'
+                ? '已设为 auto：每次按任务内容自己判断这活是哪一行当。'
+                : `已把这个插件切到「${value}」口径，下一轮生效。`,
+            }
+          }
+          if (key === 'aesthetic') {
+            // 只收三个值。写错了直接说清楚，不要静默落成 auto 让人以为设置生效了。
+            if (!AESTHETIC_MODES.includes(value)) {
+              return {
+                kind: 'error',
+                text: `「审美」只认 ${AESTHETIC_MODES.join(' / ')}。auto = 检测到视觉载体才注入，off 关掉，always 一律注入。`,
+              }
+            }
+            await writeOverride({ aesthetic: value })
+            return {
+              kind: 'success',
+              text: value === 'off'
+                ? '已关掉审美约束，下一轮不再注入排版规矩。'
+                : value === 'always'
+                  ? '已设成一律注入审美约束，纯代码任务也会带上中文排版那几条。'
+                  : '已设为 auto：只有做 PPT/网页/卡片/文档这类活时才注入审美约束。',
+            }
           }
           if (key === 'maxRework' || key === 'maxConcurrentProjects') {
             const number = Number(value)
@@ -2358,21 +5697,47 @@ export function apply(ctx, config) {
             await writeOverride({ [key]: number })
             return { kind: 'success', text: `已设「${stageRaw}」= ${number}，立即生效。` }
           }
+          // 模型值可以是三种写法：
+          //   hy4flash                     → 沿用当前 provider
+          //   deepseek/deepseek-v4.1-flash → 斜杠写法，同时改 provider
+          //   deepseek deepseek-v4.1-flash → 两个词，同时改 provider
+          // 客户端下拉给的是第三种（值和显示分开），斜杠写法留给手打。
+          const stageKeys = { plan: 'plan', build: 'build', check: 'check' }
+          const tokens = rest.filter(token => token !== '')
+          let provider = ''
+          let modelValue = value
+          if (tokens.length >= 2) {
+            provider = tokens[0]
+            modelValue = tokens.slice(1).join(' ')
+          } else if (tokens.length === 1 && tokens[0].includes('/')) {
+            const cut = tokens[0].indexOf('/')
+            provider = tokens[0].slice(0, cut)
+            modelValue = tokens[0].slice(cut + 1)
+          }
+
+          if (stageKeys[key] !== undefined && provider !== '') {
+            await writeOverride({ [key]: modelValue, [`${stageKeys[key]}Provider`]: provider })
+            await writePanelFile(cwdOf(commandsCtx, invocation.agent), settingsOf())
+            return {
+              kind: 'success',
+              text: `已把「${stageRaw}」设成 ${provider}/${modelValue}，立即生效，不用重启。`,
+            }
+          }
+
           await writeOverride({ [key]: value })
+          await writePanelFile(cwdOf(commandsCtx, invocation.agent), settingsOf())
           return {
             kind: 'success',
             text: `已把「${stageRaw}」设成 ${value}，立即生效，不用重启。下次跑任务就用它。`,
           }
         },
       })
-      // Snapshot and rollback are read-only-ish helpers: the first does not
-      // touch the workspace at all, the second is a separate explicit tool.
       const offSnapshotsCmd = commands.register({
         name: 'flow-snapshots',
         description: '列出一个项目的全部快照，回滚时挑目标用',
         input: { hint: '项目名' },
         handler: async invocation => {
-          const cwd = cwdOf(ctx, invocation.agent)
+          const cwd = cwdOf(commandsCtx, invocation.agent)
           const project = invocation.rawInput.trim()
           if (project === '') {
             const lines = await listProjectLines(cwd)
@@ -2393,28 +5758,104 @@ export function apply(ctx, config) {
         offModelsCmd()
         offResumeCmd()
         offDoctorCmd()
+        offStopCmd()
+        offContinueCmd()
+        offCostCmd()
+        offPricesCmd()
+        offDiagCmd()
+      offPatternsCmd()
+      offDomainCmd()
         offSnapshotsCmd()
         offSetCmd()
       }
     })
-  }
+  })
 
   ctx.systemPrompt.section({
     name: 'project-flow:policy',
-    order: ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT') + 1,
+    // A renamed SECTION_ORDERS key would make this NaN and throw inside
+    // section(), taking the whole plugin down; fall back to the known value.
+    order: (ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT') ?? 2800) + 1,
     text: () => `## 工作模式（项目流程）
 
-遇到需要产出或改动的任务，先问用户一句「这次开工作模式吗」。开了就按五段走，没开就正常做。
+**用户的命令永远排在第一位。** 这套流程只约束「怎么把活干完」，不约束「干什么」。
+用户说停就停、说改就改、说换模型就换模型，不需要先走完手里的阶段，也不需要用流程
+本身去论证该不该听。流程和用户指令冲突时，永远按用户的。唯一例外是用户让你做的事
+会直接弄坏他自己的东西、而你还没说清后果——那就先说清，然后照做。
+
+**用户说「继续」，就是在给你下一个命令，不是在征求你的意见。** 这时先看
+\`.project-flow/\` 里有没有停住的项目（\`state.json\` 的 \`status\` 是 \`stopped\` 或
+带 \`interruptedAt\`、且 \`stage\` 没到 4）。有就直接调 \`project_resume\`，项目名从
+目录名取；有多个就挑 \`interruptedAt\` 最新的那个。不要重新 \`project_run\`，
+不要重问需求，不要把已经跑过的段重做一遍。
+
+**工作模式只在「${FLOW_DIR_NAME}」目录里开。** 这是给用户的一道分界线，不是权限墙：
+重要的、值得留档、要复盘的任务，把工作目录切到那里再开工；不重要的直接做，不用走这套。
+不在那个目录里时 \`project_run\` 会直接拒绝并告诉用户该去哪，你不要绕过、不要换个目录重试、
+也不要自己手动模拟四阶流程——照直说这一句就行：「这个放普通任务里做就行，要留档的话挪到
+${FLOW_DIR_NAME} 目录」。
+
+遇到需要产出或改动的任务，先问用户一句「这次开工作模式吗」。开了就按四阶走，没开就正常做。
+
+**四阶隔离，靠文件串联，上下文不进内存。** 每一阶开一个独立子会话，跑完即销毁，
+它只拿到上一阶落盘的文件。所以文件写得好不好，直接决定下一阶跑不跑偏。
+
+| 阶 | 谁在跑 | 读 | 写 |
+|---|---|---|---|
+| 1 需求 | 主对话（子会话问不了用户） | — | \`Requirement.md\` |
+| 2 规划 | 子会话 A | \`Requirement.md\` | \`Plan.md\` |
+| 3 实施 | 子会话 B | \`Plan.md\`（返工时加 \`QA_Report.md\`） | \`Execution_Log.md\` + 代码 |
+| 4 质检 | 子会话 C | \`Requirement.md\` \`Plan.md\` \`Execution_Log.md\`，外加一份从快照仓库算出来的 \`git diff\` | \`QA_Report.md\` |
+
+**第 4 阶只输出 PASS 或 FAIL，不写建议、不写「基本通过」。** 判 FAIL 时 \`reasons\` 就是下一轮的修改清单，
+带着 \`QA_Report.md\` 回第 3 阶重跑，最多返工 \`maxRework\` 次，超了停机交给你。
+
+**第 1 阶不是走过场，它是硬门槛。** \`project_run\` 要求你交 \`intentConfidence\`（0-100）和 \`questionsAsked\`，低于 ${INTENT_CONFIDENCE_FLOOR} 分或一个问题都没问过会直接报错、不执行。所以：
+- 用 \`ask_user_question\` **一次只问一个**，把真问题问出来，别一次甩一串。
+- 每答一次就重新评估把握。到了 ${INTENT_CONFIDENCE_FLOOR} 分就停手开工，别凑问题、别为了流程而问。
+- 用户说「就按这个做、别再问了」→ 传 \`override: true\` 并在 \`overrideReason\` 里写他的原话。
+- 你没问但按默认定了的地方，全写进 \`assumptions\`，质检时要逐条核。
+
+**推进前必须交《需求完备度自查表》，这不是走形式，是门控。** 输出一段 JSON：
+
+\`\`\`json
+{
+  "score": 96,
+  "blindspots": {
+    "permissions": "谁来做、要不要授权、凭证归谁——写出实际结论",
+    "concurrency": "同时几个人用、会不会撞车、量级多大——写出实际结论",
+    "edge_cases": "出错怎么办、空数据、超时、重试、能不能回滚——写出实际结论",
+    "stack": "用什么语言框架、跑在哪、能不能加依赖——写出实际结论",
+    "data_flow": "数据从哪来到哪去、存哪儿、谁能读——写出实际结论"
+  },
+  "assumptions": ["没问、按默认值定了的地方，写清验收时怎么核"]
+}
+\`\`\`
+
+然后调 \`project_run\`，把 \`intentConfidence\` 填成上面的 score，\`blindspots\` 和 \`assumptions\` 原样传上去。
+
+判定规则（代码层执行，不是建议）：
+- **两个条件同时满足才放行**：score 达到 ${INTENT_CONFIDENCE_FLOOR} 且五个盲区全部有结论。
+- 分数够但漏一个盲区 → 拦。**分数是自评，改个数字零成本；清单要写具体结论，编不出来。两样都要。**
+- 盲区全填但分数不够 → 也拦。
+- 某个维度确实问不出来，就把它写进 \`assumptions\` 并说清验收时怎么核——但别把盲区留空当作「默认没问题」。
+- 写「已确认」三个字骗不过检验：第 4 阶质检会拿这些结论逐条核。
+
+**开工前先调 \`project_context\`。** 这个工作流目录上次确认过的五格结论和假设都在那儿。
+能沿用的照原样交上去，只问这次确实变了的那一格——门控要的是「五格都有具体结论」，
+不是「每一格都要重新问一遍」。同一件事问用户两遍，比问不清楚更让人烦。
 
 已开启时：
 
-1. 第 1 段在主对话完成：一次只问一个问题，问出真实意图，并和用户确认一份逐条可核对的「要求清单」。不确认完不进入第 2 段。
-2. 第 2 至 4 段调用 \`project_run\` 一次完成：规划、实施、自检都在独立子会话里跑，彼此只传任务书，不传过程。你不参与其中，也不要把中间产物搬进对话。这三段各自用哪个模型由插件配置决定；用户问起时用 \`project_models\` 查，不要凭印象回答。
-3. 第 5 段在主对话完成：拿 \`project_run\` 返回的结果对照用户最初的要求逐条核，说清哪几条做到了、哪几条没做到、额外做了什么、返工几次、代价和残留风险。不要只说好话。
+1. 第 1 阶在主对话完成：一次只问一个问题，问出真实意图，并和用户确认一份逐条可核对的「要求清单」。不确认完不进入第 2 段。
+2. 第 2 至 4 段调用 \`project_run\` 一次完成：规划、实施、质检都在独立子会话里跑，彼此只传任务书，不传过程。你不参与其中，也不要把中间产物搬进对话。这三段各自用哪个模型由插件配置决定；用户问起时用 \`project_models\` 查，不要凭印象回答。
+3. \`project_run\` 返回 \`passed\` 就结束了，没有第 5 段。给用户的汇报你自己写：说清哪几条做到了、哪几条没做到、返工几次、残留什么风险。不要只说好话，也别把 \`QA_Report.md\` 的 PASS 当成「用户一定满意」。
 4. \`project_run\` 返回 \`stopped\` 或 \`blocked\` 时应停手把情况交给用户，不要自己加循环重跑。查进度用 \`project_status\`。
-5. 第 1 段和用户对话时，如果用户指定的意图模型不是当前主对话模型，提醒他先在界面顶部切换——这一段插件切不了。
+5. 第 1 阶和用户对话时，如果用户指定的意图模型不是当前主对话模型，提醒他先在界面顶部切换——这一段插件切不了。
 6. 插件自带自愈：单段异常会自动重试并带超时；进程崩了、插件重载、窗口被杀之后，用 \`project_resume\` 按磁盘产物从中断那段接着跑，不要从头重来。怀疑工作区有问题（遗留锁、state.json 损坏、悬空阶段）时先跑 \`project_doctor\`，默认只报告，\`fix: true\` 才动手。
 7. 每次实施前后会自动打快照。用户说「改废了」「回滚」「退回刚才的样子」时，先用 \`project_snapshots\` 列出目标，再用 \`project_rollback\` 干跑给 diff，用户确认后才 \`dryRun: false\` 真回滚。\`mode: "full"\` 整棵恢复、\`mode: "precise"\` 只还原那一轮动过的文件；说不清就用 full。
+
+**输入框上方那条状态栏**显示阶段灯、各阶模型和停止/继续两个按钮。它和你是两条独立的路：用户点停止，这一轮立刻停在原地，返回 \`outcome: "stopped"\` 而不是报错；用户点继续或说「继续」，按上面说的调 \`project_resume\`。用户点的按钮不需要你复述或解释，也不要劝他改成别的方式。
 
 子 agent 问不了用户，所以只有你能问；把答案压成要求清单再交给流程。
 （${COPYRIGHT} · dsh-project-flow · PolyForm Small Business 1.0.0，小公司和个人可直接商用）`,

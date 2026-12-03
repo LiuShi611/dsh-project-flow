@@ -1,0 +1,189 @@
+# 更新日志
+
+dsh-project-flow 的版本变更。版本号遵循语义化版本。
+
+## 关于 0.3.0 到 0.8.0 之间的记录
+
+这段时间的版本号确实存在过，但**没有按版本留下发布记录**，原因是过程性的：
+
+- 仓库（`D:\dsh-plugins\dsh-project-flow`）只在 2026-11-25 提交过 7 次，全部是 0.3.0 那天的；
+- 之后 3300 多行改动一直留在工作区里没提交、没打 tag；
+- 每次打包只是把 `package.json` 的 `version` 改个数字，没有同步写文档。
+
+所以下面这份历史是**从实物还原的**：每一段都指得出依据的文件（补丁、基线、文档、包），不是凭印象补的。凡是有实物能对上的，写清楚；对不上的，标明。
+
+---
+
+## [0.8.0] - 2026-12-03
+
+修状态栏、修账、修目录门控。全部是实测出来的。
+
+### 修复
+
+**状态栏**
+
+- **按钮点了报「命令没送到宿主」**：宿主 `commands.execute` 的返回值外面套了几层包装，客户端写死了其中一种形状，换一层就全错。现在一层层剥到出现 `kind` 为止；认不出形状时把实际的键报出来。
+- **点状态栏，对话框里多一条看不懂的字**：状态栏原来每次刷新都先调一次 `/flow-panel` 命令「触发计算」，而命令服务每执行一次都会往会话里追加 `command/run` 和带 text 的 `command/done`，界面把它当消息渲染。现在状态栏只走 HTTP，一次命令都不调，`/flow-panel` 命令本身也已下线。
+- **状态栏整块空白**：`workspaceFiles` 服务在有些 profile 里不存在，客户端读不到自己的工作目录。现在 HTTP 面板接口接受 `sid`，宿主自己反查。
+- **`sid` 反查一直拿不到目录**：`agents` 没走 `ctx.inject` 声明，而 Cordis 对未声明的服务是「访问即抛」，包 try 也只会得到 `undefined`。改成声明注入，并加了不依赖任何服务的磁盘兜底（读 `session_projcache` 里的 `record.identity.cwd`，本机实测 40/40 可解）。
+- **两条状态栏显示一样**：面板数据不区分「哪个项目是哪个会话开的」。现在按会话标记 `mine`。
+- **状态栏串栏**：`lastPanelFull` 是整进程一份，谁最后算谁覆盖。改为按工作流根分开存。
+- **停止按钮停错项目**：两个项目同时跑时取的是「第一个在跑的」。现在优先停自己这个会话发起的。
+- **提示条残留**：清理只挂在「点切换按钮收起」一条路上，点 ×、按 Esc、点外面都不清。现在一开一收都清，未启用状态下干脆不渲染。
+
+**账与费率**
+
+- **静默挂死误判**：心跳只在「每阶结束」记一次，一阶跑过 900 秒就被判 `FAULT_SILENT_HANG`——哪怕子会话一直在吐 token。现在接到子会话的 `session/event` 上。
+- **计费按最贵单价套总数**：`beginStage()` 从未被调用，守护器不知道每阶用什么模型，一律拿最贵兜底价乘全部 token，虚高数倍。改为按模型分账。
+- **换模型就没法估预算**：原来只内置 3 个模型的价。新增 `prices.mjs`，装好即探测本机所有可用模型，四级定价。
+- **价目表两处各算一套**、**汇率两处各写一个数**：统一到 `resolvePriceTable()` 和 `cnyRate`。
+- **型号族规则误判**：`max` 命中「Mini**Max**-M2.5」，中档模型被估成顶配价。改成卡词边界。
+- **上次工作目录被写脏**：`project-flow.last-root` 跑一次测试就写成临时目录。现在只记真的在「工作流」里、且不在临时区的路径；删掉了没人读的 `lastRoot()`。
+
+**目录门控**
+
+- **在默认工作区也能跑工作流**：配了绝对 `flowRoot` 时，在别处调 `project_run` / `project_resume` / `/flow` 会自动把工作目录挪过去，等于在用户工程目录旁边另起一个 `.project-flow`。现在一律拒绝并指出该去哪个目录；没配 `flowRoot` 的仍自动建目录。
+
+### 新增
+
+- `prices.mjs`：四级定价（你配的 → 内置已知 → 型号族估算 → 最贵兜底），每档带 `confidence`。
+- `project_estimate` 工具：开工前估整个流程要花多少人民币，返工增量单列。
+- `/flow-cost`：看实际花了多少，带分模型表格。状态栏有「花费」按钮。
+- `/flow-prices`：列出本机每个可用模型的费率与来源。状态栏有「费率」按钮。
+- `/flow-set 价格 模型名 输入价 输出价`：用真实报价覆盖估算。
+- 花费每阶落盘：`state.json` 新增 `cost` 字段。
+
+### 改进
+
+- 状态栏报「工作流在哪」（`wherePath`），不再报会话目录。配置的 `flowRoot` 下面如果还有一层装着 `.project-flow` 的「工作流」，就指到那一层。
+- 按钮成功后只显示一句「已执行 · 结果见会话日志」，正文留在会话日志。
+- 去掉「面板」按键（返回 JSON，对用户没意义）。
+
+### 测试
+
+从 121 条增加到 150 条。新增 `prices.test.mjs`、`panel-buttons.test.mjs`、`concurrency-limit.test.mjs`、`session-cwd.test.mjs`、`flow-root.test.mjs`、`three-fixes.test.mjs`。修掉了 `project-flow-gate/watchdog.mjs` 是过期副本、20 条 watchdog 测试一直在验旧代码的问题。
+
+---
+
+## [0.7.9] - 2026-12-03
+
+> 依据：`package.json` 里的 `version`、`project-flow-gate/index.js.baseline`（233,970 字节，2026-12-03 10:35）。
+
+0.6.0 之后的累计改动：相对 `index.js.chain.baseline` 增加 2106 行。实际内容按新增的顶层函数可还原为四块：
+
+**目录门控**（`FLOW_DIR_NAME` / `FLOW_GATE_MODES` / `flowModeOf` / `flowRootOf` / `insideFlow` / `flowGateMessage` / `ensureFlowRoot` / `flowAncestor`）
+只在「工作流」目录里开工作模式；`flowRoot` 可配绝对路径；`flowGate` 可关。
+
+**状态栏**（`panelStops` / `panelSnapshot` / `writePanelFile` / `watchRootOf` / `focusOf` / `mergeSignals`）
+会话标题栏里一格 chip，点开是浮层：四段全貌、三阶模型下拉、停止/继续按钮。
+
+**自愈与续跑**（`buildResumePlan` / `pickResumable` / `explainStop` / `writeNextStep` / `diagnoseEmptyError` / `writeFileAtomic`）
+崩溃、重载、被杀之后按磁盘产物从中断那段接着跑，已经通过的段不重做。
+
+**输入准备**（`CONTEXT_FILE` / `readRememberedContext` / `writeRememberedContext` / `splitRoute` / `PREVIEW_DIR` 相关）
+盲区结论跨会话记住；模型路由字符串拆成 provider + model；质检能看渲染图。
+
+同一天还修了 `verify-v4.mjs`（07:55）与 `client.js`（10:36）。
+
+---
+
+## [0.7.x] - 2026-12-02
+
+> 依据：新增模块的文件时间戳，全部落在 2026-12-02。
+> **版本号未确认**：这一天装到 0.7.9 之前的哪个中间版本号上，没有实物能对上，所以不写具体数字。
+
+这是加「外部能力」的一天，四个新模块：
+
+| 文件 | 时间 | 作用 |
+|---|---|---|
+| `aesthetic.mjs` | 10:46 | 审美约束：按载体（PPT/网页/卡片/文档）注入排版规矩 |
+| `aesthetic-seeds.mjs` | 11:07 | 内置版式骨架种子 |
+| `aesthetic-library.mjs` | 11:08 | 版式库：采集、打分、按用过/过关排序 |
+| `domains.mjs` | 11:24 | 行当包：按任务关键词识别领域，给该行当的交付物与验收项 |
+| `desktop.mjs` | 11:56 | 桌面工具接入 |
+| `evidence.mjs` | 19:44 | 证据包扩充（相对 11-30 版本） |
+| `README.md` | 20:13 | 文档重写到 0.7 口径 |
+
+配套：`/flow-patterns`、`/flow-domain` 两条命令，`/flow-set 审美`、`/flow-set 领域` 两个开关。
+
+---
+
+## [0.6.0] - 2026-11-30
+
+> 依据：`project-flow-gate/package.json.baseline` 里 `"version": "0.6.0"`（21:51）；`docs/FEATURES.md` 页首写着「版本 0.6.0」；`project-flow-gate/功能全清单.md`（21:34）同名标注 0.6.0。
+
+这是核心功能定型的一版。0.6.0 的功能清单章节就是当时的实况：
+
+```
+零、工作流目录        一、流水线          二、状态机
+三、九个工具          四、十个命令        五、状态栏
+六、产物              七、完成证据包      八、三道闸（执行守护器）
+九、自愈              十、第 1 阶的门控   十一、配置
+```
+
+也就是说：**证据包、执行守护器、自愈、意图门控在 0.6.0 就已经齐了**，后面的 0.7 是在这上面加审美、领域和目录门控。
+
+同一天早些时候（08:06–08:53）做的三件事，都记在 `问题清单.md` 里：
+
+1. **证据包线上是坏的**：`watchdog.tokens` 取值器只加在工作区副本、没同步到装好的插件，`evidence` 字段永远是空字符串；24 条单测全绿是因为它们 import 的是副本。→ 修成 `watchdog-tokens.test.mjs`，并把测试改成验装好的那份。
+2. **同一错反复出现要熔断**：`RepeatBreaker` 按 `Execution_Log.md` 新增行计数，同一指纹 3 次即判死循环。
+3. **重建检查**：`rebuild-check.mjs`，确认打包产物能跑。
+
+---
+
+## [0.4.0] - 2026-11-26 至 11-30
+
+> 依据：`apply-fixes.mjs` 第 500 行写着 `pkg.version = '0.4.0'`；`verify-deploy.mjs` 第 149 行有检查项「版本号跟着功能走（不低于 0.4.0）」。
+
+这一版做了两件结构性的事，都留下了完整补丁：
+
+**一、五段改成四段**（`patch-v4.diff`，11-27 13:58）
+
+```
+1: '问意图' → '需求'
+4: '自检'   → '质检'
+5: '验收'   → 删除
+```
+
+原来第 1 段问意图、第 5 段出验收报告都在主对话；改成四段之后，第 1 段仍是主对话（子会话问不了用户），但没有独立的第 5 段验收，验收压进证据包。配套 `migrate-v4.mjs` 迁移旧的 `state.json`。
+
+**二、意图门控**（`patch.diff`，11-26 20:06）
+
+引入 `gate.mjs`：`evaluateReadiness`、`guardToolCall`、`extractReadiness`、`buttonState`、`DIMENSION_KEYS`、`MIN_CONCLUSION_LENGTH`。就是现在那套「五格盲区必须有具体结论、写『已确认』三个字过不了检验」的硬门槛。
+
+**三、执行守护器**（`patch-watchdog.diff`，11-27 15:14）
+
+引入 `Watchdog`：三道闸——次数熔断（同一错 3 次）、活性巡检（一段时间既没写文件也没 API 返回）、预算熔断（累计花费上限）。
+
+---
+
+## [0.3.0] - 2026-11-25
+
+> 依据：git 提交 `7ad11c1`「初始提交：五段工作流插件 dsh-project-flow v0.3.0」；`D:\dsh-plugins\_release\dsh-project-flow-0.3.0.tgz`（122,112 字节）与同名 `.zip`；`docs/RELEASE-0.3.0.md`。
+
+首次公开版本，**五段**工作流：问意图 → 规划 → 实施 → 自检 → 验收。中间三段各开独立子会话，只传任务书不传过程。
+
+当天还有 6 个后续提交，都是发布相关的修补：
+
+- 给 PowerShell 脚本补 UTF-8 BOM（5.1 读无 BOM 会按 GBK 解码，中文全乱）
+- `push.ps1` 覆盖四种占位符写法
+- 填入仓库地址 `LiuShi611/dsh-project-flow`
+- 修掉三个「下载即跑」的缺陷，许可改为 PolyForm Small Business 1.0.0
+- 打包只收 `docs/*.md` 与 `assets/*.png`
+- 补 v0.3.0 发布说明
+
+---
+
+## 版本号对不上的地方
+
+**0.5.0 没有任何实物。** 全盘搜过：gate 目录、插件目录、npm 缓存、pnpm store、git 全部引用，只有 0.3.0、0.4.0、0.6.0、0.7.9 四个字样。
+
+从时间上看，0.4.0 是 11-30 08:24 由 `apply-fixes.mjs` 写进去的，0.6.0 是同日 21:51 的 `package.json.baseline`。中间那半天做了证据包（08:06）、重建检查（08:53）、守护器重写（19:07）——如果 0.5.0 存在过，就在这个窗口里，但没留下任何痕迹，所以不能替它编内容。
+
+---
+
+## 从这一版起的规矩
+
+0.8.0 起，每个版本必须在 `CHANGELOG.md` 里有条目，且 `package.json` 的 `version` 与条目对应。发版前跑一遍测试套件（`project-flow-gate/run-all.mjs`）。
+
+仓库那边建议同时打 tag，这样历史是自带的、不靠人记。要我现在把当前状态提交并打 `v0.8.0` 吗？
