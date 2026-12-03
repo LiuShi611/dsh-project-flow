@@ -63,6 +63,48 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
 从 121 条增加到 150 条。新增 `prices.test.mjs`、`panel-buttons.test.mjs`、`concurrency-limit.test.mjs`、`session-cwd.test.mjs`、`flow-root.test.mjs`、`three-fixes.test.mjs`。修掉了 `project-flow-gate/watchdog.mjs` 是过期副本、20 条 watchdog 测试一直在验旧代码的问题。
 
+### 发布记录
+
+这一版是**第一次真正发到 npm**。之前 0.3.0 只打了 tgz、走 GitHub 分发，注册表上查不到；`npm view dsh-project-flow` 一直是 404。过程中撞了三件事，记下来免得以后重踩：
+
+**一、首次发布被 npm 转成暂存（staged publish）**
+
+新包名的第一次发布会先建一个 `0.0.0-stage` 占位，真实版本进暂存区等审批。所以 `pnpm publish` 报成功、registry 上却查不到 0.8.0，只有那个占位版本。等了一会儿它自己转正了，不用手动 approve。
+
+**二、为了绕过暂存临时改过 0.8.1，又撤了**
+
+改版本号重发时撞上：
+
+```
+409 Cannot publish over previously staged version "0.8.0"
+```
+
+同时那次 0.8.0 已经转正。所以 `npm unpublish dsh-project-flow@0.8.1 --force` 撤掉了 0.8.1，版本号改回 0.8.0，与 git tag 和本条日志对齐。
+
+> 残留：registry 的版本列表里可能还挂着 `0.8.1` 的元数据，`latest` 指向 0.8.0，装到的就是 0.8.0。`0.0.0-stage` 是包名占位，**不要删**。
+
+**三、`latest` 被占位版本占着**
+
+占位版本抢了 `latest` 标签，别人装会装到它。手动改：
+
+```
+PUT /-/package/dsh-project-flow/dist-tags/latest  →  204
+```
+
+之后 `npm view dsh-project-flow version` 返回 `0.8.0`。
+
+**发布凭据**：`~/.npmrc` 里现在存着 publish token（`bypass_2fa: true` 的细粒度令牌）。npm 正在逐步取消「绕过 2FA 的代币」，2027-01 后可能失效，到时要么换 Classic Automation，要么开 2FA 走 `--otp`。
+
+### 上架插件市场
+
+投稿到 `awesome-dsh-plugin/awesome-dsh-plugin`，PR **#20891**。
+
+市场目录**不是扫 npm 自动收的**，而是读那个仓库的 `data/plugins/*.yml` 构建：一个插件一个 YAML 文件，两个 README 都是生成的，手改 README 会被拒。提交的文件是 `data/plugins/LiuShi611__dsh-project-flow.yml`，`category: workflow`。
+
+提交前把 GitHub 仓库描述改对了——原来写着「Five-stage」，那是 0.3.0 的说法，0.4.0 就合并成四段了。官方明确写着描述会跟代码核对，夸大是头号退回原因。
+
+另外核对过官方门槛：`dsh.bundle.patch` 已声明、`cordis.patch.yml` 在仓库根、仓库创建满 1 天、有 `dsh-plugin` topic、代码真实可用。
+
 ---
 
 ## [0.7.9] - 2026-12-03
