@@ -4,6 +4,9 @@
   "private": false,
   "description": "Four-stage project workflow: requirement, plan, build, QA, with an intent gate, a rework loop, self-healing recovery, a watchdog that stops runaway runs, snapshot rollback, a single status light, and a machine-readable Completion_Evidence.json.",
   "type": "module",
+  "scripts": {
+    "bench": "node bench/run.mjs"
+  },
   "main": "index.js",
   "author": {
     "name": "刘适",
@@ -45,6 +48,7 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "bench/",
     "index.js",
     "client.js",
     "gate.mjs",

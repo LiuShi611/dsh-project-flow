@@ -92,9 +92,16 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 - `hitsForbidden` 比的是规范化后的前缀或相等：`src/legacy` 盖住 `src/legacy/a.ts`，但不盖 `src/legacy2/a.ts`；反斜杠和大小写都归一。
 - **做不到「调用前拦截」**：DSH 没给插件这个钩子。所以是「写完立刻查」，不是「没写就拦」——晚一步，但跑不掉。
 
+### T8 · 回归语料
+
+- `bench/corpus/` 9 份语料，**文件名就是断言**：`qa-pass.md`、`qa-fail-3-issues.md`、`qa-reverify-partial.md`、`qa-fail-missing-detect.md`、`reverify-table-not-defects.md`、`requirement-with-check.md`、`requirement-no-check.md`、`qa-fail-assertion.md`、`qa-unverified-only.md`。
+- `bench/run.mjs` 跑一遍给 `{case, expected, actual, pass}`，任何一条不过就非零退出。可以带参数只跑一类：`node bench/run.mjs qa-`。
+- `npm run bench` 一条命令。也接进了 `run-all.mjs`（`bench-check.mjs` 包一层），改判定逻辑会当场发现哪条语料变了。
+- `reverify-table-not-defects.md` 是防回归的关键一条：一张复验对照表，**必须判成「没有问题」**——表格不是缺陷清单。
+
 ### 测试
 
-`run-all.mjs` 从 21 套涨到 **32 套**，全部通过。`client-bundle.test.mjs` 从 52 项涨到 **59 项**，新增七条渲染检查（四列表格、表头、版本号、两个折叠块、无 report 不崩、空 report 不画、耗时算不出来就不显示）。
+`run-all.mjs` 从 21 套涨到 **33 套**，全部通过；其中回归语料 9/9。`client-bundle.test.mjs` 从 52 项涨到 **59 项**，新增七条渲染检查（四列表格、表头、版本号、两个折叠块、无 report 不崩、空 report 不画、耗时算不出来就不显示）。
 
 ---
 
