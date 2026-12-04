@@ -73,9 +73,19 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 - 读不到报告返回空结构，不抛：没跑过质检的项目本来就没有这份文件。
 - **界面还没动**。DSH 客户端只暴露 `conversation.session.header.actions` 一个插槽，没有侧栏位；面板内容打算扩展现有的弹出层，不新增路由。
 
+### T5 · 面板
+
+- **点开状态栏看到的变了**：顶部一条 `v0.8.3 · 第 2 轮 · open 3 · 5 分 · ¥0.42`，下面一张四列表——阶段 / 状态 / 门禁 / 问题。
+- 两个折叠块：**本轮没闭环 N 条**（展开见编号、严重级、claim 和检测命令）、**没过的命令 N 条**（展开见退出码和命令原文）。两块同时只开一个，都展开会比浮层本身还长。
+- 没有问题就不画折叠块，不占地方。
+- 浮层宽度 320 → 420，窄屏按 `innerWidth` 封顶。
+- `/panel` 每个项目多带 `report`（issues / assertions 计数 / failed 命令）和 `startedAt`，顶栏多带 `version`。
+- **耗时·token 没按阶拆**：state 里只有整轮的 `startedAt`/`updatedAt` 和总账，分阶那笔数在 watchdog 内存里、跑完就没了。硬摊到每一行是编数字，所以这两样放在顶部汇总，四列那一格换成「这一阶卡了几条问题」。
+- 面板不起新路由，复用状态栏那条现有的 `/plugins/dsh-project-flow/panel`。
+
 ### 测试
 
-`run-all.mjs` 从 21 套涨到 **30 套**，全部通过：新增 `qa-assertions.test.mjs`、`assertions-e2e.mjs`、`issue-loop.test.mjs`、`issues-e2e.mjs`、`patch-ledger.test.mjs`、`flow-schema.test.mjs`、`extra-phase.test.mjs`、`stage-model.test.mjs`、`panel-report.test.mjs`。
+`run-all.mjs` 从 21 套涨到 **31 套**，全部通过。`client-bundle.test.mjs` 从 52 项涨到 **59 项**，新增七条渲染检查（四列表格、表头、版本号、两个折叠块、无 report 不崩、空 report 不画、耗时算不出来就不显示）。
 
 ---
 

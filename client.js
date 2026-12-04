@@ -42,6 +42,26 @@ window.__ModuleLoader__.load({
     /** 能改模型的只有 2/3/4 阶；第 1 阶跑在主对话，插件改不了。 */
     const SWITCHABLE = [2, 3, 4]
 
+/**
+ * 每一阶的门禁是什么。
+ *
+ * 写死在这里是因为它和 STAGES 一样属于「内置四阶」的定义——真从 flow.yaml
+ * 读要再走一趟请求，而这一段只是给人看的摘要，不值当。用户自定义的阶段
+ * 现在也进不到这张表里（面板只画四阶），所以不存在「配了却不显示」的落差。
+ */
+const GATE_TEXT = { 1: '意图 95 分', 2: '产物在', 3: '断言退出码', 4: '判词 + 问题' }
+
+/** 把毫秒说成人话。算不出来就返回空串，调用方据此不显示。 */
+function durationText(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return ''
+  const sec = Math.round(ms / 1000)
+  if (sec < 60) return `${sec} 秒`
+  const min = Math.floor(sec / 60)
+  const rest = sec % 60
+  if (min < 60) return rest === 0 ? `${min} 分` : `${min} 分 ${rest} 秒`
+  return `${Math.floor(min / 60)} 时 ${min % 60} 分`
+}
+
     /** 内置名字只为下拉好点；不在表里的照样能用 /flow-set 换。 */
     /**
      * 本机可用模型，从宿主现读，不写死。
@@ -342,6 +362,9 @@ function beacon(stage) {
       const [busy, setBusy] = useState(false)
       const [notice, setNotice] = useState('')
       const [catalog, setCatalog] = useState([])
+      // 抽屉：点开的是「本轮问题」还是「未过的命令」，null 表示都收着。
+      // 只允许同时开一个——两块内容加起来比浮层还长，全开着等于没做折叠。
+      const [drawer, setDrawer] = useState(null)
 
       const anchorRef = useRef(null)
       const popRef = useRef(null)
@@ -710,9 +733,19 @@ function beacon(stage) {
 
       // ── 展开态：浮层 ──────────────────────────────────
       const rect = anchorRef.current?.getBoundingClientRect?.() ?? { left: 0, bottom: 0, right: 0 }
-      const width = 320
+      // 四列比原来那三行挤得多，宽度从 320 提到 420。窄屏还得收着，
+      // 所以按 window.innerWidth 封顶，不允许溢出屏幕。
+      const width = Math.min(420, (typeof window !== 'undefined' ? window.innerWidth : 420) - 16)
       const left = Math.max(8, Math.min(rect.right - width, (typeof window !== 'undefined' ? window.innerWidth : width) - width - 8))
       const top = (rect.bottom ?? 0) + 6
+
+      // 面板要用的三样，先算出来，渲染时不再重复取值。
+      const report = target?.report ?? { issues: [], assertions: { total: 0, pass: 0, fail: 0, unverified: 0 }, failed: [] }
+      const startedMs = target?.startedAt ? Date.parse(target.startedAt) : Number.NaN
+      const updatedMs = target?.updatedAt ? Date.parse(target.updatedAt) : Number.NaN
+      const elapsed = Number.isFinite(startedMs) && Number.isFinite(updatedMs) ? updatedMs - startedMs : Number.NaN
+      const round = target === undefined ? 0 : (typeof target.rework === 'number' ? target.rework : 0) + 1
+      const spentCny = target?.cost?.cny
 
       const panelBody = h('div', {
         ref: popRef,
@@ -771,6 +804,101 @@ function beacon(stage) {
               '重要、值得留档、要复盘的任务放进去做；不重要的直接做，不用走这套。'),
           )
         : h('div', { className: 'pfpop-body' },
+          // ── 顶部一条：版本 · 轮次 · 未闭环 · 耗时 · 花费 ──
+          //
+          // 一行把「这是哪个版本、跑到第几轮、还剩几件事、花了多久多少钱」
+          // 说完。这五个数原来要翻三个地方：/flow-cost、QA_Report.md、state.json。
+          h('div', { className: 'pfsum' },
+            typeof panel.version === 'string' && panel.version !== ''
+              ? h('span', { className: 'pfsum-v' }, `v${panel.version}`)
+              : null,
+            h('span', null, target === undefined ? '—' : `第 ${round} 轮`),
+            target !== undefined && target.open > 0
+              ? h('span', { className: 'pfpop-open' }, `open ${target.open}`)
+              : null,
+            durationText(elapsed) !== ''
+              ? h('span', { className: 'pfpop-dim' }, durationText(elapsed))
+              : null,
+            Number.isFinite(spentCny) && spentCny > 0
+              ? h('span', { className: 'pfpop-dim' }, `¥${Number(spentCny).toFixed(2)}`)
+              : null,
+          ),
+
+          // ── 四列：阶段 / 状态 / 门禁 / 问题 ──
+          //
+          // 任务书原本要「阶段/状态/耗时·token/门禁」四列。耗时和 token 没法
+          // 按阶拆——state 里只记了整轮的 startedAt/updatedAt 和总账，分阶的
+          // 那笔数在 watchdog 内存里，跑完就没了。硬摊到每一行是编数字，
+          // 所以把这两样挪到上面那条汇总里，这一列换成「这一阶卡了几条问题」。
+          h('div', { className: 'pfgrid' },
+            h('span', { className: 'pfgrid-h' }, '阶段'),
+            h('span', { className: 'pfgrid-h' }, '状态'),
+            h('span', { className: 'pfgrid-h' }, '门禁'),
+            h('span', { className: 'pfgrid-h pfright' }, '问题'),
+            ...STAGES.flatMap(entry => {
+              const segState = segStateOf(entry, stage, target)
+              const issuesHere = entry.no === 4 && report.issues.length > 0
+                ? String(report.issues.length)
+                : ''
+              return [
+                h('span', { key: `g-n-${entry.no}`, className: 'pfgrid-c' }, entry.label),
+                h('span', { key: `g-s-${entry.no}`, className: `pfgrid-c is-${segState}` }, SEG_LABEL[segState]),
+                h('span', { key: `g-t-${entry.no}`, className: 'pfgrid-c pfpop-dim' }, GATE_TEXT[entry.no] ?? ''),
+                h('span', { key: `g-i-${entry.no}`, className: 'pfgrid-c pfright' }, issuesHere),
+              ]
+            }),
+          ),
+
+          // ── 两个折叠块：问题清单、未过的命令 ──
+          //
+          // 只显示「还开着的」和「挂掉的」。过了的那些看完就忘，占地方。
+          // 同时只允许开一个：两块都展开会比浮层本身还长。
+          report.issues.length > 0
+            ? h('div', { className: 'pffold' },
+              h('button', {
+                type: 'button',
+                className: 'pffold-btn',
+                'aria-expanded': drawer === 'issues',
+                onClick: () => setDrawer(drawer === 'issues' ? null : 'issues'),
+              }, `${drawer === 'issues' ? '▾' : '▸'} 本轮没闭环 ${report.issues.length} 条`),
+              drawer === 'issues'
+                ? h('div', { className: 'pfdrawer' },
+                  ...report.issues.map((item, index) => h('div', { key: `is-${item.id || index}`, className: 'pfissue' },
+                    h('span', { className: 'pfsev' }, item.severity || '—'),
+                    h('span', { className: 'pfissue-id' }, item.id || ''),
+                    h('span', { className: 'pfissue-claim', title: item.claim || '' }, item.claim || '（没有说明）'),
+                  )),
+                  ...report.issues
+                    .filter(item => typeof item.detect === 'string' && item.detect !== '')
+                    .map((item, index) => h('div', { key: `de-${item.id || index}`, className: 'pfdetect', title: item.detect },
+                      h('span', { className: 'pfissue-id' }, item.id || ''),
+                      h('span', null, item.detect),
+                    )),
+                )
+                : null,
+            )
+            : null,
+
+          report.failed !== undefined && report.failed.length > 0
+            ? h('div', { className: 'pffold' },
+              h('button', {
+                type: 'button',
+                className: 'pffold-btn',
+                'aria-expanded': drawer === 'failed',
+                onClick: () => setDrawer(drawer === 'failed' ? null : 'failed'),
+              }, `${drawer === 'failed' ? '▾' : '▸'} 没过的命令 ${report.failed.length} 条`),
+              drawer === 'failed'
+                ? h('div', { className: 'pfdrawer' },
+                  ...report.failed.map((item, index) => h('div', { key: `f-${index}`, className: 'pfdetect' },
+                    h('span', { className: 'pfexit' }, item.exit === null ? '—' : String(item.exit)),
+                    h('span', { className: 'pfissue-id' }, `#${item.req}`),
+                    h('span', { title: item.cmd }, item.cmd || '（空命令）'),
+                  )),
+                )
+                : null,
+            )
+            : null,
+
           // 四段全貌
           h('div', { className: 'pftrack' },
             STAGES.map(entry => {
@@ -969,6 +1097,30 @@ function beacon(stage) {
       '.pfcmd:disabled{opacity:.35;cursor:default}',
       // 命令结果可能是多行，给一个能滚的框，不再切成一行省略号
       '.pfpop-notice{font-size:11px;opacity:.8;white-space:pre-wrap;max-height:110px;overflow:auto;word-break:break-word}',
+
+      // ── 四列面板 ────────────────────────────────────────────
+      // 顶部汇总一条：版本 / 轮次 / 未闭环 / 耗时 / 花费
+      '.pfsum{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11px;opacity:.9}',
+      '.pfsum-v{font-weight:600}',
+      // 阶段 / 状态 / 门禁 / 问题。第一列和最后一列定宽，中间一列吃掉余量。
+      '.pfgrid{display:grid;grid-template-columns:46px minmax(0,1fr) minmax(0,1.1fr) 28px;gap:2px 6px;align-items:center;font-size:11px}',
+      '.pfgrid-h{font-weight:600;opacity:.5;border-bottom:1px solid rgba(128,128,128,.25);padding-bottom:2px}',
+      '.pfgrid-c{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 0}',
+      '.pfright{text-align:right}',
+      '.pfgrid-c.is-active{font-weight:600}',
+      '.pfgrid-c.is-halted{font-weight:600}',
+      // 折叠块
+      '.pffold{display:flex;flex-direction:column;gap:3px}',
+      '.pffold-btn{font:inherit;font-size:11px;text-align:left;color:inherit;background:transparent;border:0;padding:0;cursor:pointer;opacity:.75}',
+      '.pffold-btn:hover{opacity:1}',
+      '.pfdrawer{display:flex;flex-direction:column;gap:3px;padding:5px 6px;border-radius:6px;background:rgba(128,128,128,.1);font-size:11px;max-height:148px;overflow:auto}',
+      '.pfissue{display:grid;grid-template-columns:24px 40px minmax(0,1fr);gap:5px;align-items:baseline}',
+      '.pfsev{font-weight:600;opacity:.85}',
+      '.pfissue-id{opacity:.55;font-variant-numeric:tabular-nums}',
+      '.pfissue-claim{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      // 检测命令可能很长，允许折行——这是要照着敲的东西，不能截断
+      '.pfdetect{display:grid;grid-template-columns:34px 30px minmax(0,1fr);gap:5px;opacity:.8;word-break:break-all}',
+      '.pfexit{font-variant-numeric:tabular-nums;opacity:.9}',
     ].join('\n')
 
     return {

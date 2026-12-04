@@ -847,6 +847,16 @@ function assertIntentConverged(confirmation) {
   }
 }
 
+/** 面板顶栏要显示版本号。读一次就够，装好之后不会变。 */
+const PKG_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+    return typeof pkg.version === 'string' ? pkg.version : ''
+  } catch {
+    return ''
+  }
+})()
+
 function stateDir(cwd, project) {
   return join(cwd, '.project-flow', project)
 }
@@ -3992,6 +4002,9 @@ export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
       },
       interruptedAt: state.interruptedAt ?? null,
       updatedAt: state.updatedAt ?? null,
+      // 开工时间。面板要显示「这一轮跑了多久」——只有 updatedAt 算不出时长，
+      // 而 state 里本来就有这一项，不用另存。
+      startedAt: state.startedAt ?? null,
       verdict: typeof state.verdict === 'string' ? state.verdict : '',
       // 面板要能看到「还差哪几条」「哪条命令没过」。光有一个 open 数字
       // 说不出事，用户还得去翻 QA_Report.md——那正是这个面板想省掉的一步。
@@ -4001,6 +4014,8 @@ export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
     })
   }
   const snapshot = {
+    // 面板顶栏那一行要显示插件版本。宿主自己读 package.json，不靠客户端猜。
+    version: PKG_VERSION,
     // 算出来的时间。客户端靠它判断这份是不是自己刚触发的那一次——
     // 缓存是全进程共用的，不校验时间就会读到别的栏（工作流/默认工作区）的数据。
     at: nowIso(),
