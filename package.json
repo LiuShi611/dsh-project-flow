@@ -64,6 +64,8 @@
     "cordis.patch.yml",
     "locale/*.json",
     "docs/*.md",
+    "docs/anchors/*.md",
+    "docs/adr/*.md",
     "icon.svg",
     "assets/*.png",
     "README.md",
