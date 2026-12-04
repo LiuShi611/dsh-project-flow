@@ -1255,7 +1255,7 @@ function flowRootConfigured(settings) {
  * 所以：配置根下面如果真有一个「工作流」且里面已经有 .project-flow，
  * 就指到那一层；否则才用配置根本身。
  */
-function flowRootTargetOf(cwd, settings) {
+export function flowRootTargetOf(cwd, settings) {
   const root = flowRootOf(cwd, settings)
   try {
     const nested = join(root, FLOW_DIR_NAME)
@@ -1322,7 +1322,10 @@ export async function ensureFlowRoot(cwd, settings) {
   if (insideFlow(cwd, settings)) {
     return { root: cwd, created: false, moved: false }
   }
-  const root = flowRootOf(cwd, settings)
+  // 用 flowRootTargetOf 而不是 flowRootOf：配了绝对路径时，真正的项目数据
+  // 常常在它下面那层「工作流」里（用户配 D:\某个目录，项目在 D:\某个目录\工作流）。
+  // 用外层的话，工作目录会指到没有 .project-flow 的地方，项目一个都看不见。
+  const root = flowRootTargetOf(cwd, settings)
   // mkdir recursive 对已存在的目录不报错，所以「建成功了」和「这次新建了」
   // 是两件事，得分开判。以前把两者混成一个 created，于是每次调用都报
   // 「新建了」——状态栏和日志里都会说一句假话。
