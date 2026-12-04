@@ -617,11 +617,17 @@ async function attemptDiff(cwd, project, attempts, limitChars = DIFF_LIMIT_CHARS
  * 传了 flow 就按 flow.yaml 里声明的 reads 读；不传走内置四阶。两条路
  * 拿到的都是 ARTIFACT 的 key，下游 readArtifact 不用改。
  */
-async function stageContext(cwd, project, stage, extraKeys = [], flow = undefined) {
+async function stageContext(cwd, project, stage, extraKeys = [], flow = undefined, contractText = undefined) {
   const keys = flow === undefined
     ? [...(STAGE_IO[stage]?.reads ?? []), ...extraKeys]
     : [...phaseReadKeys(flow.phases?.[stage - 1]), ...extraKeys]
   const parts = []
+  // 契约排在最前面：它是这一阶的前提，不是附录。
+  // 放最前还有一个实际好处——上下文被截断时，截掉的是后面的产物，不是约定。
+  //
+  // 收参数而不是自己读：这个函数是纯拼装，读盘交给调用方。自己读的话它就跟
+  // 契约那套（哈希、上限）绑死了，单测也抠不出来单独跑。
+  if (typeof contractText === 'string' && contractText !== '') parts.push(contractText)
   for (const key of keys) {
     let text = await readArtifact(cwd, project, ARTIFACT[key])
     if (text === undefined) continue
@@ -4410,6 +4416,16 @@ function splitRoute(value) {
         type: 'string',
         description: '边界：不能碰的文件、不要用的技术、预算或风格限制。',
       },
+      forbidden: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '不许碰的路径（目录或文件，相对绝对都行）。实施段跑完会拿它比对台账，碰到就判 FAIL 并要求回滚。',
+      },
+      doneWhen: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '算做完的判据，一句话一条。和 requirements 一起写进 contract.json，每一阶都会重贴。',
+      },
       intentConfidence: {
         type: 'integer',
         required: true,
@@ -4576,6 +4592,8 @@ function splitRoute(value) {
         requirements: args.requirements,
         checks: args.checks,
         constraints: args.constraints ?? '',
+        forbidden: args.forbidden,
+        doneWhen: args.doneWhen,
         confirmation,
         maxRework: args.maxRework ?? settings.maxRework,
         parent,
@@ -4763,6 +4781,28 @@ function splitRoute(value) {
     // here, so one check covers them all.
     assertProjectName(project)
     const settings = settingsOf()
+    // 契约落盘：要求 + 不许碰 + 算做完。
+    //
+    // 每一阶的 prompt 都会把这份重贴一遍，所以上下文压缩带走的东西它带不走。
+    // 只写一次、每轮复用，不在这里覆盖用户的既定约定——resume 时 options 里
+    // 没有 requirements，那就读回原来那份继续用。
+    const contractBefore = await readContract(cwd, project)
+    let contract = contractBefore
+    if (Array.isArray(options.requirements) && options.requirements.length > 0) {
+      contract = await writeContract(cwd, project, {
+        requirements: options.requirements,
+        forbidden: options.forbidden,
+        doneWhen: options.doneWhen,
+      })
+      // 契约换了要说一声：判据被换过而没人提，比判据写错更糟。
+      if (contractBefore !== undefined && contractBefore.sha !== contract.sha) {
+        await logLine(
+          cwd,
+          project,
+          `契约变了（${String(contractBefore.sha ?? '').slice(0, 8)} → ${contract.sha.slice(0, 8)}），这一轮按新的算`,
+        )
+      }
+    }
     // flow.yaml 写错了就别开跑：跑到一半才发现配置不对，钱已经花出去了。
     // 没有 flow.yaml 时 configured=false，这一段整段跳过，行为和 0.8.x 逐条一致。
     const flowResolution = await resolveFlow(cwd, project)
@@ -5310,13 +5350,16 @@ function splitRoute(value) {
         llmProvider: settings.planProvider,
         model: settings.planModel,
       })
+      // 契约现场读一次，不引用外层变量——规划段和写契约那段不在同一个函数作用域里，
+// 之前 activeFlow 就是这么踩的：看着在同一个函数，实际不是。
+      const plannerContract = contractBlock(await readContract(cwd, project))
       const planned = await runStage(ctx, stageOptions({
         provider: planRoute.provider,
         llmProvider: planRoute.llmProvider,
         model: planRoute.model,
         label: `${project} 规划`,
         stageKey: 'plan',
-        prompt: PLANNER_PROMPT(requirementText, constraints, (await listFiles(cwd)).join('\n'))
+        prompt: `${plannerContract}${plannerContract === '' ? '' : '\n\n'}${PLANNER_PROMPT(requirementText, constraints, (await listFiles(cwd)).join('\n'))}`
           + (aesthetic.enabled === true ? `${planNote(aesthetic.carriers)}\n${ceilingPlanNote(aesthetic.carriers)}\n${describePatterns(patterns)}` : '')
           + domainPlanNote(domain),
       }))
@@ -5406,7 +5449,7 @@ function splitRoute(value) {
           stageKey: 'build',
           // 实施只读 Plan.md；返工时额外读上一轮的 QA_Report.md。
           // 读什么由 STAGE_IO 决定，不在这里手工拼内存变量。
-          prompt: `${BUILDER_RULES(rework)}${aesthetic.enabled === true ? `\n${buildRules(aesthetic.carriers)}\n${describePatterns(patterns)}` : ''}${domainBuildRules(domain)}${useDesktop ? desktopBuildNote() : ''}\n\n${await stageContext(cwd, project, 3, rework > 0 ? ['qa'] : [], (await resolveFlow(cwd, project)).flow)}`,
+          prompt: `${BUILDER_RULES(rework)}${aesthetic.enabled === true ? `\n${buildRules(aesthetic.carriers)}\n${describePatterns(patterns)}` : ''}${domainBuildRules(domain)}${useDesktop ? desktopBuildNote() : ''}\n\n${await stageContext(cwd, project, 3, rework > 0 ? ['qa'] : [], (await resolveFlow(cwd, project)).flow, contractBlock(await readContract(cwd, project)))}`,
         }))
         noteRoute(built.routeNote)
         await watchdog?.afterStage(built)
@@ -5482,6 +5525,47 @@ function splitRoute(value) {
           at: nowIso(),
         })
         await writeState(cwd, project, { attempts })
+
+        // ── 越界检查 ──────────────────────────────────────────
+        //
+        // 契约里的「不许碰」在这里兑现。只能写在写完文件之后：插件没有
+        // 「工具调用前」那个钩子，拦不住第一次写，但能保证它跑不掉——
+        // 判 FAIL、把契约原文贴回去、让人用台账把这批改动撤掉。
+        //
+        // touched 来自快照 diff，不是实施段自述，所以它说不说谎都一样。
+        const guard = await readContract(cwd, project)
+        const violated = touched
+          .map(file => ({ file, rule: hitsForbidden(file, guard?.forbidden) }))
+          .filter(item => item.rule !== '')
+        if (violated.length > 0) {
+          const detail = violated.map(item => `${item.file}（踩到「${item.rule}」）`).join('；')
+          await writeState(cwd, project, {
+            stage: 3,
+            status: 'forbidden-touched',
+            rework,
+            lastError: detail,
+          })
+          await logLine(cwd, project, `越界：${detail}`)
+          return craft({
+            outcome: 'blocked',
+            stage: 3,
+            rework,
+            plan: planText,
+            buildSummary,
+            verdict: `改了不许碰的地方：${detail}`,
+            issues: [
+              `越界改动：${detail}`,
+              ...(Array.isArray(guard?.forbidden) ? guard.forbidden.map(line => `不许碰：${line}`) : []),
+            ],
+            note: await writeNextStep(cwd, project, explainStop({
+              stage: 3,
+              verdict: '越界',
+              reason: `实施段改了契约里写着不许碰的路径：${detail}。`,
+              resumable: true,
+              next: '先 project_rollback mode="ledger" 把这批撤掉，再让实施段重做。契约原文在 .project-flow/<项目>/contract.json。',
+            })),
+          })
+        }
         needBuild = false
       }
 
@@ -5695,7 +5779,7 @@ function splitRoute(value) {
       // 上一轮的账本在这一轮报告覆盖之前读回来，否则跨轮就断了。
       const previousReport = await readArtifact(cwd, project, ARTIFACT.qa) ?? ''
       const previousIssues = parseIssueBlock(previousReport)
-      const qaText = `${QA_PROMPT(
+      const qaText = `${contractBlock(await readContract(cwd, project))}${QA_PROMPT(
         requirementForQa,
         await readArtifact(cwd, project, ARTIFACT.plan) ?? '',
         await readArtifact(cwd, project, ARTIFACT.log) ?? '',
