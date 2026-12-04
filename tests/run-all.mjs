@@ -1,0 +1,90 @@
+/**
+ * 一条命令跑完全部套件。
+ *
+ * 这个文件随包发布：下载解压后 `node tests/run-all.mjs` 就能验这个包本身，
+ * 不用先装到别处。以前它在开发工作区里、不进包，于是 README 写「33 套全过」
+ * 而用户拿到的压缩包里根本没有能跑的东西——那句数字对用户来说无从复核。
+ *
+ * 顺序按「越快、越可能出错先跑」：单测 → 接线 → 部署一致性 → 端到端。
+ * 任何一套非零退出就整体失败，不跳过后面（后面几套的信息也有用）。
+ */
+import { spawn } from 'node:child_process'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { checkDependencies, LIVE_DIR } from './paths.mjs'
+
+const here = dirname(fileURLToPath(import.meta.url))
+
+// 依赖没装好时先给一句能照着做的话，而不是让九套测试各报一次 ERRODE。
+if (!checkDependencies()) process.exit(1)
+
+const SUITES = [
+  ['证据模块单测', 'evidence.test.mjs'],
+  ['门控单测', 'gate.test.mjs'],
+  ['守护器单测', 'watchdog.test.mjs'],
+  ['守护器心跳回归', '_heartbeat-regression.test.mjs'],
+  ['token 计数单测', 'watchdog-tokens.test.mjs'],
+  ['停止与继续', 'stop-resume.test.mjs'],
+  ['工作流目录门控', 'flow-gate.test.mjs'],
+  ['状态栏看哪个目录', 'watch-root.test.mjs'],
+  ['质检读预览图的路径', 'preview-path.test.mjs'],
+  ['diff / 停机说明 / 盲区记忆', 'feedback.test.mjs'],
+  ['状态栏 bundle 与进度条', 'client-bundle.test.mjs'],
+  ['审美约束', 'aesthetic.test.mjs'],
+  ['领域配置', 'domains.test.mjs'],
+  ['桌面工具接线', 'desktop.test.mjs'],
+  ['端到端流水', 'e2e.mjs'],
+  ['断言执行器', 'qa-assertions.test.mjs'],
+  ['断言端到端', 'assertions-e2e.mjs'],
+  ['问题闭环', 'issue-loop.test.mjs'],
+  ['问题闭环端到端', 'issues-e2e.mjs'],
+  ['补丁台账', 'patch-ledger.test.mjs'],
+  ['声明式流程', 'flow-schema.test.mjs'],
+  ['中间阶段', 'extra-phase.test.mjs'],
+  ['阶段级模型', 'stage-model.test.mjs'],
+  ['面板数据', 'panel-report.test.mjs'],
+  ['状态栏独立性', 'panel-independence.test.mjs'],
+  ['完成契约', 'contract.test.mjs'],
+  ['回归语料', 'bench-check.mjs'],
+  ['工作流目录自动创建', 'flow-create.test.mjs'],
+]
+
+function run(file) {
+  return new Promise(resolve => {
+    const child = spawn(process.execPath, [join(here, file)], {
+      cwd: here,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let text = ''
+    child.stdout.on('data', chunk => { text += chunk })
+    child.stderr.on('data', chunk => { text += chunk })
+    child.on('close', code => resolve({ code, text }))
+  })
+}
+
+const bad = []
+for (const [label, file] of SUITES) {
+  const { code, text } = await run(file)
+  const pass = /^✅ pass (\d+)/mu.exec(text)
+  const fail = /^❌ fail (\d+)/mu.exec(text)
+  const total = /(\d+)\/(\d+) 通过/u.exec(text)
+  const tally = pass !== null
+    ? `${pass[1]} 通过${fail === null ? '' : ` / ${fail[1]} 失败`}`
+    : total !== null
+      ? `${total[1]}/${total[2]}`
+      : code === 0 ? 'ok' : '失败'
+  console.log(`${code === 0 ? '✔' : '✖'} ${label.padEnd(16)} ${file.padEnd(24)} ${tally}`)
+  if (code !== 0) bad.push({ label, file, text })
+}
+
+if (bad.length > 0) {
+  console.log('')
+  for (const item of bad) {
+    console.log(`── ${item.label}（${item.file}）失败片段 ──`)
+    console.log(item.text.split(/\r?\n/u).filter(line => /✖|Error|错误|失败|→/u.test(line)).slice(0, 12).join('\n'))
+    console.log('')
+  }
+}
+
+console.log(bad.length === 0 ? `\n全部 ${SUITES.length} 套通过` : `\n${bad.length} 套失败`)
+process.exit(bad.length === 0 ? 0 : 1)

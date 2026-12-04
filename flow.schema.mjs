@@ -16,13 +16,47 @@
 /** 认得的顶层键。其余进 warnings，不拦。 */
 const TOP_KEYS = ['process', 'limits', 'phases']
 
+/**
+ * 节点行号挂在解析结果的这个符号上。
+ *
+ * 用 Symbol 而不是 `__line` 这类普通键：Symbol 不会被 JSON.stringify 序列化，
+ * 也不参与 Object.keys，深比较时天然被忽略。校验通过后这个标记就完成了使命。
+ */
+const NODE_LINE = Symbol('flow.node.line')
+
+/** 取一个节点在原文里的起始行；取不到返回 0（表示「没有位置信息」）。 */
+function lineOf(node) {
+  const value = node !== null && typeof node === 'object' ? node[NODE_LINE] : undefined
+  return Number.isInteger(value) ? value : 0
+}
+
 /** 认得的 phase 键。 */
-const PHASE_KEYS = ['id', 'reads', 'writes', 'gate', 'model', 'instructions', 'on_success', 'on_gate_fail']
+const PHASE_KEYS = ['id', 'reads', 'writes', 'gate', 'model', 'instructions']
 
 /** 认得的 gate 键。 */
-const GATE_KEYS = ['kind', 'min_score', 'blindspots', 'on_fail', 'max_rework', 'assertions_exit_zero']
+const GATE_KEYS = ['kind', 'on_fail', 'max_rework']
 
-const KNOWN_GATE_KINDS = ['intent', 'artifact_present', 'assertions_exit_zero', 'verdict']
+/**
+ * 真正接进执行流程的 gate.kind。**只有这一个。**
+ *
+ * 以前这里列了四个（intent / artifact_present / assertions_exit_zero / verdict），
+ * 但执行器只实现了 artifact_present——其余三个写进 flow.yaml 会被解析、被校验
+ * 通过、然后被静默忽略。配置看起来生效了、实际没生效，比直接报错危险得多。
+ *
+ * 所以现在：写三个里的任何一个，validateFlow 直接给 errors 并拒绝运行，
+ * 报错里说清「这个判定在四阶的哪一段里做」，让人知道该去哪改。
+ */
+const SUPPORTED_GATE_KINDS = ['artifact_present']
+
+/**
+ * 曾经暴露过、但没接进执行流程的判定。留着这张表是为了给出「你应该去哪」，
+ * 而不是一句「不支持」。
+ */
+const UNSUPPORTED_GATE_HINTS = {
+  intent: '第 1 阶的意图门控由 project_run 的参数（intentConfidence / blindspots）负责，不在 flow.yaml 里配。',
+  assertions_exit_zero: '判据执行发生在第 4 阶质检，用 Requirement.md 前置块里的 check 命令，不在 flow.yaml 里配。',
+  verdict: '质检判 FAIL 后按问题清单返工，由 flow.yaml 最后一个 phase 的 on_fail 表达，不用 gate.kind=verdict。',
+}
 
 /** 内置四阶的 id。不在这四个里的环节要靠 instructions 才知道该做什么。 */
 const BUILTIN_PHASE_IDS = ['requirement', 'plan', 'build', 'qa']
@@ -116,6 +150,67 @@ function splitTopLevel(text, sep) {
  * 返回 { value, errors }。errors 每条 { line, message }，value 可能残缺——
  * 语法错了就别拿它跑，但要把能读出来的部分带回去，方便报错时说清哪一段坏了。
  */
+/**
+ * 把块标量（`key: |` / `key: >`）的内容拼成一个字符串。
+ *
+ * 块标量的内容行必须按原样保留——里面的 `#` 不是注释，空行不是「没内容」。
+ * 所以这一步在读原始行时做，不走 stripComment，也不走「跳过空行」。
+ *
+ * @param lines 原始行数组
+ * @param start 标题行的下一行下标
+ * @param headerIndent 标题行的缩进
+ * @returns {{ text:string, next:number }}
+ */
+function readBlockScalar(lines, start, headerIndent, style, chomp) {
+  const body = []
+  let cursor = start
+  let contentIndent = -1
+  while (cursor < lines.length) {
+    const line = lines[cursor]
+    if (line.trim() === '') {
+      // 空行属于内容，但它同时也会终止「还没确定缩进」的阶段
+      body.push('')
+      cursor += 1
+      continue
+    }
+    const indent = line.length - line.trimStart().length
+    if (indent <= headerIndent) break
+    if (contentIndent === -1) contentIndent = indent
+    // 缩进比基准少的行（但仍在标题之下）保留相对缩进，别把用户的排版吃掉
+    body.push(line.length >= contentIndent ? line.slice(contentIndent) : line.trimStart())
+    cursor += 1
+  }
+
+  // 尾部空行按 chomp 规则处理：- 全删，默认留一个换行，+ 全留
+  let trailing = 0
+  while (body.length - trailing > 0 && body[body.length - 1 - trailing].trim() === '') trailing += 1
+  const core = body.slice(0, body.length - trailing)
+
+  let text
+  if (style === '|') {
+    text = core.join('\n')
+  } else {
+    // `>` 折叠：相邻非空行用空格连起来，空行变成换行
+    const out = []
+    for (const line of core) {
+      if (line.trim() === '') out.push('\n')
+      else if (out.length === 0) out.push(line)
+      else if (out[out.length - 1] === '\n') out.push(line)
+      else out[out.length - 1] += ` ${line}`
+    }
+    text = out.join('')
+  }
+
+  if (chomp === '-') {
+    text = text.replace(/\n+$/u, '')
+  } else if (chomp === '+') {
+    text = `${text}${'\n'.repeat(trailing)}`
+  } else if (text !== '') {
+    text = `${text}\n`
+  }
+  return { text, next: cursor }
+}
+
 export function parseFlowYaml(text) {
   const errors = []
   const root = {}
@@ -124,15 +219,41 @@ export function parseFlowYaml(text) {
   }
 
   // 预处理：留下有内容的行，记住原行号。
+  //
+  // 块标量在这一步就吃掉：它的内容行里 `#` 不是注释、空行也算内容，
+  // 交给后面那套「剥注释 + 跳过空行」的流程会被啃得只剩半句。
   const rows = []
   const rawLines = text.split(/\r?\n/u)
-  for (let i = 0; i < rawLines.length; i += 1) {
+  let i = 0
+  while (i < rawLines.length) {
     const stripped = stripComment(rawLines[i])
-    if (stripped.trim() === '') continue
+    if (stripped.trim() === '') { i += 1; continue }
     const indent = stripped.length - stripped.trimStart().length
-    rows.push({ indent, text: stripped.trim(), line: i + 1 })
+    const trimmed = stripped.trim()
+
+    // 只认「一行一个 key: |」的写法；`- id: |` 这种挂在下标量上的不处理，
+    // 它极少出现，而且要处理得连下标量的缩进一起算，容易把别的写法读飞。
+    const header = /^([^\-|>][^:]*?):\s*([|>])([+-]?)\s*$/u.exec(trimmed)
+    if (header !== null) {
+      const style = header[2]
+      const chomp = header[3]
+      const block = readBlockScalar(rawLines, i + 1, indent, style, chomp)
+      rows.push({ indent, text: `${header[1]}:`, blockValue: block.text, line: i + 1 })
+      i = block.next
+      continue
+    }
+
+    rows.push({ indent, text: trimmed, line: i + 1 })
+    i += 1
   }
   if (rows.length === 0) return { value: root, errors: [{ line: 0, message: '文件里只有注释' }] }
+
+  // 块标量的值按原行号存一份：consumeMapEntry 拿得到行号，用不着靠遍历去找，
+  // 也不怕两行恰好同号（`- id: |` 这种目前不处理，但索引方式不该依赖它）。
+  const blockValues = new Map()
+  for (const row of rows) {
+    if (row.blockValue !== undefined) blockValues.set(row.line, row.blockValue)
+  }
 
   let cursor = 0
 
@@ -157,6 +278,15 @@ export function parseFlowYaml(text) {
           }
           continue
         }
+        // `- 一个纯标量`（不是 `- key: value`）：这一项就是那个值本身。
+        // 以前不看这一条，一律当 map 项处理，于是 `reads:\n  - a.md` 会变成
+        // [{}, {}] 加一句「看不懂」——README 里最常见的一种写法直接读不了。
+        if (findColon(rest) === -1) {
+          const inline = inlineValue(rest)
+          arr.push(inline === null ? scalar(rest) : inline)
+          cursor += 1
+          continue
+        }
         // `- id: xxx`：这一个 seq 项本身就是个 map，横杠后面那截是它的第一行。
         // 后续的兄弟字段缩进必须正好对齐这第一行内容的起始列，多一格少一格都不算。
         // 早先按 `indent + 2` 硬算，遇到 `-   id:` 这种多个空格的写法就对不上，
@@ -164,6 +294,10 @@ export function parseFlowYaml(text) {
         const pad = restRaw.length - restRaw.trimStart().length
         const itemIndent = indent + 2 + pad
         const item = {}
+        // 把起始行号挂在这个节点上（不可枚举的 symbol，不进 JSON、不影响深比较），
+        // 校验阶段报错时就能指到具体第几行。以前一律 line: 0，
+        // 文档承诺的「报错带行号」其实只对语法错成立，语义错给不出位置。
+        Object.defineProperty(item, NODE_LINE, { value: row.line, enumerable: false })
         cursor += 1
         consumeMapEntry(item, rest, row.line, itemIndent)
         while (cursor < rows.length && rows[cursor].indent === itemIndent) {
@@ -176,6 +310,7 @@ export function parseFlowYaml(text) {
       return [arr, true]
     }
     const obj = {}
+    Object.defineProperty(obj, NODE_LINE, { value: rows[cursor]?.line ?? 0, enumerable: false })
     while (cursor < rows.length && rows[cursor].indent === indent) {
       const row = rows[cursor]
       cursor += 1
@@ -186,6 +321,8 @@ export function parseFlowYaml(text) {
 
   /** 吃一条 `key: value`，value 空的话继续往下吃子块。 */
   function consumeMapEntry(target, text, line, indent) {
+    // 块标量：值已经在预处理阶段拼好了，直接放进去。
+    const blockValue = blockValues.get(line)
     const at = findColon(text)
     if (at === -1) {
       errors.push({ line, message: `这一行看不懂，应该是 \`键: 值\` 的形式：${text}` })
@@ -195,6 +332,10 @@ export function parseFlowYaml(text) {
     const rest = text.slice(at + 1).trim()
     if (key === '') {
       errors.push({ line, message: '冒号前面没有键名' })
+      return
+    }
+    if (blockValue !== undefined) {
+      target[key] = blockValue
       return
     }
     if (rest === '') {
@@ -295,57 +436,60 @@ export function validateFlow(doc) {
 
   const seen = new Set()
   rawPhases.forEach((raw, index) => {
+    const at = lineOf(raw)
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-      err(0, `第 ${index + 1} 个环节不是 map`)
+      err(at, `第 ${index + 1} 个环节不是 map`)
       return
     }
     const id = typeof raw.id === 'string' ? raw.id.trim() : ''
     if (id === '') {
-      err(0, `第 ${index + 1} 个环节没有 \`id\`：环节之间靠 id 互相指，缺了就连不起来`)
+      err(at, `第 ${index + 1} 个环节没有 \`id\`：环节之间靠 id 互相指，缺了就连不起来`)
       return
     }
     if (seen.has(id)) {
-      err(0, `环节 id \`${id}\` 重复了`)
+      err(at, `环节 id \`${id}\` 重复了`)
       return
     }
     seen.add(id)
 
+    // 不认识的键直接报错。以前只给 warning，而 warnings 不拦运行——
+    // 写错一个键名，配置看着生效了，实际整段被忽略。
     for (const key of Object.keys(raw)) {
-      if (!PHASE_KEYS.includes(key)) warn(0, `环节 \`${id}\` 有不认识的键 \`${key}\`，会被忽略`)
+      if (!PHASE_KEYS.includes(key)) {
+        err(at, `环节 \`${id}\` 有不认识的键 \`${key}\`（只认 ${PHASE_KEYS.join(' / ')}）`)
+      }
     }
 
     // 内置四阶各有专用实现，不写 instructions 也知道干什么。
     // 别的环节没有专用实现，只能靠 instructions——不写就别指望它跑出东西来。
     const instructions = typeof raw.instructions === 'string' ? raw.instructions.trim() : ''
     if (!BUILTIN_PHASE_IDS.includes(id) && instructions === '') {
-      warn(0, `环节 \`${id}\` 不是内置四阶之一，又没写 \`instructions\`：跑起来会因为不知道该做什么而被跳过`)
+      warn(at, `环节 \`${id}\` 不是内置四阶之一，又没写 \`instructions\`：跑起来会因为不知道该做什么而被跳过`)
     }
 
     const reads = normalizeStringList(raw.reads)
     const writes = normalizeStringList(raw.writes)
-    if (reads === null) err(0, `环节 \`${id}\` 的 \`reads\` 必须是列表`)
-    if (writes === null) err(0, `环节 \`${id}\` 的 \`writes\` 必须是列表`)
+    if (reads === null) err(at, `环节 \`${id}\` 的 \`reads\` 必须是列表`)
+    if (writes === null) err(at, `环节 \`${id}\` 的 \`writes\` 必须是列表`)
 
     const gate = raw.gate
     if (gate === undefined || gate === null) {
-      warn(0, `环节 \`${id}\` 没写 \`gate\`，这一阶不设门禁`)
+      warn(at, `环节 \`${id}\` 没写 \`gate\`，这一阶不设门禁`)
     } else if (typeof gate !== 'object' || Array.isArray(gate)) {
-      err(0, `环节 \`${id}\` 的 \`gate\` 必须是 map`)
+      err(at, `环节 \`${id}\` 的 \`gate\` 必须是 map`)
     } else {
       for (const key of Object.keys(gate)) {
-        if (!GATE_KEYS.includes(key)) warn(0, `环节 \`${id}\` 的 gate 有不认识的键 \`${key}\``)
+        if (!GATE_KEYS.includes(key)) {
+          // gate 里的键要么执行器认，要么直接报错。以前只是 warn，
+          // 而 warnings 不拦运行——写错了照样往下跑，用户以为配上了。
+          err(at, `环节 \`${id}\` 的 gate 里有执行器不支持的键 \`${key}\`（只认 ${GATE_KEYS.join(' / ')}）`)
+        }
       }
-      if (gate.kind !== undefined && !KNOWN_GATE_KINDS.includes(gate.kind)) {
-        err(0, `环节 \`${id}\` 的 \`gate.kind\` 写的是 \`${gate.kind}\`，只认 ${KNOWN_GATE_KINDS.join(' / ')}`)
-      }
-      if (gate.min_score !== undefined && !Number.isInteger(gate.min_score)) {
-        warn(0, `环节 \`${id}\` 的 \`gate.min_score\` 应该是整数`)
-      }
-      if (gate.max_rework !== undefined && !Number.isInteger(gate.max_rework)) {
-        warn(0, `环节 \`${id}\` 的 \`gate.max_rework\` 应该是整数`)
-      }
-      if (Array.isArray(gate.blindspots) === false && gate.blindspots !== undefined) {
-        warn(0, `环节 \`${id}\` 的 \`gate.blindspots\` 应该是列表`)
+      if (gate.kind !== undefined && !SUPPORTED_GATE_KINDS.includes(gate.kind)) {
+        const hint = UNSUPPORTED_GATE_HINTS[gate.kind]
+        err(at, hint === undefined
+          ? `环节 \`${id}\` 的 \`gate.kind\` 写的是 \`${gate.kind}\`，执行器只实现 ${SUPPORTED_GATE_KINDS.join(' / ')}`
+          : `环节 \`${id}\` 的 \`gate.kind: ${gate.kind}\` 没有接进执行流程。${hint}`)
       }
     }
 
@@ -357,12 +501,18 @@ export function validateFlow(doc) {
       gate: gate === undefined || gate === null ? null : gate,
       model: raw.model === undefined ? null : raw.model,
       instructions: typeof raw.instructions === 'string' ? raw.instructions : '',
-      onSuccess: typeof raw.on_success === 'string' ? raw.on_success.trim() : '',
-      onGateFail: typeof raw.on_gate_fail === 'string' ? raw.on_gate_fail.trim() : '',
     })
   })
 
-  // 跳转目标只能指向前面出现过的环节。
+  // on_success / on_gate_fail 从 schema 里撤掉了：执行器没有跳转能力。
+  //
+  // 它们以前被解析、被校验（连「只能指向前面的环节」这种讲究都写了），
+  // 但执行器从头到尾没读过这两个字段——写进去等于写了个注释。
+  // 「gate.on_fail」是唯一真在用的返工入口（阶段级），保留。
+  //
+  // 报错已经在上面的 PHASE_KEYS 检查里给出了（带行号），这里不再重复一遍。
+
+  // gate.on_fail 只能指向前面出现过的环节。
   //
   // 指到后面会成环：A 失败跳 B、B 失败跳 A，跑起来就是无限循环，
   // 而 max_rework 管的是「同一个环节返工几次」，管不了跨环节来回跳。
@@ -379,8 +529,6 @@ export function validateFlow(doc) {
     }
   }
   for (const phase of phases) {
-    checkTarget(phase, phase.onSuccess, 'on_success')
-    checkTarget(phase, phase.onGateFail, 'on_gate_fail')
     const gateFail = phase.gate !== null && typeof phase.gate === 'object' ? phase.gate.on_fail : undefined
     if (typeof gateFail === 'string' && gateFail.trim() !== '') {
       checkTarget(phase, gateFail.trim(), 'gate.on_fail')
@@ -432,12 +580,21 @@ export function describeFlowProblems(result) {
 }
 
 /** 内置四阶。没有 flow.yaml 时就是它，行为和 0.8.x 完全一致。 */
+/**
+ * 不装 flow.yaml 时用的内置四阶。
+ *
+ * gate.kind 只写 artifact_present：另外那三个（intent / verdict /
+ * assertions_exit_zero）是写死的流程逻辑，不在执行器的 gate 分发里。
+ * 以前这份默认值写着 intent / verdict / assertions_exit_zero，于是
+ * 「默认配置自己过不了自己的校验」——把这份对象原样喂回 validateFlow 会报三条错。
+ * 现在默认值和执行能力对齐，测试里有一条专门守着这件事。
+ */
 export const BUILTIN_FLOW = {
   process: { name: 'four-stage', version: 1 },
   phases: [
-    { id: 'requirement', reads: [], writes: ['Requirement.md'], gate: { kind: 'intent', min_score: 95 } },
+    { id: 'requirement', reads: [], writes: ['Requirement.md'] },
     { id: 'plan', reads: ['Requirement.md'], writes: ['Plan.md'], gate: { kind: 'artifact_present' } },
-    { id: 'build', reads: ['Plan.md'], writes: ['Execution_Log.md'], gate: { kind: 'assertions_exit_zero' } },
-    { id: 'qa', reads: ['Requirement.md', 'Plan.md', 'Execution_Log.md'], writes: ['QA_Report.md'], gate: { kind: 'verdict', on_fail: 'build' } },
+    { id: 'build', reads: ['Plan.md'], writes: ['Execution_Log.md'], gate: { kind: 'artifact_present' } },
+    { id: 'qa', reads: ['Requirement.md', 'Plan.md', 'Execution_Log.md'], writes: ['QA_Report.md'], gate: { kind: 'artifact_present', on_fail: 'build' } },
   ],
 }

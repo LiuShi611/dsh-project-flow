@@ -1,5 +1,7 @@
 # 备份与临时文件
 index.js.bak-*
+*.mjs.bak-*
+client.js.bak-*
 *.bak
 *.bak-*
 *.orig

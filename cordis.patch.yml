@@ -1,15 +1,28 @@
+# dsh-project-flow 的安装默认值。
+#
+# 这里只放「换台机器也成立」的值。凡是跟这台机器有关的（模型名、工作目录、
+# 工作流根路径）一律留空，由用户自己填——写死在包里等于把一个人的环境
+# 发给所有人：模型名在他机器上可能根本不存在，那条流水会卡死在实施段；
+# 路径更直接，别人那儿没有 D:\新建文件夹 (4) 这个目录。
+#
+# 要改自己的值，别改这个文件（升级会被覆盖），改：
+#   C:\Users\<你>\.dsh\project-flow.json
+# 或者直接用 /flow-set、project_set_model，优先级都比这里高。
 - insert:
     - id: project-flow
       name: dsh-project-flow
       config:
         provider: spawn
-        intentModel: 'kimi-k3.1-pro'
+        # ── 四阶模型：默认全部留空 ──
+        # 留空 = 子会话继承主对话当前用的模型，你在界面顶部切哪个就跟着用哪个。
+        # 想单独指定就写模型名，或用 /flow-set 实施 <模型>。
+        intentModel: ''
+        planModel: ''
+        buildModel: ''
+        checkModel: ''
         planProvider: ''
-        planModel: deepseek-v4.1-flash
         buildProvider: ''
-        buildModel: hy4flash
         checkProvider: ''
-        checkModel: deepseek-v4.1-flash
         maxRework: 2
         maxConcurrentProjects: 2
         maxStageRetries: 2
@@ -18,10 +31,15 @@
         staleLockMs: 1800000
         snapshotEnabled: true
         snapshotExcludes: ''
-        # 工作模式只在「工作流」目录里开。留空 = 跟着你在左边选的工作区走，
-        # 但如果那个工作区在系统盘（C:）上，会改到 <D盘>:\工作流，不占系统盘。
-        # 填绝对路径就把整台机器的工作流固定到一个地方，不看盘。
-        flowRoot: 'D:\新建文件夹 (4)'
+        # ── 目录 ──
+        # flowRoot 留空 = 跟着当前工作区走；该放哪由 flowRootOf 决定
+        # （系统盘上会自动挪到别的盘）。填绝对路径就把工作流固定到一个地方。
+        flowRoot: ''
+        # 目录门控：off（默认，不拦）/ auto / strict（只认「工作流」目录）。
+        flowGate: off
+        autoCreateFlowDir: true
+        # 意图门控：off（默认，只由 project_run 自己检查）/ enforce（注册前置拦截）
+        intentGate: off
 
         # ── 执行守护器：三道闸，谁先到算谁的 ──
         # 关掉之后静默挂死、死循环、烧钱都没人拦。
@@ -32,7 +50,7 @@
         silentMsPlan: 300000
         silentMsBuild: 900000
         silentMsCheck: 900000
-        # 累计花费上限（美元），按字符估算，到线直接停
+        # 累计花费上限（美元），按字符估算，到线直接停。可以填小数。
         budgetUsd: 10
         # 价目表 JSON，键是模型名，值是每百万 token 的美元价：
         #   '{"hy4flash":{"input":0.14,"output":0.28}}'
@@ -42,7 +60,8 @@
         # ── 完成证据包 Completion_Evidence.json ──
         # requirement_met 只看这条命令的 exit code，跑通必须配。
         # 例：'pnpm test' / 'npm run test:ci && npm run lint'
-        testCommand: ''
+        # auto = 按目录里的 package.json / pytest 配置自己猜一条
+        testCommand: auto
         # 测试脚本超时（毫秒），跑集成测试给足
         testTimeoutMs: 600000
         # 估算美元折人民币用的汇率，可以填小数

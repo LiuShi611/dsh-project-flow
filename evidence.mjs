@@ -14,7 +14,7 @@
  */
 
 import { execFile } from 'node:child_process'
-import { writeFile, readFile, readdir, stat } from 'node:fs/promises'
+import { writeFile, readFile, readdir, stat, rename, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -473,10 +473,26 @@ function sumOf(list, key) {
   return total
 }
 
-/** 落盘。文件名固定，覆盖写——每次读取都是最新一次验收的结果。 */
+/**
+ * 落盘。文件名固定，覆盖写——每次读取都是最新一次验收的结果。
+ *
+ * 先写同目录临时文件再 rename：这个包被 status 之类的只读工具随时读，
+ * 半截 JSON 会让它们报「证据包损坏」，而那是写的时候被杀造成的，
+ * 不是内容有问题。rename 是原子的，最坏只是丢掉这次更新。
+ */
 export async function writeEvidence(artifacts, evidence) {
   const path = join(artifacts, EVIDENCE_FILE)
-  await writeFile(path, `${JSON.stringify(evidence, null, 2)}\n`, 'utf8')
+  const text = `${JSON.stringify(evidence, null, 2)}\n`
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`
+  try {
+    await writeFile(tmp, text, 'utf8')
+    await rename(tmp, path)
+  } catch (error) {
+    // Windows 上目标被占着时 rename 会失败；退回直接覆盖，总比丢掉这次更新好
+    await writeFile(path, text, 'utf8')
+    await rm(tmp, { force: true }).catch(() => {})
+    if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error
+  }
   return path
 }
 

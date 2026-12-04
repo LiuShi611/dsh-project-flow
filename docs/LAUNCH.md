@@ -16,7 +16,7 @@ name: LiuShi611/dsh-project-flow
 category: workflow
 description:
   en: "Five-stage workflow that turns one long task into intent, plan, build, self-check and a report against the original requirements, with the middle three stages in isolated child agents; every stage retries on its own and carries a deadline, an interrupted run resumes from the artifacts on disk, and each build attempt gets a snapshot before and after so a bad result can be rolled back wholesale or per file."
-  zh: "把一个大任务拆成问意图、规划、实施、自检、按原始要求验收五段，中间三段各开独立子会话、只传任务书；单段异常自动重试并带截止时间，进程中断后按磁盘产物续跑，每次实施前后各打一张快照，跑废了可整棵回滚或只还原那一轮动过的文件。"
+  zh: "把一个大任务拆成问意图、规划、实施、质检四阶，中间三段各开独立子会话、只传任务书；单段异常自动重试并带截止时间，进程中断后按磁盘产物续跑，每次实施前后各打一张快照，跑废了可整棵回滚或只还原那一轮动过的文件。"
 icon: https://raw.githubusercontent.com/LiuShi611/dsh-project-flow/main/assets/icon-180.png
 ```
 
@@ -28,7 +28,7 @@ icon: https://raw.githubusercontent.com/LiuShi611/dsh-project-flow/main/assets/i
 
 | 描述里说的 | 代码里的位置 |
 |---|---|
-| 五段、按原始要求验收 | `PLANNER_PROMPT` / `CHECKER_PROMPT` 都带上 `requirements` 列表；`05-report.md` 交接验收 |
+| 四阶、按原始要求验收 | `PLANNER_PROMPT` / `CHECKER_PROMPT` 都带上 `requirements` 列表；`05-report.md` 交接验收 |
 | 中间三段独立子会话、只传任务书 | `runStage` 里 `ctx.subagents.startActivation`，`delivery: 'caller'`，跑完 `dispose()` |
 | 单段异常自动重试 | `runStage` 的 `retries` 循环，`maxStageRetries` 默认 2 |
 | 带截止时间 | `stageDeadline` + `stageTimeoutMs` 默认 900000 |
@@ -112,7 +112,7 @@ icon: https://raw.githubusercontent.com/LiuShi611/dsh-project-flow/main/assets/i
 
 ### 一句话（市场列表用，已放进 yml）
 
-> 把一个大任务拆成问意图、规划、实施、自检、按原始要求验收五段，中间三段各开独立子会话、只传任务书。
+> 把一个大任务拆成问意图、规划、实施、质检四阶，中间三段各开独立子会话、只传任务书。
 
 ### 一段话（社交媒体 / 群里发）
 

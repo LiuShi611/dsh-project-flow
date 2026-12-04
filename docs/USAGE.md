@@ -26,7 +26,7 @@ dsh-project-flow ｜ 作者：刘适
 
 ---
 
-## 二、五段在做什么
+## 二、四阶在做什么
 
 第 1 段和第 5 段跑在主对话里，因为子会话问不了你，也汇报不了给你。中间三段跑在独立子会话里。
 
@@ -158,7 +158,7 @@ project_rollback { project: "my-task", to: "1", mode: "full", dryRun: false }
 /flow-models
 ```
 
-看五段各用什么模型，以及自愈和快照的参数。
+看四阶各用什么模型，以及自愈和快照的参数。
 
 ```
 /flow-set 实施 hy4flash

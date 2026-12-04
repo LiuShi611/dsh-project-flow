@@ -1,11 +1,12 @@
 {
   "name": "dsh-project-flow",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "private": false,
-  "description": "Four-stage project workflow: requirement, plan, build, QA, with an intent gate, a rework loop, self-healing recovery, a watchdog that stops runaway runs, snapshot rollback, a single status light, and a machine-readable Completion_Evidence.json.",
+  "description": "Four-stage project workflow: requirement, plan, build, QA, with an intent gate, a rework loop, self-healing recovery, a watchdog that stops runaway runs, snapshot rollback with a retention cap, a single status light, and a machine-readable Completion_Evidence.json.",
   "type": "module",
   "scripts": {
-    "bench": "node bench/run.mjs"
+    "bench": "node bench/run.mjs",
+    "test": "node tests/run-all.mjs"
   },
   "main": "index.js",
   "author": {
@@ -49,6 +50,7 @@
   },
   "files": [
     "bench/",
+    "tests/",
     "index.js",
     "client.js",
     "gate.mjs",

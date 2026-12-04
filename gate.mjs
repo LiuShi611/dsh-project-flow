@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 意图澄清门控（readiness gate）核心逻辑，纯函数、无 I/O。
  *
  * v2 改造要点——把「总分」和「扣分清单」并成一张表：
@@ -97,7 +97,7 @@ export function extractReadiness(text) {
 }
 
 /** 归一化一条结论：去空白、压空格、限长。空串返回 ''。 */
-function normalizeLine(value, cap = 200) {
+export function normalizeLine(value, cap = 200) {
   if (typeof value !== 'string') return ''
   const line = value.trim().replace(/\s+/gu, ' ')
   if (line === '') return ''
@@ -107,11 +107,44 @@ function normalizeLine(value, cap = 200) {
 /**
  * 这条结论算不算「真的写了」。
  * 空串不算；去掉空白和标点后不够 MIN_CONCLUSION_LENGTH 个字也不算——
- * 「已确认。」这类凑数的话在这一步就被拦下，而不是等第 5 段才发现。
+ * 「已确认。」这类凑数的话在这一步就被拦下，而不是等质检才发现。
  */
-function isFilled(line) {
+export function isFilled(line) {
   if (line === '') return false
   return line.replace(/[\s\p{P}]/gu, '').length >= MIN_CONCLUSION_LENGTH
+}
+
+/**
+ * 五维盲区判定的唯一实现。
+ *
+ * 这里是「一份逻辑两处用」的那个「一份」：`evaluateReadiness` 拿它算裁决，
+ * `project_run` 拿它决定要不要拒跑。以前 index.js 里另抄了一份逐字相同的
+ * 循环，改一边另一边不知道，两套测试于是测着两个不同的东西。
+ *
+ * @param blindspots 模型交上来的原始对象，可能是 null / 数组 / 字符串
+ * @returns {{ lines:Record<string,string>, empty:string[], vague:string[], gaps:number }}
+ *   lines 归一化后的结论（键永远是五个维度）；empty 是没写的；vague 是写了但太笼统的。
+ */
+export function blindspotGaps(blindspots) {
+  const record = blindspots !== null && typeof blindspots === 'object' && !Array.isArray(blindspots)
+    ? blindspots
+    : {}
+  const lines = {}
+  const empty = []
+  const vague = []
+  for (const dim of DIMENSIONS) {
+    const line = normalizeLine(record[dim.key])
+    lines[dim.key] = line
+    if (line === '') empty.push(dim.key)
+    else if (!isFilled(line)) vague.push(dim.key)
+  }
+  return { lines, empty, vague, gaps: empty.length + vague.length }
+}
+
+/** 维度 key → 中文名。写报错文案时用。 */
+export function dimensionLabel(key) {
+  const hit = DIMENSIONS.find(d => d.key === key)
+  return hit === undefined ? String(key) : hit.label
 }
 
 /** 归一化假设列表：去空白、去空串、去重、限条数。 */
@@ -206,29 +239,22 @@ export function evaluateReadiness(raw) {
   }
 
   // ---- 逐维度归一化，记下空着的和写得太笼统的 ----
-  const blindspots = {}
-  const emptyBlindspots = []
-  const vagueBlindspots = []
-  const emptyLabels = []
-  for (const dim of DIMENSIONS) {
-    const line = normalizeLine(raw.blindspots[dim.key])
-    blindspots[dim.key] = line
-    if (line === '') {
-      emptyBlindspots.push(dim.key)
-      emptyLabels.push(dim.label)
-    } else if (!isFilled(line)) {
-      vagueBlindspots.push(dim.key)
-      emptyLabels.push(`${dim.label}（「${line}」太笼统）`)
-    }
-  }
+  const gap = blindspotGaps(raw.blindspots)
+  const blindspots = gap.lines
+  const emptyBlindspots = gap.empty
+  const vagueBlindspots = gap.vague
+  const emptyLabels = [
+    ...emptyBlindspots.map(dimensionLabel),
+    ...vagueBlindspots.map(key => `${dimensionLabel(key)}（「${blindspots[key]}」太笼统）`),
+  ]
 
   // ---- 两个条件独立判，都满足才放行 ----
   const scoreShort = score === null || score < SCORE_FLOOR
   const gapsPresent = emptyBlindspots.length > 0 || vagueBlindspots.length > 0
 
   if (scoreShort) unmet.push(`score 只有 ${score ?? '（缺失）'}，没到 ${SCORE_FLOOR}`)
-  if (emptyBlindspots.length > 0) unmet.push(`这 ${emptyBlindspots.length} 个维度还没有结论：${emptyBlindspots.map(k => DIMENSIONS.find(d => d.key === k).label).join('、')}`)
-  if (vagueBlindspots.length > 0) unmet.push(`这 ${vagueBlindspots.length} 个维度写得太笼统，要说具体结论：${vagueBlindspots.map(k => DIMENSIONS.find(d => d.key === k).label).join('、')}`)
+  if (emptyBlindspots.length > 0) unmet.push(`这 ${emptyBlindspots.length} 个维度还没有结论：${emptyBlindspots.map(dimensionLabel).join('、')}`)
+  if (vagueBlindspots.length > 0) unmet.push(`这 ${vagueBlindspots.length} 个维度写得太笼统，要说具体结论：${vagueBlindspots.map(dimensionLabel).join('、')}`)
 
   if (scoreShort || gapsPresent) {
     return {

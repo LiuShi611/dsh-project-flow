@@ -1,0 +1,129 @@
+/**
+ * 面板数据（T5 数据层）的测试。
+ *
+ * 面板要显示的东西里，issues 和 assertions 得从 QA_Report.md 读回来。
+ * 这一套只盯解析和接线，不管界面长什么样——界面那块测不了。
+ *
+ * 关键一条：读不到报告要返回空结构，不能抛。没跑过质检的项目本来就没有
+ * 这份文件，面板不该因为它白屏。
+ */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { join } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { pathToFileURL } from 'node:url'
+import { LIVE_DIR } from './paths.mjs'
+
+const mod = await import(pathToFileURL(join(LIVE_DIR, 'index.js')).href + `?t=${Date.now()}`)
+const { parseAssertionBlock, parseIssueBlock } = mod
+
+const source = await readFile(join(LIVE_DIR, 'index.js'), 'utf8')
+
+const REPORT = `---
+verdict: "FAIL（断言未过 1 条）"
+round: 1
+assertions:
+  - req: 1
+    cmd: "node -e \\"process.exit(1)\\""
+    exit: 1
+    durationMs: 63
+    status: fail
+  - req: 2
+    cmd: "npm run test:ci"
+    exit: 0
+    durationMs: 1840
+    status: pass
+  - req: 3
+    cmd: ""
+    exit: null
+    durationMs: 0
+    status: unverified
+issues:
+  - id: Q-001
+    severity: P0
+    location: src/foo.ts:88
+    claim: 任务书要求 X，实际未实现
+    detect: npm test -- foo.test.ts
+    pass: 全部 12 条通过
+    status: open
+  - id: Q-002
+    severity: P1
+    claim: 另一条
+    status: closed
+---
+
+# 质检结论：FAIL
+
+正文随便写点什么。
+`
+
+test('断言块能读回来：req / cmd / exit / status', () => {
+  const rows = parseAssertionBlock(REPORT)
+  assert.equal(rows.length, 3)
+  assert.equal(rows[0].req, 1)
+  assert.equal(rows[0].cmd, 'node -e "process.exit(1)"')
+  assert.equal(rows[0].exit, 1)
+  assert.equal(rows[0].status, 'fail')
+  assert.equal(rows[1].status, 'pass')
+  assert.equal(rows[1].durationMs, 1840)
+})
+
+test('没写 exit 的记 null，不记 0——「没跑」和「跑过了是 0」是两件事', () => {
+  const rows = parseAssertionBlock(REPORT)
+  assert.equal(rows[2].status, 'unverified')
+  assert.equal(rows[2].exit, null)
+})
+
+test('issues 段不会被当成 assertions 读进去', () => {
+  const rows = parseAssertionBlock(REPORT)
+  assert.equal(rows.length, 3, 'issues 下面那两条不该混进断言')
+})
+
+test('没有前置块就返回空数组', () => {
+  assert.deepEqual(parseAssertionBlock('# 只有正文\n\n没有前置块'), [])
+  assert.deepEqual(parseAssertionBlock(''), [])
+  assert.deepEqual(parseAssertionBlock(undefined), [])
+})
+
+test('issues 和 assertions 能同时读，互不串味', () => {
+  const issues = parseIssueBlock(REPORT)
+  assert.equal(issues.length, 2)
+  assert.equal(issues[0].id, 'Q-001')
+  assert.equal(issues[0].severity, 'P0')
+  assert.equal(issues[0].status, 'open')
+  assert.equal(issues[1].status, 'closed')
+})
+
+test('panelSnapshot 把报告摘要带出去了', () => {
+  assert.ok(source.includes('report: await panelReportOf(watch, name)'),
+    '项目对象里要带 report 字段')
+  assert.ok(source.includes('async function panelReportOf(watch, name)'),
+    '要有那个摘要函数')
+})
+
+test('读不到报告返回空结构，不抛', () => {
+  const at = source.indexOf('async function panelReportOf(watch, name)')
+  assert.ok(at > 0)
+  const window = source.slice(at, at + 1400)
+  assert.ok(window.includes('const empty = {'), '要有空结构兜底')
+  assert.ok(window.includes('return empty'), '读不到就返回空结构')
+  assert.ok(window.includes('} catch {'), '读文件失败要吞掉，不往外抛')
+})
+
+test('只留还开着的问题，closed 的不进面板', () => {
+  const at = source.indexOf('async function panelReportOf(watch, name)')
+  const window = source.slice(at, at + 1400)
+  assert.ok(
+    window.includes("item.status === 'open' || item.status === 'reopened'"),
+    '面板只该显示 open 和 reopened',
+  )
+})
+
+test('挂掉的命令单独拎出来，带退出码', () => {
+  const at = source.indexOf('async function panelReportOf')
+  // 函数体约 1600 字符，取 2200 留余量——窗口开小了会把 failed 那段切掉，
+  // 之前就是 1400 导致这条假失败。
+  const window = source.slice(at, at + 2200)
+  assert.ok(window.includes("item.status === 'fail'"), 'fail 要进 failed')
+  assert.ok(window.includes('exit: Number.isInteger(item.exit)'), '退出码要带上')
+})

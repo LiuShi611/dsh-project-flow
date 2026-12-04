@@ -1,6 +1,6 @@
 # 项目流程（Project flow）
 
-把一个大任务拆成五段接力：先问清楚、再规划、再实施、再自检、最后按你最初的要求验收汇报。中间三段各开独立子会话，只传任务书，不传过程。
+把一个大任务拆成四阶接力：先问清楚、再规划、再实施、最后按你最初的要求验收汇报。中间三段各开独立子会话，只传任务书，不传过程。
 
 作者：刘适 ｜ 版权 © 2026 刘适 ｜ 许可：PolyForm Small Business License 1.0.0（见包根目录 `LICENSE`）
 
@@ -156,15 +156,15 @@ project_rollback { project: "my-app", to: "1", mode: "full", dryRun: false }
 
 | 命令 | 作用 |
 |---|---|
-| `/flow 你的任务` | 开工作模式，把当前任务按五段跑。不带任务描述时会先问你 |
+| `/flow 你的任务` | 开工作模式，把当前任务按四阶跑。不带任务描述时会先问你 |
 | `/flow-status` | 看当前项目跑到第几段、返工几次、上次中断在哪 |
-| `/flow-models` | 看五段各用什么模型、自愈与快照参数 |
+| `/flow-models` | 看四阶各用什么模型、自愈与快照参数 |
 | `/flow-resume 项目名` | 接续被中断的项目（不带项目名先列出全部） |
 | `/flow-doctor [fix]` | 体检工作区；加 `fix` 才动手修 |
 | `/flow-snapshots 项目名` | 看这个项目有哪些快照可以回滚 |
 | `/flow-set 阶段 模型名` | 改某段用的模型，改完立即生效，不用重启 |
 
-`/flow` 只是把「开工作模式」这个意图告诉模型，真正的五段执行还是由模型调 `project_run` 完成。这样做的好处是不依赖界面面板，插件不会因为 UI 崩溃而用不了。
+`/flow` 只是把「开工作模式」这个意图告诉模型，真正的四阶执行还是由模型调 `project_run` 完成。这样做的好处是不依赖界面面板，插件不会因为 UI 崩溃而用不了。
 
 ### 改模型：不用改配置文件，不用重启
 
@@ -182,7 +182,7 @@ project_rollback { project: "my-app", to: "1", mode: "full", dryRun: false }
 
 `/flow-set 清空` 会把该段恢复成「继承当前模型」。
 
-### 五段各自的模型分工
+### 四阶各自的模型分工
 
 | 段 | 模型 | 为什么 |
 |---|---|---|
@@ -208,7 +208,7 @@ project_rollback { project: "my-app", to: "1", mode: "full", dryRun: false }
 - `project_snapshots` — 列出全部快照与每次实施动了哪些文件
 - `project_rollback` — 回滚到某个快照，`full` 或 `precise`，默认干跑
 - `project_status` — 看某个项目现在在哪一段；不带项目名就列出全部
-- `project_models` — 看五段现在各用什么模型、自愈与快照参数
+- `project_models` — 看四阶现在各用什么模型、自愈与快照参数
 - `project_set_model` — 改某段模型（`/flow-set` 的工具形态）
 
 ### 产物在哪

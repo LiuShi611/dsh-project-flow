@@ -20,7 +20,7 @@
  * 授权流程见 docs/COMMERCIAL.md。
  */
 import { mkdir, readFile, writeFile, readdir, appendFile, rename, rm, stat } from 'node:fs/promises'
-import { readFileSync, existsSync, appendFileSync } from 'node:fs'
+import { readFileSync, existsSync, appendFileSync, writeFileSync, rmSync } from 'node:fs'
 import { join, isAbsolute, dirname, resolve, relative, basename, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir, tmpdir } from 'node:os'
@@ -91,8 +91,12 @@ import {
   guardToolCall,
   extractReadiness,
   buttonState,
+  blindspotGaps,
+  dimensionLabel,
+  DIMENSIONS,
   DIMENSION_KEYS,
   MIN_CONCLUSION_LENGTH,
+  SCORE_FLOOR,
 } from './gate.mjs'
 
 /** Shown by project_models, /flow-models, and every plugin surface that reports identity. */
@@ -176,19 +180,40 @@ export const Config = z.object({
   // runs and simply reports that rollback is unavailable.
   snapshotEnabled: z.boolean().default(true),
   snapshotExcludes: z.string().default(''),
+  /**
+   * 快照保留张数。每次实施前后各打一张，跑十几轮返工就上百张，只增不删会一直涨。
+   * 默认留最近 40 张，更老的截掉。设 0 = 不截断（老行为）。
+   */
+  snapshotKeep: z.natural().default(40),
   // 工作模式只在这个目录里开。留空就认「当前工作区下的 工作流 目录」，
   // 填绝对路径就把整台机器的工作流固定到一个地方。
   flowRoot: z.string().default(''),
     /**
-     * 目录门控。auto（默认）不拦，装完就能用；strict 只认「工作流」目录；
-     * off 不拦也不看名字。想回到早期那道边界就设 strict。
+     * 目录门控。三种值：
+     *
+     *   off（默认）—— 不拦，装完就能用，在哪个目录都能开工作模式。这是默认值：
+     *                 一个要装了就用的工具，不该先让人去建目录再切工作区。
+     *   auto       —— 能识别「工作流」目录就认它，识别不出来也不拦（与 off 的
+     *                 区别只在「该去哪」这句提示上）。
+     *   strict     —— 只认「工作流」目录，别处直接拒绝。想让目录边界硬一点再开。
+     *
+     * 以前默认值是 strict 而注释写着「auto 默认不拦」，两句话互相矛盾；
+     * 'auto' 这一档甚至不在合法值里，写了会被悄悄归一成 strict。
      */
-    flowGate: z.string().default('strict'),
+    flowGate: z.string().default('off'),
     /**
      * 第一次在普通目录开工时，自动把「工作流」目录建出来。
-     * 关掉就退回老行为：不在工作流目录里直接拒绝，让人自己去建。
+     * 只有 flowGate 为 strict 时才起作用：off / auto 下根本不会走到这一步。
      */
     autoCreateFlowDir: z.boolean().default(true),
+    /**
+     * 意图门控的前置拦截强度。
+     *
+     *   off（默认）—— 只由 project_run 自己检查，别处不拦。装上即可用。
+     *   enforce    —— 注册 ctx.tools.guard，任何推进类工具在自查表没过之前一律拦。
+     *                 模型想靠换个工具绕开第 1 阶，靠这个堵。
+     */
+    intentGate: z.string().default('off'),
     /**
      * 桌面工具（agent-desktop 那类插件提供的 desktop_* 工具）怎么用。
      * auto：有视觉产出、或者行当本来就要在软件里核对时才提；on：一律提；off：不提。
@@ -231,7 +256,10 @@ export const Config = z.object({
   silentMsPlan: z.natural().default(300000),
   silentMsBuild: z.natural().default(900000),
   silentMsCheck: z.natural().default(900000),
-  budgetUsd: z.natural().default(10),
+  // 预算上限。用 z.number 而不是 z.natural：z.natural 只收整数，
+  // 想设 2.5 美元会被 schema 挡掉并报 "expected number multiple of 1"——
+  // 一个按字符估的花费上限，粒度卡在 1 美元太粗了。
+  budgetUsd: z.number().min(0).default(10),
   // 价目表：JSON 字符串，键是模型名，值是 { input, output } 的每百万 token 美元价。
   priceTable: z.string().default(''),
   // 完成证据包：外部测试命令的 exit code 决定 requirement_met，
@@ -247,6 +275,14 @@ export const Config = z.object({
    * 白名单一旦可以被配置删空，「判据」就又回到模型嘴里了。
    */
   checkAllowedCommands: z.string().default(''),
+  /**
+   * 严格判据模式：连 `node -e` / `python -c` 这类「把代码当参数」的调用也拒。
+   *
+   * 默认 false。这几个开关是写轻量判据的常见写法（`node -e "require('assert')..."`），
+   * 默认拦住等于把正常用法砍了。它挡的是手滑，不是刻意；想再紧一点再开。
+   * 注意：开了之后那些判据会记成 denied 而不是 pass，别一装上就开。
+   */
+  checkStrictEval: z.boolean().default(false),
   /** 单条 check 的超时。不是一轮总和：一轮里每条各自计时。 */
   checkTimeoutMs: z.natural().default(120000),
   /** stdout / stderr 留多少字符的尾巴。超长只留尾部——报错基本写在最后几行。 */
@@ -396,11 +432,19 @@ export function readLedger(cwd, project) {
 /**
  * 记录实施段的一次文件写入。
  *
- * 在实施段真正写文件之前调 recordBefore，拿到 beforeSha；
- * 写完之后调 recordAfter，拿到 afterSha 并追加台账。
- * 两步分开是因为「写之前」和「写之后」的文件状态都要记。
+ * 关键在 `beforeCommit`：这是实施开始前那张快照的 commit。
+ *
+ * 以前这里只算 beforeSha（文件内容的哈希），回滚时拿着一个哈希毫无用处——
+ * 哈希不是 git object，没法 checkout，于是「回滚」只能比对「当前内容是不是
+ * 和写入前一模一样」，是就报「已一致」，不是就报「已被手改，不能还原」。
+ * 也就是说它从来没真正还原过任何文件，却每次都追加一条 reverted 记录。
+ *
+ * 现在台账记的是「这一批写入之前工作区长什么样」（commit），回滚直接
+ * `git checkout <beforeCommit> -- <path>`，内容来源是快照仓库，可靠。
+ *
+ * @param beforeCommit 实施前那张快照的 commit；为空时回滚会明确报「没有内容来源」
  */
-export async function recordFileWrite(cwd, project, filePath, batchId, stage, index) {
+export async function recordFileWrite(cwd, project, filePath, batchId, stage, index, beforeCommit = '') {
   const abs = isAbsolute(filePath) ? filePath : join(cwd, filePath)
   const rel = normalizedPatchPath(isAbsolute(filePath) ? relative(cwd, filePath) : filePath)
   const beforeSha = await fileSha256(abs)
@@ -410,6 +454,7 @@ export async function recordFileWrite(cwd, project, filePath, batchId, stage, in
     stage,
     path: rel,
     beforeSha,
+    beforeCommit: typeof beforeCommit === 'string' ? beforeCommit : '',
     afterSha: null,
     status: 'pending',
     ts: nowIso(),
@@ -427,14 +472,23 @@ export function commitLedgerEntry(cwd, project, entry, afterSha) {
  * 按最后一批 applied 条目还原。
  *
  * 只动台账里的 path，不在台账里的文件原样保留。
- * 还原后追加一条 reverted 记录，指回原条目 index。
+ *
+ * 内容来源是 `beforeCommit`（实施前那张快照）。三件事必须分清：
+ *
+ *   plan      这批要还原哪些文件，各自能还原到什么程度——纯计算，不动磁盘
+ *   apply     真去 checkout，只有 dryRun=false 才走
+ *
+ * 以前这两件事揉在一起，dryRun 在 ledger 分支根本没被读，于是「先看看会动什么」
+ * 和「真动」是同一条路径。现在 dryRun 走 plan，一条文件都不写。
+ *
+ * @param dryRun 默认 true——和 project_rollback 的工具默认值对齐。
+ *   要真回滚必须显式传 false，不能靠「忘了传」触发写操作。
  */
-export async function rollbackByLedger(cwd, project) {
+export async function rollbackByLedger(cwd, project, { dryRun = true } = {}) {
   const entries = readLedger(cwd, project)
   if (entries.length === 0) {
     return { ok: false, reason: '台账为空，没有可回滚的条目' }
   }
-  // 找最后一批 applied：从末尾往前，连续的 applied 条目是同一批。
   const applied = entries.filter(e => e.status === 'applied')
   if (applied.length === 0) {
     return { ok: false, reason: '台账里没有 applied 条目' }
@@ -444,54 +498,124 @@ export async function rollbackByLedger(cwd, project) {
   const lastBatch = batchIds[batchIds.length - 1]
   const batchEntries = applied.filter(e => e.batchId === lastBatch)
 
-  const restored = []
-  const failed = []
+  // ── plan：算这一批每个文件会怎么动 ──
+  //
+  // 判断「要不要还原」不看 beforeSha：那个字段在实施后才写，值其实是写入后的。
+  // 唯一可信的旧内容来源是 beforeCommit 那张快照。
+  //
+  // 比「当前 == 快照」用 git 自己的 blob 哈希（`git hash-object` 算的是同一种
+  // sha1），不走 cat-file 二进制管道——那条路会被编码转换弄坏内容。
+  const plans = []
   for (const entry of batchEntries) {
     const abs = join(cwd, entry.path)
+    const currentSha = await fileSha256(abs).catch(() => null)
+    const hasCommit = typeof entry.beforeCommit === 'string' && entry.beforeCommit !== ''
+
+    if (!hasCommit) {
+      // 老条目，没记快照：没有内容来源，明确说还原不了，不假装成功
+      if (currentSha === null) {
+        plans.push({ entry, action: 'unchanged', note: '文件已不在，且台账没记快照' })
+      } else {
+        plans.push({
+          entry,
+          action: 'blocked',
+          note: '台账没记实施前的快照（老版本写的条目），没有内容来源，不能自动还原',
+        })
+      }
+      continue
+    }
+
+    // 快照里有没有这个文件
+    const inTree = await snapshotCommand(cwd, project, ['rev-parse', '--verify', '--quiet', `${entry.beforeCommit}:${entry.path}`])
+    if (!inTree.ok) {
+      // 快照里没有 = 写入前它不存在 → 还原就是删掉
+      plans.push({
+        entry,
+        action: currentSha === null ? 'unchanged' : 'delete',
+        note: currentSha === null ? '文件已不在，无需处理' : '删除（写入前不存在）',
+      })
+      continue
+    }
+
+    if (currentSha === null) {
+      plans.push({ entry, action: 'restore', note: `文件已删，从 ${entry.beforeCommit.slice(0, 8)} 重建` })
+      continue
+    }
+
+    // 当前文件内容的 git sha1，跟快照里那个 blob 直接比
+    const currentGitSha = await snapshotCommand(cwd, project, ['hash-object', entry.path])
+    if (currentGitSha.ok && currentGitSha.stdout.trim() === inTree.stdout.trim()) {
+      plans.push({ entry, action: 'unchanged', note: '已与写入前一致' })
+      continue
+    }
+    plans.push({ entry, action: 'restore', note: `还原到 ${entry.beforeCommit.slice(0, 8)}` })
+  }
+
+  // ── 干跑：到此为止 ──
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      batchId: lastBatch,
+      count: batchEntries.length,
+      restored: plans.filter(p => p.action === 'restore' || p.action === 'delete').map(p => `${p.entry.path}（${p.note}）`),
+      failed: plans.filter(p => p.action === 'blocked').map(p => `${p.entry.path}（${p.note}）`),
+      plan: plans.map(p => ({ path: p.entry.path, action: p.action, note: p.note })),
+    }
+  }
+
+  // ── apply：真动磁盘 ──
+  const restored = []
+  const failed = []
+  for (const item of plans) {
+    const { entry } = item
+    const abs = join(cwd, entry.path)
+    if (item.action === 'unchanged') {
+      restored.push(`${entry.path}（已一致）`)
+      continue
+    }
+    if (item.action === 'blocked') {
+      failed.push(`${entry.path}（${item.note}）`)
+      continue
+    }
     try {
-      if (entry.beforeSha === null) {
-        // 文件原来不存在，回滚就是删掉它
+      if (item.action === 'delete') {
         await rm(abs, { force: true })
         restored.push(`${entry.path}（删除）`)
       } else {
-        // 从快照仓库 checkout 这个文件到 beforeSha 对应的版本
-        // 但 beforeSha 是哈希不是 git object——只能靠快照的 commit 来 checkout。
-        // 台账回滚的语义是「还原到这一批写入之前」，不是「还原到某个 git commit」。
-        // 所以这里走的是：如果文件当前哈希 !== beforeSha，就报「内容已被手改，不能自动还原」。
-        const currentSha = await fileSha256(abs)
-        if (currentSha === entry.beforeSha) {
-          // 已经和写入前一样了，不用动
-          restored.push(`${entry.path}（已一致）`)
-        } else if (currentSha === null) {
-          // 文件被删了，需要重建——但没有内容来源。报告这个情况。
-          failed.push(`${entry.path}（文件已被删除，无法重建）`)
-        } else {
-          // 文件被手改了，不能盲目覆盖
-          failed.push(`${entry.path}（已被手改，当前 ${currentSha?.slice(0, 8)} ≠ 写入前 ${entry.beforeSha?.slice(0, 8)}）`)
+        // 从实施前那张快照把这个文件 checkout 回来
+        const result = await snapshotCommand(cwd, project, ['checkout', entry.beforeCommit, '--', entry.path], { timeoutMs: 300000 })
+        if (!result.ok) {
+          failed.push(`${entry.path}（快照里 checkout 失败：${(result.stderr || result.message || '').trim().slice(0, 80)}）`)
+          continue
         }
+        restored.push(`${entry.path}（还原到 ${entry.beforeCommit.slice(0, 8)}）`)
       }
+      // 只有真动过文件的才记 reverted
+      appendLedgerEntry(cwd, project, {
+        index: entry.index,
+        batchId: entry.batchId,
+        stage: entry.stage,
+        path: entry.path,
+        beforeSha: entry.afterSha,
+        afterSha: entry.beforeSha,
+        beforeCommit: entry.beforeCommit,
+        status: 'reverted',
+        rollbackOf: entry.index,
+        ts: nowIso(),
+      })
     } catch (error) {
       failed.push(`${entry.path}（${messageOf(error)}）`)
     }
-    // 记 reverted 条目
-    appendLedgerEntry(cwd, project, {
-      index: entry.index,
-      batchId: entry.batchId,
-      stage: entry.stage,
-      path: entry.path,
-      beforeSha: entry.afterSha,
-      afterSha: entry.beforeSha,
-      status: 'reverted',
-      rollbackOf: entry.index,
-      ts: nowIso(),
-    })
   }
   return {
     ok: failed.length === 0,
-    restored,
-    failed,
+    dryRun: false,
     batchId: lastBatch,
     count: batchEntries.length,
+    restored,
+    failed,
+    plan: plans.map(p => ({ path: p.entry.path, action: p.action, note: p.note })),
   }
 }
 
@@ -728,16 +852,20 @@ export function cwdOf(ctx, agent) {
  * turn); stages 2-4 are not (three child agents, three models, snapshots), and a
  * plan built on a guessed intent multiplies the guess across every stage.
  */
-const INTENT_CONFIDENCE_FLOOR = 95
+/**
+ * 门槛只有一个数，来自 gate.mjs 的 SCORE_FLOOR。
+ *
+ * 以前这里另写了一个 95，两处同时改的时候总会漏一处——门控一处放行、一处拦，
+ * 用户看到的是「有时候问得出来，有时候问不出来」。
+ */
+const INTENT_CONFIDENCE_FLOOR = SCORE_FLOOR
 
-/** 五个硬性维度，顺序即提示词和 UI 的展示顺序。 */
-const BLINDSPOT_LABELS = {
-  permissions: '权限',
-  concurrency: '并发',
-  edge_cases: '异常边界',
-  stack: '技术栈',
-  data_flow: '数据流向',
-}
+/**
+ * 五个硬性维度，顺序即提示词和 UI 的展示顺序。
+ *
+ * 名字同样只有一份定义（gate.DIMENSIONS），这里只是摊平成一张查表。
+ */
+const BLINDSPOT_LABELS = Object.fromEntries(DIMENSIONS.map(dim => [dim.key, dim.label]))
 
 /**
  * 盲区清单的硬门槛：五个维度都要给出够具体的结论，空一个或写一句空话就一票否决。
@@ -745,38 +873,50 @@ const BLINDSPOT_LABELS = {
  * 这一条排在 override 前面，是刻意的：用户说「就按这个做」放开的是
  * 「把握够不够」，不是「盲区有没有问」。两件事混在一起，override 就成了
  * 绕过一切的万能钥匙，这正是要堵的漏洞。
+ *
+ * 判定本身走 gate.blindspotGaps——那是全插件唯一一份五维判定。
+ * 这里只负责把结果翻译成一句人话并抛出去。
  */
 function assertNoEmptyBlindspots(blindspots) {
-  const record = blindspots !== null && typeof blindspots === 'object' && !Array.isArray(blindspots)
-    ? blindspots
-    : {}
-  const empty = []
-  const vague = []
-  for (const key of DIMENSION_KEYS) {
-    const value = record[key]
-    const line = typeof value === 'string' ? value.trim() : ''
-    if (line === '') {
-      empty.push(key)
-      continue
-    }
-    // 「已确认」「OK」这类凑数的结论，去掉标点后不够长，也算没写。
-    if (line.replace(/[\s\p{P}]/gu, '').length < MIN_CONCLUSION_LENGTH) vague.push(key)
+  const gap = blindspotGaps(blindspots)
+  if (gap.gaps === 0) return
+  const parts = []
+  if (gap.empty.length > 0) parts.push(`还没结论：${gap.empty.map(dimensionLabel).join('、')}`)
+  if (gap.vague.length > 0) {
+    parts.push(`写得太笼统，要说具体：${gap.vague.map(key => `${dimensionLabel(key)}（「${gap.lines[key]}」）`).join('、')}`)
   }
-  if (empty.length > 0 || vague.length > 0) {
-    const parts = []
-    if (empty.length > 0) parts.push(`还没结论：${empty.map(key => BLINDSPOT_LABELS[key]).join('、')}`)
-    if (vague.length > 0) parts.push(`写得太笼统，要说具体：${vague.map(key => BLINDSPOT_LABELS[key]).join('、')}`)
-    throw new Error(
-      [
-        `盲区清单没过门控——${parts.join('；')}`,
-        '',
-        '下一步只有两条路：',
-        '· 用 ask_user_question 一个一个问掉，问一个填一条，每条写成一句真结论；',
-        '· 确实问不出来、且做错也能承受的，写进 assumptions 并写清验收时怎么核。',
-        'override 只管「把握够不够」，管不了「盲区有没有问」——这两件事分开判。',
-      ].join('\n'),
-    )
-  }
+  throw new Error(
+    [
+      `盲区清单没过门控——${parts.join('；')}`,
+      '',
+      '下一步只有两条路：',
+      '· 用 ask_user_question 一个一个问掉，问一个填一条，每条写成一句真结论；',
+      '· 确实问不出来、且做错也能承受的，写进 assumptions 并写清验收时怎么核。',
+      'override 只管「把握够不够」，管不了「盲区有没有问」——这两件事分开判。',
+    ].join('\n'),
+  )
+}
+
+/**
+ * 每个会话最近一次交上来的自查表。
+ *
+ * 前置门控（ctx.tools.guard）在工具调用前跑，拿不到 project_run 的参数，
+ * 只能从这里取。按 agent 对象做 WeakMap 键：会话销毁它自己就没了，不用管清理。
+ *
+ * 只有 project_run 真的收到自查表时才写一条；没写过的会话读出来是 undefined，
+ * evaluateReadiness 会判 missing——那是「还没开始问」，不是「问错了」。
+ */
+const readinessByAgent = new WeakMap()
+
+function rememberReadiness(agent, readiness) {
+  if (agent === undefined || agent === null || typeof agent !== 'object') return
+  readinessByAgent.set(agent, readiness)
+}
+
+function lastReadinessOf(exec) {
+  const agent = exec?.agent
+  if (agent === undefined || agent === null || typeof agent !== 'object') return undefined
+  return readinessByAgent.get(agent)
 }
 
 /** Reject an intent that has not converged, with a message that says what to do. */
@@ -1171,11 +1311,11 @@ const FLOW_DIR_NAME = '工作流'
  * 第一次在普通目录开工时，插件自己把「工作流」建出来，然后到里面干活——
  * 边界还在，但那一步手工操作没了。
  */
-const FLOW_GATE_MODES = ['strict', 'off']
+const FLOW_GATE_MODES = ['off', 'auto', 'strict']
 
 export function flowModeOf(settings) {
   const raw = typeof settings?.flowGate === 'string' ? settings.flowGate.trim().toLowerCase() : ''
-  return FLOW_GATE_MODES.includes(raw) ? raw : 'strict'
+  return FLOW_GATE_MODES.includes(raw) ? raw : 'off'
 }
 
 /**
@@ -1269,22 +1409,25 @@ export function flowRootTargetOf(cwd, settings) {
 /**
  * 这个目录能不能开工作模式。
  *
- * 默认能。只有两种情况会说不：
- * 1. flowRoot 配了绝对路径 —— 这是明确表态「只在这个子树里用」，那就守它
- * 2. flowGate=strict —— 用户主动要那道边界
+ * 由 flowGate 一个开关说了算：
+ *   off（默认）/ auto —— 任何目录都能开
+ *   strict            —— 只认「工作流」目录
+ *
+ * 配了 flowRoot 绝对路径只影响「该去哪」这句提示和目录自动创建的位置，
+ * 不再顺带把门关死。以前配了路径就等于强制 strict，于是「换个目录先试试」
+ * 这件事变得做不到——用户得先去改配置才能试，这正是要去的门槛。
  */
 export function insideFlow(cwd, settings) {
+  if (flowModeOf(settings) !== 'strict') return true
   const configured = typeof settings.flowRoot === 'string' ? settings.flowRoot.trim() : ''
   const here = resolve(cwd)
-  // 配了绝对路径：就是那个目录的子树，别处一律不算。这条不看 flowGate，
-  // 因为配了绝对路径本身就是比开关更强的表态。
+  // strict 下配了绝对路径：只认那个子树的，别处一律不算。
   if (configured !== '' && isAbsolute(configured)) {
     const root = resolve(configured)
     const rel = relative(root, here)
     return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
   }
-  if (flowModeOf(settings) !== 'strict') return true
-  // strict：认路径里有没有这一段。
+  // strict 且没配绝对路径：认路径里有没有这一段。
   // cwd 本身叫这个名字（把工作流目录直接当工作区开），或者它在某个同名目录下面。
   const name = (configured === '' ? FLOW_DIR_NAME : configured).replace(/[\\/]+$/u, '')
   return here.split(/[\\/]/u).includes(name)
@@ -1396,20 +1539,52 @@ async function readState(cwd, project) {
   }
 }
 
+/**
+ * 产物落盘。走 writeFileAtomic：进程在写一半被杀时最坏只是丢掉这次更新，
+ * 不会留下半截 Requirement.md 让后面每一阶都读到坏文件。
+ *
+ * 以前这里是裸 writeFile。state.json 和 run.lock 早就原子化了，但真正被
+ * 三个子会话反复读的那几个 .md 一直没有——「断电也不会留下要人修的东西」
+ * 这句话当时说得过头了。
+ */
 async function saveArtifact(cwd, project, fileName, content) {
   const dir = stateDir(cwd, project)
   await mkdir(dir, { recursive: true })
-  await writeFile(join(dir, fileName), `${content}\n`, 'utf8')
+  await writeFileAtomic(join(dir, fileName), `${content}\n`)
 }
 
 /**
  * 追加写。Execution_Log.md 用这个：返工几轮就有几条记录，
  * 覆盖掉的话上一轮做过什么就查不到了。
+ *
+ * 追加写没有「原子替换」这回事——目标文件本来就是不断变长的。
+ * 能做的是两件：
+ *   1. 先确保父目录在（第一次写时）
+ *   2. 一次 write 写完整段，而不是分多次小写；O_APPEND 保证单次写入不交错
+ *
+ * 真被在写到一半杀掉时，最坏结果是最后一行不完整。读取侧用
+ * `readArtifactTolerant` 兜住：解析时容忍末行截断，不让一条残行毁掉整份日志。
  */
 async function appendArtifact(cwd, project, fileName, content) {
   const dir = stateDir(cwd, project)
   await mkdir(dir, { recursive: true })
   await appendFile(join(dir, fileName), `${content}\n`, 'utf8')
+}
+
+/**
+ * 读产物，容忍末行被截断。
+ *
+ * 追加写被杀时最后一行可能只有半句。JSONL 类的文件（台账）直接跳过坏行并
+ * 报行号；Markdown 类的文件没法判断「半句」是不是正常内容，所以只做一件事：
+ * 文件读不出来时退回空串，并且不把异常抛给上层——一阶产物坏了不该让整个
+ * 流水崩在这里，让质检去判「产物不完整」更接近事实。
+ */
+async function readArtifactTolerant(cwd, project, fileName) {
+  try {
+    return await readFile(join(stateDir(cwd, project), fileName), 'utf8')
+  } catch {
+    return ''
+  }
 }
 
 /** Concatenate the text blocks of a settled child result. */
@@ -2300,6 +2475,102 @@ function commandNameOf(token) {
   return base.replace(/\.(exe|cmd|bat|ps1)$/u, '')
 }
 
+/**
+ * 解释器「按代码跑」的开关。
+ *
+ * 这条界线要划清楚，别把它当安全沙箱——它不是。
+ *
+ * 白名单能挡的是**手滑**：`rm -rf`、`curl ... | sh`、`ssh` 这种东西
+ * 不该出现在一条「验证我这次改动」的判据里，看见就拦，让人回来改。
+ *
+ * 白名单挡不住的是**刻意**：`node -e`、`python -c` 是写轻量判据的常见写法
+ * （`node -e "require('assert')..."`），一律拦掉等于把正常用法砍了。
+ * 想刻意做坏事的人另有的是工具，不会特意绕经判据这条路。
+ *
+ * 所以默认放行 eval 类开关，`checkStrictEval: true` 时才拦。
+ */
+const CODE_ESCAPE_FLAGS = {
+  node: ['-e', '--eval', '-p', '--print', '--experimental-loader', '--loader'],
+  python: ['-c'],
+  python3: ['-c'],
+  // 包运行器后面跟的是另一条命令，本身就是「绕过白名单去跑别的包」
+  npm: ['exec', 'x'],
+  pnpm: ['exec', 'dlx'],
+}
+
+/**
+ * 严格模式下才拦的那几个（默认放行）。
+ *
+ * 分开放是为了让 checkStrictEval 只影响这些：包运行器和 git 挂命令
+ * 不管严格不严格都该拦，那是真的绕过白名单，不是正常用法。
+ */
+const STRICT_ONLY_FLAGS = new Set(['node', 'python', 'python3'])
+
+/**
+ * npm / pnpm 的子命令里，哪几个本质上是「再起一个任意解释器」。
+ *
+ * `npm exec -- node -e "..."` 和直接 `node -e` 没有区别，所以 subshell 也要看。
+ */
+const PACKAGE_RUNNERS = new Set(['exec', 'x', 'dlx'])
+
+/**
+ * git 的 `-c` 里，哪些键能把任意命令挂到 git 上执行。
+ *
+ * `git -c core.autocrlf=false status` 是日常写法，不该拦；
+ * `git -c core.pager=sh` 则等于让 git 替你起 shell。只拦后者这类。
+ */
+const GIT_DANGEROUS_CONFIG = /^(core\.(pager|editor|hooksPath|sshCommand|askpass|fsmonitor)|diff\.(external|textconv)|credential\.helper|filter\.|.*\.command$)/iu
+
+/**
+ * 这条命令有没有借解释器开关逃出白名单。
+ *
+ * @param strictEval true 时连 node -e / python -c 一起拦
+ * @returns {{escaped:false} | {escaped:true, reason:string}}
+ */
+export function checkCodeEscape(name, args, strictEval = false) {
+  const direct = CODE_ESCAPE_FLAGS[name]
+  if (Array.isArray(direct) && direct.length > 0) {
+    // 严格模式下才管 eval 类开关；包运行器不受这个开关影响。
+    const enforced = strictEval || !STRICT_ONLY_FLAGS.has(name)
+    if (enforced) {
+      for (const arg of args) {
+        // `--eval=code` 这样的写法也要认
+        const head = arg.split('=')[0]
+        if (direct.includes(arg) || direct.includes(head)) {
+          return {
+            escaped: true,
+            reason: strictEval
+              ? `${name} ${head} 等于直接执行一段代码（checkStrictEval 已开启，这类调用一律拒）`
+              : `${name} ${head} 会再起一个解释器，等于绕过白名单`,
+          }
+        }
+      }
+    }
+  }
+  // git -c key=value：只有那几个能把命令挂上去的键才拦。
+  if (name === 'git') {
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i] !== '-c') continue
+      const assignment = args[i + 1] ?? ''
+      const key = assignment.split('=')[0].trim()
+      if (GIT_DANGEROUS_CONFIG.test(key)) {
+        return { escaped: true, reason: `git -c ${key} 会把任意命令挂到 git 上执行，换成不带这条配置的写法` }
+      }
+    }
+  }
+  // 包运行器：npm exec / pnpm dlx 后面跟的其实是另一条命令，递归看一眼。
+  if (PACKAGE_RUNNERS.has(name) && args.length > 0) {
+    const sub = args.find(arg => !arg.startsWith('-'))
+    if (sub !== undefined) {
+      const subName = commandNameOf(sub)
+      if (PACKAGE_RUNNERS.has(subName) || (CODE_ESCAPE_FLAGS[subName] ?? []).length > 0) {
+        return { escaped: true, reason: `${name} ${sub} 会再起一个解释器，等于绕过白名单` }
+      }
+    }
+  }
+  return { escaped: false }
+}
+
 /** 生效的白名单 = 写死的 9 类 + 配置里加的，去掉空串和重复。 */
 export function allowedCommandsOf(settings) {
   const extra = typeof settings?.checkAllowedCommands === 'string' ? settings.checkAllowedCommands : ''
@@ -2355,7 +2626,7 @@ export function tokenizeCommand(cmd) {
  * 一条命令能不能跑。拒绝理由要写清楚是哪一条规则拦的，否则人只看到一句
  * 「没跑」，会以为插件坏了。
  */
-export function checkDenial(cmd, allowed) {
+export function checkDenial(cmd, allowed, options = {}) {
   const list = Array.isArray(allowed) ? allowed : DEFAULT_ALLOWED_COMMANDS
   if (typeof cmd !== 'string' || cmd.trim() === '') return { denied: true, reason: 'check 是空的' }
   const tokens = tokenizeCommand(cmd)
@@ -2364,7 +2635,12 @@ export function checkDenial(cmd, allowed) {
   if (!list.includes(name)) {
     return { denied: true, reason: `命令 ${name} 不在白名单里（只放行 ${list.join(' / ')}）` }
   }
-  return { denied: false, name, file: tokens[0], args: tokens.slice(1) }
+  const args = tokens.slice(1)
+  // 名字在白名单里还有几种绕过路子（npm exec / pnpm dlx / git -c 挂命令）。
+  // eval 类开关默认放行——那是写轻量判据的正常写法，见 CODE_ESCAPE_FLAGS 的说明。
+  const escape = checkCodeEscape(name, args, options.strictEval === true)
+  if (escape.escaped) return { denied: true, reason: escape.reason }
+  return { denied: false, name, file: tokens[0], args }
 }
 
 /** 输出只留尾巴。stdout 大的时候前面几千行是噪音，报错在最后几行。 */
@@ -2375,12 +2651,119 @@ function tailOf(text, limit) {
 }
 
 /**
+ * 在 Windows 上把 `npm` / `pnpm` / `npx` 这类名字解析成能真正被 execFile 启动的东西。
+ *
+ * 问题：Windows 上 npm 装的是一个 `npm.cmd`（批处理垫片），没有 `npm.exe`。
+ * `execFile('npm', ...)` 不会做 PATHEXT 扩展，直接 ENOENT——于是 `npm test`
+ * 这种最常见的判据被记成「命令不存在」，而不是「测试没过」。这两件事在
+ * 质检里的含义完全不同：一个该改代码，一个该改环境。
+ *
+ * 解法：`.cmd` / `.bat` 必须先经 cmd.exe 才能执行（Node 自 18.20 起出于安全
+ * 默认拒绝直接 spawn 批处理）。
+ *
+ * **引号这条路走不通**：试过 `cmd /c "路径" "参数"`，路径里带中文或空格时
+ * cmd 的引号剥离规则会把整串拆坏（实测 "D:\新建文件夹 (4)\npm.cmd" 被拆成
+ * 两段报「不是内部或外部命令」）。所以改成「写一个临时 .bat，把命令原样放进去，
+ * 再执行那个 bat」——批处理文件内部不经过 cmd 的命令行解析，中文路径和参数
+ * 都能原样保留，跑完删掉。
+ *
+ * 只对 Windows 生效，别的平台原样返回。
+ *
+ * @returns {{file:string, args:string[], viaCmd:boolean, resolved:string, cleanup?:()=>void}}
+ */
+export function resolveWindowsCommand(file, args) {
+  const list = Array.isArray(args) ? args : []
+  if (process.platform !== 'win32') return { file, args: list, viaCmd: false, resolved: file }
+
+  const lower = String(file).toLowerCase()
+  const isBatch = lower.endsWith('.cmd') || lower.endsWith('.bat')
+
+  let resolved = file
+  if (!isBatch) {
+    const found = whichSync(file)
+    if (found === undefined) return { file, args: list, viaCmd: false, resolved: file }
+    resolved = found
+    const foundLower = found.toLowerCase()
+    if (!foundLower.endsWith('.cmd') && !foundLower.endsWith('.bat')) {
+      // 找到的是 .exe，直接跑，不用过 cmd
+      return { file: found, args: list, viaCmd: false, resolved: found }
+    }
+  }
+
+  // 写一个临时 bat：把路径和参数原样写进去。
+  //
+  // 编码是个坑：cmd.exe 默认按系统 ANSI 代码页（简中 Windows 是 GBK/936）读
+  // 批处理，写 UTF-8 会让中文路径变成乱码，写 ascii 会丢字。这里用
+  // `chcp 65001` 把控制台切到 UTF-8，再以 UTF-8 写文件——这样中文、emoji
+  // 路径都不受系统代码页影响。切代码页只影响这个 bat 自己的进程，不外溢。
+  let batPath
+  try {
+    batPath = join(tmpdir(), `pf-run-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.bat`)
+    const quotedArgs = list.map(part => `"${String(part).replace(/"/gu, '""')}"`).join(' ')
+    const body = [
+      '@echo off',
+      'chcp 65001 >nul 2>&1',
+      `"${resolved}"${quotedArgs === '' ? '' : ` ${quotedArgs}`}`,
+      'exit /b %ERRORLEVEL%',
+    ].join('\r\n')
+    writeFileSync(batPath, `${body}\r\n`, 'utf8')
+  } catch {
+    // 写不出临时文件就退回直连，至少 exe 类命令不受影响
+    return { file: resolved, args: list, viaCmd: false, resolved }
+  }
+
+  return {
+    file: process.env.ComSpec ?? 'cmd.exe',
+    args: ['/d', '/s', '/c', batPath],
+    viaCmd: true,
+    resolved,
+    cleanup: () => {
+      try { rmSync(batPath, { force: true }) } catch { /* 删不掉就算了，在系统临时目录里 */ }
+    },
+  }
+}
+
+/**
+ * 按 PATHEXT 找可执行文件。只用 node:path / node:fs，不引依赖。
+ *
+ * Windows 的查找顺序和 cmd 一致：当前目录 → PATH 每一项，每个目录里试
+ * .COM/.EXE/.BAT/.CMD（PATHEXT 的顺序）。
+ */
+function whichSync(name) {
+  if (typeof name !== 'string' || name === '') return undefined
+  if (isAbsolute(name)) return existsSync(name) ? name : undefined
+
+  const exts = (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(e => e !== '')
+  // 名字本身已经带扩展名就只试那一个
+  const hasExt = exts.some(ext => name.toLowerCase().endsWith(ext.toLowerCase()))
+  const candidates = hasExt ? [name] : exts.map(ext => `${name}${ext.toLowerCase()}`)
+
+  const dirs = [process.cwd(), ...(process.env.PATH ?? '').split(';').filter(d => d !== '')]
+  for (const dir of dirs) {
+    for (const candidate of candidates) {
+      const full = join(dir, candidate)
+      try {
+        if (existsSync(full)) return full
+      } catch {
+        // 这个目录不可访问，试下一个
+      }
+    }
+  }
+  return undefined
+}
+
+/**
  * 真正起进程。默认实现走 execFile：不走 shell，超时用 SIGKILL 收掉，
  * 拿不到可执行文件时按 127 记（和 shell 的规矩一致）。
+ *
+ * Windows 上的 npm/pnpm/npx 是 .cmd 垫片，要经 cmd.exe——见 resolveWindowsCommand。
+ * 那条路径仍然只执行白名单放行的那一条命令：参数在进 cmd 之前已经被逐条
+ * 引号包住，而白名单在更早的 checkDenial 里已经卡过命令名。
  */
 function defaultSpawnCheck({ file, args, cwd, timeoutMs, env }) {
+  const resolved = resolveWindowsCommand(file, args)
   return new Promise(resolve => {
-    execFile(file, args, {
+    execFile(resolved.file, resolved.args, {
       cwd,
       timeout: timeoutMs,
       killSignal: 'SIGKILL',
@@ -2388,13 +2771,22 @@ function defaultSpawnCheck({ file, args, cwd, timeoutMs, env }) {
       maxBuffer: 8 * 1024 * 1024,
       ...(env === undefined ? {} : { env }),
     }, (error, stdout, stderr) => {
+      // 临时 bat 用完就删，别在系统临时目录里攒
+      if (typeof resolved.cleanup === 'function') resolved.cleanup()
       const output = `${stdout ?? ''}${stderr ?? ''}`
       if (error === null || error === undefined) {
         resolve({ exit: 0, output })
         return
       }
       if (error.code === 'ENOENT') {
-        resolve({ exit: 127, output: `${output}${error.message}`, missing: true })
+        // 说清「找的是哪个文件」：Windows 上常见的坑是 npm 装成了 npm.cmd，
+        // 只报一句「命令不存在」会让人去重装，实际是路径没解析到。
+        resolve({
+          exit: 127,
+          output: `${output}${error.message}`,
+          missing: true,
+          ...(resolved.resolved !== file ? { triedPath: resolved.resolved } : {}),
+        })
         return
       }
       const timedOut = error.killed === true || (error.signal !== undefined && error.signal !== null)
@@ -2423,6 +2815,7 @@ export async function runRequirementChecks(options) {
     entries = [],
     cwd,
     allowed = DEFAULT_ALLOWED_COMMANDS,
+    strictEval = false,
     timeoutMs = DEFAULT_CHECK_TIMEOUT_MS,
     tailChars = DEFAULT_CHECK_TAIL_CHARS,
     env,
@@ -2436,7 +2829,7 @@ export async function runRequirementChecks(options) {
       assertions.push({ req, cmd: null, exit: null, durationMs: 0, stdoutTail: '', status: 'unverified' })
       continue
     }
-    const denial = checkDenial(cmd, allowed)
+    const denial = checkDenial(cmd, allowed, { strictEval })
     if (denial.denied === true) {
       assertions.push({
         req,
@@ -3271,7 +3664,7 @@ function snapshotLabel(label) {
  * no changes reuses the previous commit instead of piling up empty ones.
  */
 async function takeSnapshot(cwd, project, label, options = {}) {
-  const { excludes = DEFAULT_SNAPSHOT_EXCLUDES, allowEmpty = false } = options
+  const { excludes = DEFAULT_SNAPSHOT_EXCLUDES, allowEmpty = false, keep } = options
   if (await gitAvailable() !== true) {
     return { ok: false, reason: '这台机器上没有可用的 git，快照与回滚不可用' }
   }
@@ -3302,12 +3695,12 @@ async function takeSnapshot(cwd, project, label, options = {}) {
     // after removing it; the operation is idempotent, so a retry is safe.
     if (/index\.lock/iu.test(add.stderr) && await clearStaleIndexLock(cwd, project)) {
       const retried = await snapshotCommand(cwd, project, ['add', '-A'], { timeoutMs: 600000 })
-      if (retried.ok) return finishSnapshot(cwd, project, label, { allowEmpty })
+      if (retried.ok) return finishSnapshot(cwd, project, label, { allowEmpty, keep })
       return { ok: false, reason: `暂存工作区失败：${retried.stderr.trim() || retried.message}` }
     }
     return { ok: false, reason: `暂存工作区失败：${add.stderr.trim() || add.message}` }
   }
-  return finishSnapshot(cwd, project, label, { allowEmpty })
+  return finishSnapshot(cwd, project, label, { allowEmpty, keep })
 }
 
 /**
@@ -3326,9 +3719,72 @@ async function clearStaleIndexLock(cwd, project) {
   }
 }
 
+/**
+ * 快照保留上限：只留最近 keep 张，更老的截掉。
+ *
+ * snap.git 只增不删的话，跑十几轮返工的项目体积会一直涨——每次实施前后各一张，
+ * 一个正常项目跑完轻松上百张。这里在每次提交后顺手截一次。
+ *
+ * 用的是「造一个新根，把最近 keep 个提交接上去」的办法，不走 rebase：
+ * rebase 会重放每个 commit，快照仓库里几百个 commit 重放一次就是几百次写盘，
+ * 而且中途失败还得回滚。commit-tree 造根是一次性的，失败了也不动 HEAD。
+ *
+ * 一句实话：截掉的那段历史就真的没了（用户本来也只能看最近几十张）。
+ * 保留上限由 snapshotKeep 配，设 0 关掉。
+ */
+export async function pruneSnapshots(cwd, project, keep) {
+  if (await gitAvailable() !== true) return { ok: false, reason: '没有可用的 git' }
+  if (!Number.isInteger(keep) || keep <= 0) return { ok: true, pruned: 0, count: undefined }
+
+  const total = await snapshotCommand(cwd, project, ['rev-list', '--count', 'HEAD'])
+  if (!total.ok) return { ok: false, reason: '读不到快照数量' }
+  const count = Number(total.stdout.trim())
+  if (!Number.isFinite(count) || count <= keep) return { ok: true, pruned: 0, count }
+
+  const head = await snapshotCommand(cwd, project, ['rev-parse', 'HEAD'])
+  if (!head.ok) return { ok: false, reason: '读不到 HEAD' }
+
+  // 第 keep 个提交（从 1 数）：它将成为新的「最早那一张」。
+  const boundary = await snapshotCommand(cwd, project, ['rev-list', `--max-count=1`, `--skip=${keep - 1}`, 'HEAD'])
+  if (!boundary.ok || boundary.stdout.trim() === '') return { ok: true, pruned: 0, count }
+  const boundarySha = boundary.stdout.trim()
+
+  // 用 boundary 那棵树造一个没有父提交的新根，再把边界点之后的提交接到它上面。
+  const tree = await snapshotCommand(cwd, project, ['rev-parse', `${boundarySha}^{tree}`])
+  if (!tree.ok) return { ok: false, reason: '读不到边界提交的树' }
+  const root = await snapshotCommand(cwd, project, ['commit-tree', tree.stdout.trim(), '-m', snapshotLabel('更早的快照已截断')])
+  if (!root.ok) return { ok: false, reason: '造新根失败' }
+
+  // cherry-pick 的形态太重，这里用最朴素的办法：只保留最近 keep 个 commit 的
+  // 树内容，把它们逐个接到新根上。数量不大（keep 默认 40），够用且可回退。
+  const recent = await snapshotCommand(cwd, project, ['rev-list', `--max-count=${keep - 1}`, boundarySha])
+  if (!recent.ok) return { ok: false, reason: '读不到要保留的提交' }
+  let parent = root.stdout.trim()
+  for (const sha of recent.stdout.trim().split('\n').filter(line => line !== '').reverse()) {
+    const t = await snapshotCommand(cwd, project, ['rev-parse', `${sha}^{tree}`])
+    if (!t.ok) continue
+    const subject = await snapshotCommand(cwd, project, ['log', '-1', '--pretty=format:%s', sha])
+    const next = await snapshotCommand(cwd, project, [
+      'commit-tree', t.stdout.trim(), '-p', parent, '-m', subject.ok ? subject.stdout.trim() : '快照',
+    ])
+    if (!next.ok) continue
+    parent = next.stdout.trim()
+  }
+
+  const moved = await snapshotCommand(cwd, project, ['reset', '--soft', parent])
+  if (!moved.ok) {
+    // 没动过 HEAD 的话这里根本不会失败；真失败了就把 HEAD 拉回原处。
+    await snapshotCommand(cwd, project, ['reset', '--soft', head.stdout.trim()])
+    return { ok: false, reason: '接新根失败，已回到截断前' }
+  }
+  await snapshotCommand(cwd, project, ['gc', '--prune=now', '--quiet'], { timeoutMs: 300000 })
+  const after = await snapshotCommand(cwd, project, ['rev-list', '--count', 'HEAD'])
+  return { ok: true, pruned: count - keep, count: after.ok ? Number(after.stdout.trim()) : undefined }
+}
+
 /** Commit the staged snapshot, reusing HEAD when nothing changed. */
 async function finishSnapshot(cwd, project, label, options = {}) {
-  const { allowEmpty = false } = options
+  const { allowEmpty = false, keep } = options
   const head = await snapshotCommand(cwd, project, ['rev-parse', 'HEAD'])
   const diff = await snapshotCommand(cwd, project, ['diff', '--cached', '--quiet'])
   const dirty = !diff.ok // `--quiet` exits 1 when there are staged changes
@@ -3340,7 +3796,12 @@ async function finishSnapshot(cwd, project, label, options = {}) {
     return { ok: false, reason: `建立快照失败：${commit.stderr.trim() || commit.message}` }
   }
   const after = await snapshotCommand(cwd, project, ['rev-parse', 'HEAD'])
-  return { ok: true, commit: after.stdout.trim(), reused: false }
+  // 顺手压一次历史：失败不影响这次快照已经建好这件事。
+  let pruned
+  if (Number.isInteger(keep) && keep > 0) {
+    pruned = await pruneSnapshots(cwd, project, keep).catch(() => undefined)
+  }
+  return { ok: true, commit: after.stdout.trim(), reused: false, ...(pruned === undefined ? {} : { pruned }) }
 }
 
 /** Every snapshot, newest first. */
@@ -4281,9 +4742,13 @@ export function apply(ctx, config) {
     staleLockMs: config.staleLockMs ?? 1800000,
     snapshotEnabled: config.snapshotEnabled === undefined ? true : config.snapshotEnabled,
     snapshotExcludes: config.snapshotExcludes ?? '',
+    snapshotKeep: Number.isInteger(config.snapshotKeep) ? config.snapshotKeep : 40,
     flowRoot: config.flowRoot ?? '',
-    flowGate: config.flowGate ?? 'strict',
+    flowGate: config.flowGate ?? 'off',
     autoCreateFlowDir: config.autoCreateFlowDir === undefined ? true : config.autoCreateFlowDir,
+    // 意图门控强度：off（默认，只由 project_run 自查）/ enforce（注册前置拦截）。
+    // 少这一行的时候配置里写什么都没用——settingsOf() 会读成 undefined。
+    intentGate: config.intentGate ?? 'off',
     desktopTools: config.desktopTools ?? 'auto',
     aesthetic: config.aesthetic ?? 'auto',
     aestheticImages: config.aestheticImages === undefined ? true : config.aestheticImages,
@@ -4306,6 +4771,7 @@ export function apply(ctx, config) {
     cnyRate: config.cnyRate ?? 7,
     // 断言执行器：白名单、单条超时、输出留尾的长度。
     checkAllowedCommands: config.checkAllowedCommands ?? '',
+    checkStrictEval: config.checkStrictEval === true,
     checkTimeoutMs: config.checkTimeoutMs ?? 120000,
     checkStdoutTailChars: config.checkStdoutTailChars ?? 8000,
   }
@@ -4577,6 +5043,12 @@ function splitRoute(value) {
         assumptions: args.assumptions,
         overridden: args.override,
         overrideReason: args.overrideReason,
+      })
+      // 存一份给前置门控用：这次过了，下一个会推进的工具就不该再被同一道门拦。
+      rememberReadiness(parent, {
+        score: confirmation.confidence,
+        blindspots: confirmation.blindspots,
+        assumptions: confirmation.assumptions,
       })
       const settings = settingsOf()
       if (running.has(args.project)) throw new Error(`项目 ${args.project} 正在运行，等这一轮结束`)
@@ -5088,9 +5560,11 @@ function splitRoute(value) {
     // the time anyone asks. A missing git downgrades to a warning, never a stop.
     const excludes = snapshotExcludesOf(settings)
     const snapshotsOn = settings.snapshotEnabled === true
+    // 快照保留上限：0 表示不截断，只增不删（老行为）。
+    const snapshotKeep = Number.isInteger(settings.snapshotKeep) ? settings.snapshotKeep : 40
     const snap = async label => {
       if (!snapshotsOn) return ''
-      const result = await takeSnapshot(cwd, project, label, { excludes })
+      const result = await takeSnapshot(cwd, project, label, { excludes, keep: snapshotKeep })
       if (result.ok !== true) {
         if (snapshotNote === '') snapshotNote = `快照不可用：${result.reason}`
         await logLine(cwd, project, `快照失败（${label}）：${result.reason}`)
@@ -5559,12 +6033,16 @@ function splitRoute(value) {
         }
         // ── 补丁台账：记录这一轮实施段真的写了哪些文件 ──
         // attempts 的文件清单来自实施段自述，可以说假话；台账记的是
-        // 插件通过快照 diff 看到的实际改动，beforeSha/afterSha 都是插件算的。
+        // 插件通过快照 diff 看到的实际改动。
+        //
+        // 每条都带上 `beforeCommit`（实施前那张快照）：执行到这里时工作区
+        // 已经被改过了，唯一的旧内容来源就是那张快照。以前这里只存 beforeSha，
+        // 回滚拿着一个哈希毫无办法，只能报「已被手改」，等于回滚从来没生效过。
         const batchId = `${project}-R${rework + 1}`
         if (touched.length > 0) {
           const ledgerEntries = []
           for (let i = 0; i < touched.length; i += 1) {
-            const entry = await recordFileWrite(cwd, project, touched[i], batchId, 3, i + 1)
+            const entry = await recordFileWrite(cwd, project, touched[i], batchId, 3, i + 1, before)
             ledgerEntries.push(entry)
           }
           // 写完之后再算 afterSha：此时文件已经是实施段改过的版本
@@ -5573,7 +6051,7 @@ function splitRoute(value) {
             const afterSha = await fileSha256(abs)
             commitLedgerEntry(cwd, project, entry, afterSha)
           }
-          await logLine(cwd, project, `补丁台账：${ledgerEntries.length} 条写入（batchId=${batchId}）`)
+          await logLine(cwd, project, `补丁台账：${ledgerEntries.length} 条写入（batchId=${batchId}${before === '' ? '，无快照，回滚将不可用' : `，回滚点 ${before.slice(0, 8)}`}）`)
         }
         const after = await snap(`实施后 R${rework + 1}`)
         attempts.push({
@@ -5801,6 +6279,7 @@ function splitRoute(value) {
         entries: checkEntries,
         cwd,
         allowed: allowedCommandsOf(settings),
+        strictEval: settings.checkStrictEval === true,
         timeoutMs: settings.checkTimeoutMs,
         tailChars: settings.checkStdoutTailChars,
       })
@@ -6345,16 +6824,11 @@ function splitRoute(value) {
 
       // ── ledger 模式：按补丁台账回滚 ──
       if (isLedger) {
-        // 先写 pre-rollback 快照（如果 git 可用），回错了还能再回去
-        if (await gitAvailable() === true) {
-          const settings0 = settingsOf()
-          const guard = await takeSnapshot(cwd, project, `pre-rollback-ledger ${nowIso().slice(0, 19)}`, {
-            excludes: snapshotExcludesOf(settings0),
-          })
-          if (guard.ok === true) {
-            await logLine(cwd, project, `台账回滚前快照 → ${guard.commit.slice(0, 8)}`)
-          }
-        }
+        // state 必须在这里读：下面写 rollbacks 记录要用它。
+        // 以前它在 ledger 分支之后才声明，走这条路一律 ReferenceError，
+        // 而错误被外层 catch 吞成一句「台账回滚失败」——看着像台账坏了。
+        const state = await readState(cwd, project)
+
         // 台账不存在时报错，不静默回滚全部
         const ledgerFile = ledgerPath(cwd, project)
         if (!existsSync(ledgerFile)) {
@@ -6363,18 +6837,43 @@ function splitRoute(value) {
             '台账在实施段每次写文件时自动追加。如果这个项目是在台账功能加上之前跑的，就没有台账。',
           )
         }
-        // 坏 JSON 行报错，不静默跳过
+
+        // 干跑只算差异：不打快照、不写盘、不追加台账。
+        // 以前这里不读 dryRun，默认 true 一进来就直接真回滚了。
         let ledgerResult
         try {
-          ledgerResult = await rollbackByLedger(cwd, project)
+          ledgerResult = await rollbackByLedger(cwd, project, { dryRun })
         } catch (error) {
           return fail(`台账回滚失败：${messageOf(error)}`, '台账里有坏 JSON 行，一个文件都不会动。')
         }
         if (ledgerResult.ok !== true && ledgerResult.reason !== undefined) {
           return fail(`台账回滚失败：${ledgerResult.reason}`)
         }
+
         const restored = ledgerResult.restored ?? []
         const failed = ledgerResult.failed ?? []
+
+        if (dryRun) {
+          return {
+            ok: true,
+            dryRun: true,
+            target: `ledger:${ledgerResult.batchId}`,
+            line: `台账回滚 · 干跑（batchId=${ledgerResult.batchId}，共 ${ledgerResult.count} 条）：会还原 ${restored.length} 个，${failed.length} 个还原不了。没动磁盘。`,
+            changes: [...restored, ...failed],
+            details: (ledgerResult.plan ?? []).map(p => `  ${p.action.padEnd(9)} ${p.path} — ${p.note}`).join('\n'),
+          }
+        }
+
+        // 真回滚之前才打这张保险快照：干跑不在快照仓库里留垃圾。
+        if (await gitAvailable() === true) {
+          const guard = await takeSnapshot(cwd, project, `pre-rollback-ledger ${nowIso().slice(0, 19)}`, {
+            excludes: snapshotExcludesOf(settingsOf()),
+          })
+          if (guard.ok === true) {
+            await logLine(cwd, project, `台账回滚前快照 → ${guard.commit.slice(0, 8)}`)
+          }
+        }
+
         await logLine(cwd, project, `台账回滚：还原 ${restored.length} 个文件${failed.length > 0 ? `，${failed.length} 个失败` : ''}（batchId=${ledgerResult.batchId}）`)
         await writeState(cwd, project, {
           rollbacks: [
@@ -6871,6 +7370,25 @@ async function decorateCost(result, settings, requirements, cwd) {
     const offEstimate = ctx.tools.register(estimateTool)
     const offModels = ctx.tools.register(modelsTool)
     const offSet = ctx.tools.register(setTool)
+
+    // 意图门控的前置拦截。
+    //
+    // 以前 gate.guardToolCall 写好了却从没接上来：只有 project_run 自己在
+    // execute 里检查 intentConfidence，模型想绕过就换个工具（比如先
+    // project_rollback 把工作区搅一遍再开跑）。接上 ctx.tools.guard 之后
+    // 任何工具调用都会先过这一关。
+    //
+    // 默认不开：装上就该能用，不该先被一道门拦住。要开就在配置里写
+    // intentGate: 'enforce'——那时才注册，注册了才拦。
+    const gated = settingsOf().intentGate === 'enforce'
+    const offGuard = gated
+      ? ctx.tools.guard(exec => {
+        const verdict = guardToolCall({ toolName: exec.name, readiness: lastReadinessOf(exec) })
+        if (verdict.allow) return undefined
+        return { reason: verdict.message }
+      })
+      : undefined
+
     return () => {
       offRun()
       offResume()
@@ -6882,6 +7400,7 @@ async function decorateCost(result, settings, requirements, cwd) {
       offEstimate()
       offModels()
       offSet()
+      if (offGuard !== undefined) offGuard()
     }
   })
 

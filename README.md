@@ -57,9 +57,15 @@ dsh plugin --profile <你的 profile> add dsh-project-flow
 
 ## 目录门控
 
-工作模式只在「工作流」目录里开。不在那儿会拒绝并告诉你去哪——不会替你在别处另建一个。
+默认 `off`：在哪个目录都能开工作模式，装完就能用，不用先建目录再切工作区。
 
-想固定到某个位置就配 `flowRoot` 填绝对路径。不想要这道边界：`/flow-set 门控 off`。
+想让目录边界硬一点就设 `flowGate: strict`——那时只认「工作流」目录，不在那儿会拒绝并告诉你去哪。也可以用 `flowRoot` 填绝对路径把工作流固定到一个地方；`flowRoot` 只影响「该去哪」，不拦别处。
+
+| `flowGate` | 行为 |
+|---|---|
+| `off`（默认） | 不拦，任何目录都能开 |
+| `auto` | 认得出「工作流」目录就用它，认不出也不拦 |
+| `strict` | 只认「工作流」目录，别处拒绝 |
 
 ## 每阶用什么模型
 
@@ -84,7 +90,6 @@ phases:
   - id: requirement
     reads: []
     writes: [Requirement.md]
-    gate: { kind: intent, min_score: 95 }
   - id: plan
     reads: [Requirement.md]
     writes: [Plan.md]
@@ -94,14 +99,32 @@ phases:
   - id: security
     reads: [Plan.md]
     writes: [Security_Report.md]
-    instructions: 检查这次改动有没有安全隐患，写进 Security_Report.md
+    gate: { kind: artifact_present }
+    instructions: |
+      检查这次改动有没有安全隐患，
+      写进 Security_Report.md，附上具体行号。
   - id: qa
     reads: [Requirement.md, Plan.md, Execution_Log.md]
     writes: [QA_Report.md]
-    gate: { kind: verdict, on_fail: build }
+    gate: { kind: artifact_present, on_fail: build }
 ```
 
 顺序按位置认：前三个是需求/规划/实施，最后一个是质检，中间都是插在实施和质检之间的额外阶段。
+
+### 现在真正支持什么
+
+说清楚比说漂亮重要。`flow.yaml` 能改的是**每阶读哪些文件、写哪些文件、中间插几个阶段**，别的都不在里面：
+
+| 键 | 真实行为 |
+|---|---|
+| `reads` / `writes` | 决定这一阶的 prompt 里列哪些文件、产物该叫什么名。**不会**自动把模型输出存成 `writes` 里写的文件——那是模型自己写 |
+| `instructions` | 中间阶段的活怎么干，原文进 prompt |
+| `model` | 这一阶用哪个模型 |
+| `gate.kind` | **只实现了 `artifact_present`**（跑完检查 `writes` 里的文件在不在）。写别的直接报错 |
+| `gate.on_fail` | 质检判 FAIL 后回到哪个环节 |
+| `gate.max_rework` | 这一阶最多返工几次 |
+
+不支持、写了会报错的：`on_success`、`on_gate_fail`（执行器没有跨环节跳转）、`gate.kind: intent / assertions_exit_zero / verdict`（分别在 `project_run` 参数、`Requirement.md` 的 check、质检返工流程里，不在 flow.yaml）。
 
 配置写错直接拒跑，报错带行号。没有 `flow.yaml` 时行为和不配时一模一样。
 
@@ -130,17 +153,24 @@ phases:
 | `staleLockMs` | `1800000` | 锁心跳多久没更新算崩溃遗留 |
 | `snapshotEnabled` | `true` | 关掉就没有回滚 |
 | `snapshotExcludes` | 空 | 额外排除规则，逗号或换行分隔 |
-| `flowRoot` | 空 | 只在这个目录里开。空 = 当前工作区下的 `工作流` |
+| `snapshotKeep` | `40` | 只留最近几张快照，更老的截掉。`0` = 不截断 |
+| `flowRoot` | 空 | 工作流放哪。空 = 当前工作区下的 `工作流`（系统盘上会自动挪到别的盘） |
+| `flowGate` | `off` | 目录门控：`off` / `auto` / `strict` |
+| `autoCreateFlowDir` | `true` | `strict` 下第一次开工自动建「工作流」目录 |
+| `intentGate` | `off` | 意图门控前置拦截：`off` / `enforce`。`enforce` 时自查表没过，推进类工具一律拦 |
 | `watchdogEnabled` | `true` | 守护器总开关 |
 | `maxRepeatErrors` | `3` | 同一个错出现几次判死循环 |
 | `silentMsPlan` / `silentMsBuild` / `silentMsCheck` | `300000` / `900000` / `900000` | 各阶静默多久判挂死 |
-| `budgetUsd` | `10` | 累计花费上限，美元，按字符估 |
+| `budgetUsd` | `10` | 累计花费上限，美元，按字符估，可填小数 |
 | `priceTable` | 空 | 价目表 JSON，`{"模型":{"input":0.14,"output":0.28}}` |
 | `checkAllowedCommands` | 空 | 额外放行的判据命令，**只能加不能减** |
+| `checkStrictEval` | `false` | 连 `node -e` / `python -c` 也拒。默认放行——那是写轻量判据的常见写法 |
 | `checkTimeoutMs` | `120000` | 单条判据超时 |
 | `testCommand` | `auto` | 证据包里那条外部测试命令 |
 | `testTimeoutMs` | `600000` | 测试命令超时 |
 | `cnyRate` | `7` | 汇率，可填小数 |
+
+注意：包里的 `cordis.patch.yml` 只放「换台机器也成立」的默认值，模型名和路径一律留空。你自己的设置写进 `~/.dsh/project-flow.json`（优先级更高），或者用 `/flow-set`——别改包里那份，升级会覆盖。
 
 ## 限制
 
@@ -148,15 +178,32 @@ phases:
 - 自愈只管「没跑完」，管不了「跑完了但做错了」。后者是回滚和质检的事。
 - 判据只能验「跑得起来」，验不了「逻辑对不对」。测试本身写错的那种拦不住。
 - 「不许碰」是事后查，不是事前拦。
+- **判据白名单挡的是手滑，不是刻意。** 它只放行 9 类命令名，`rm`/`curl`/`ssh` 一律拒；但 `node -e "<代码>"` 默认放行（写轻量判据的常用写法）。真要做坏事的人不会绕经判据这条路。要更紧就开 `checkStrictEval`。
+- 快照截断会真的丢掉更老的历史（保留最近 `snapshotKeep` 张）。
 
-## 自己改代码时怎么验
+## 自己验一遍
+
+测试随包发布，解压后直接跑，不用先装到别处：
 
 ```sh
-node run-all.mjs        # 33 套，一条命令跑完
-npm run bench           # 9 份回归语料
+node tests/run-all.mjs     # 28 套，一条命令跑完
+npm test                   # 同上
+npm run bench              # 9 份回归语料
 ```
 
-`run-all.mjs` 在开发工作区里，不进 npm 包。它会验装好的插件本身而不是工作区副本；要换目标用 `PF_LIVE_DIR` 点名。
+跑之前先确认依赖在：`index.js` 需要 `@deepseek-ai/schemastery`（宿主自带的）。已装进 profile 的话不用管，指过去验就行；单独解压一份出来验要先 `npm i`。
+
+测试验的是「这个包本身」——`tests/paths.mjs` 默认把被验对象指向包根。想验别处的副本用 `PF_LIVE_DIR` 点名：
+
+```sh
+PF_LIVE_DIR=D:\path\to\installed\dsh-project-flow node tests/run-all.mjs
+```
+
+包内 28 套和开发工作区里的 35 套有区别：少了 5 套依赖补丁链和 `_trial/` 那套 scaffolding 的（`verify-patched`、`rebuild-check`、`verify-deploy`、`integration-check`、`verify-v4` 一类）。那几套验的是「补丁脚本产物是否和基线一致」，只在开发仓库里有意义——用户拿到的包本来就是产物，没有基线可比。
+
+## 改代码时怎么验
+
+开发仓库里另有一份 `run-all.mjs`（35 套），多出来的就是上面那 5 套。它在仓库根，不进包。
 
 改判定逻辑之后 `npm run bench` 应该告诉你哪条语料变了——那是这套东西存在的理由。
 
