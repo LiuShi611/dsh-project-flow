@@ -278,6 +278,9 @@ function beacon(stage) {
           status: typeof state.status === 'string' ? state.status : '',
           rework: typeof state.rework === 'number' ? state.rework : 0,
           maxRework: typeof state.maxRework === 'number' ? state.maxRework : 2,
+          // 未闭环问题数（P0+P1 的 open+reopened 数）。阶段灯旁边显示的就是它：
+          // 「返工 2/4」说的是花了几轮，「open: 3」说的是还剩几件事没干完。
+          open: typeof state.openCritical === 'number' ? state.openCritical : (typeof state.openIssues === 'number' ? state.openIssues : 0),
           routes: state.routes ?? undefined,
           updatedAt: typeof state.updatedAt === 'string' ? state.updatedAt : null,
           running: false,
@@ -672,6 +675,9 @@ function beacon(stage) {
           className: `pfchip-seg is-${segStateOf(entry, stage, target)}`,
         })),
       ),
+      target !== undefined && target.open > 0
+        ? h('span', { className: 'pfchip-open' }, `open:${target.open}`)
+        : null,
       h('span', { className: 'pfchip-text' }, chipLabel),
       )
 
@@ -762,6 +768,9 @@ function beacon(stage) {
             h('span', null, target === undefined ? '没有进行中的项目' : shortStatus(target)),
             target !== undefined && target.rework > 0
               ? h('span', { className: 'pfpop-dim' }, `返工 ${target.rework}/${target.maxRework}`)
+              : null,
+            target !== undefined && target.open > 0
+              ? h('span', { className: 'pfpop-open' }, `open: ${target.open}`)
               : null,
             h('span', { className: 'pfpop-grow' }),
             target !== undefined ? h('span', { className: 'pfpop-dim' }, `${doneCount}/4 阶`) : null,
@@ -893,6 +902,7 @@ function beacon(stage) {
       '.pfchip-seg.is-active{opacity:1}',
       '.pfchip-seg.is-halted{opacity:.6}',
       '.pfchip-text{overflow:hidden;text-overflow:ellipsis}',
+      '.pfchip-open{font-variant-numeric:tabular-nums;letter-spacing:.01em;opacity:.9;flex:0 0 auto}',
 
       // 浮层
       '.pfpop{z-index:9999;display:flex;flex-direction:column;gap:8px;padding:10px;font-size:12px;line-height:1.5;color:CanvasText;background:Canvas;border:1px solid rgba(128,128,128,.38);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.28)}',
@@ -903,6 +913,8 @@ function beacon(stage) {
       '.pfpop-body{display:flex;flex-direction:column;gap:8px}',
       '.pfpop-p{margin:0}',
       '.pfpop-dim{opacity:.6}',
+    // 未闭环数是待办，不是装饰：给点重量，别和「返工 2/4」混成一片灰。
+    '.pfpop-open{opacity:.95;font-variant-numeric:tabular-nums;letter-spacing:.01em}',
       '.pfpop-line{display:flex;align-items:center;gap:8px}',
       '.pfpop-grow{flex:1 1 auto}',
 

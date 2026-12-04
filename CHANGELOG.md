@@ -14,6 +14,36 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
 ---
 
+## [未发布] - 0.9.0 在路上
+
+吸收改造的前三包。代码和测试都已就位，但还没发版——等 T4、T5、T6 一起提到 0.9.0。
+
+### T3 · 断言执行器
+
+- **第 4 阶多了一个说了算的声音**：`Requirement.md` 前置块里的 `checks` 会被插件自己跑，退出码不对就判 FAIL，模型说 PASS 也不算。详见 `docs/CHECKS.md`。
+- 判不了不等于判过了：要求没写 `cmd` 的记 `unverified`，不会跟着别的命令一起 PASS。
+- 防篡改：判据那段的 sha256 在第 2 阶入口落盘，第 4 阶复算，对不上停机报「判据被改」。只覆盖判据，不覆盖要求正文——改文案不算作弊，改考题才是。
+- 白名单默认 9 类构建测试命令，`rm`/`curl`/`ssh`/`powershell -enc` 一律拒。配置只能往上加，加不了也删不掉默认那几条。
+- 命令走 `execFile` 不过 shell，`;`、`|`、`&&` 只是普通参数。
+
+### T1 · 问题闭环
+
+- **返工不再是整轮重跑**：质检判 FAIL 时产出带编号的问题清单（`Q-001` 起），第 3 阶只按没闭环的修。详见 `docs/ISSUES.md`。
+- 跨轮沿用原编号；上轮 closed 的不许复活，除非本轮 diff 碰了同一文件同一区段，那时标 `reopened`。
+- 问题缺 `detect` 或 `pass` 判「缺少可执行定义」，整轮 FAIL——没有检测命令的缺陷定义等于没定义。
+
+### T2 · 补丁台账
+
+- **回滚只动 agent 真的写过的路径**：第 3 阶每次写文件都追加一行到 `.project-flow/<project>/ledger/patch-ledger.jsonl`，回滚新增 `mode="ledger"` 按台账还原。详见 `docs/LEDGER.md`。
+- `beforeSha`/`afterSha` 都是插件自己算的，不靠实施段自述。
+- 台账有坏行时报行号并拒绝回滚，不静默跳过。
+
+### 测试
+
+`run-all.mjs` 从 21 套涨到 **26 套**，全部通过：新增 `qa-assertions.test.mjs`、`assertions-e2e.mjs`、`issue-loop.test.mjs`、`issues-e2e.mjs`、`patch-ledger.test.mjs`。
+
+---
+
 ## [0.8.3] - 2026-12-04
 
 四个 HTTP 路由再接一层宿主自己的准入检查。界面和功能不变。

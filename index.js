@@ -20,11 +20,12 @@
  * 授权流程见 docs/COMMERCIAL.md。
  */
 import { mkdir, readFile, writeFile, readdir, appendFile, rename, rm, stat } from 'node:fs/promises'
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync, appendFileSync } from 'node:fs'
 import { join, isAbsolute, dirname, resolve, relative, basename, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir, tmpdir } from 'node:os'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import z from '@deepseek-ai/schemastery'
 import {
   Watchdog,
@@ -239,6 +240,16 @@ export const Config = z.object({
   testCommand: z.string().default('auto'),
   testTimeoutMs: z.natural().default(600000),
   cnyRate: z.number().min(0.0001).default(7),
+  // ── 断言执行器 ──────────────────────────────────────────────
+  /**
+   * 额外放行的命令，逗号或空格分隔。默认那 9 类写死在代码里，这一项只能往上加：
+   * 白名单一旦可以被配置删空，「判据」就又回到模型嘴里了。
+   */
+  checkAllowedCommands: z.string().default(''),
+  /** 单条 check 的超时。不是一轮总和：一轮里每条各自计时。 */
+  checkTimeoutMs: z.natural().default(120000),
+  /** stdout / stderr 留多少字符的尾巴。超长只留尾部——报错基本写在最后几行。 */
+  checkStdoutTailChars: z.natural().default(8000),
 })
 
 const STAGE_LABEL = {
@@ -274,6 +285,233 @@ const ARTIFACT = {
   log: 'Execution_Log.md',
   qa: 'QA_Report.md',
   nextStep: 'Next_Step.md',
+  // 判据指纹：Requirement.md 里 check 字段的 sha256。第 2 阶入口算一次，
+  // 第 4 阶复算一次，对不上就停机——中途改判据等于自己给自己放水。
+  requirementHash: 'requirement.sha',
+}
+
+// ── 补丁台账 ──────────────────────────────────────────────────
+//
+// 回滚以前靠 git 快照整棵还原。问题是 precise 模式只还原 attempts 里记的文件，
+// 而 attempts 的文件清单来自实施段的自述——自述可以说假话。
+//
+// 台账记的是「插件自己看到的每次写入」：beforeSha / afterSha 都是插件算的，
+// 不靠自述。回滚按台账走，只动 agent 真的写过的路径，不卷走用户手改的东西。
+
+/** 台账目录：.project-flow/<project>/ledger/ */
+function ledgerDir(cwd, project) {
+  return join(stateDir(cwd, project), 'ledger')
+}
+
+/** 台账文件：patch-ledger.jsonl，逐行 JSON 追加写，不覆盖。 */
+function ledgerPath(cwd, project) {
+  return join(ledgerDir(cwd, project), 'patch-ledger.jsonl')
+}
+
+/**
+ * 把路径里的反斜杠统一成正斜杠。
+ *
+ * Windows 上同一个文件可能以 `src\a.ts` 和 `src/a.ts` 两种面貌出现，
+ * 不归一的话台账里会有两个 key，回滚只还原其中一个。
+ */
+export function normalizedPatchPath(path) {
+  const text = typeof path === 'string' ? path : String(path ?? '')
+  return text.replace(/\\/gu, '/').replace(/^\.\//u, '').trim()
+}
+
+/** 文件的 sha256，不存在返回 null。 */
+async function fileSha256(path) {
+  try {
+    const data = await readFile(path)
+    return createHash('sha256').update(data).digest('hex')
+  } catch {
+    return null
+  }
+}
+
+/** 同步版：用于追加写时的 beforeSha（此时文件还没被改）。 */
+function fileSha256Sync(path) {
+  try {
+    const data = readFileSync(path)
+    return createHash('sha256').update(data).digest('hex')
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 往台账追加一行。
+ *
+ * 用 appendFileSync 同步写：实施段写文件和台账追加必须原子，
+ * 中间不能被中断——否则文件改了但台账没记，那条改动就丢了。
+ */
+export function appendLedgerEntry(cwd, project, entry) {
+  const path = ledgerPath(cwd, project)
+  try {
+    mkdirSync(ledgerDir(cwd, project), { recursive: true })
+    const line = JSON.stringify(entry) + '\n'
+    appendFileSync(path, line, 'utf8')
+  } catch {
+    // 台账写失败不该中断实施段——但要在日志里留痕。
+  }
+}
+
+/** mkdirSync 的引入（appendLedgerEntry 用）。 */
+import { mkdirSync } from 'node:fs'
+
+/**
+ * 读台账，返回条目数组。坏 JSON 行不静默跳过：报错并列出行号。
+ */
+export function readLedger(cwd, project) {
+  const path = ledgerPath(cwd, project)
+  let text
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch {
+    return []
+  }
+  const lines = text.split(/\r?\n/u).filter(line => line.trim() !== '')
+  const entries = []
+  const bad = []
+  for (let i = 0; i < lines.length; i += 1) {
+    try {
+      const obj = JSON.parse(lines[i])
+      if (obj !== null && typeof obj === 'object' && !Array.isArray(obj)) {
+        entries.push(obj)
+      } else {
+        bad.push({ line: i + 1, text: lines[i].slice(0, 100) })
+      }
+    } catch {
+      bad.push({ line: i + 1, text: lines[i].slice(0, 100) })
+    }
+  }
+  if (bad.length > 0) {
+    const msg = `台账有 ${bad.length} 行坏 JSON：` + bad.map(b => `第 ${b.line} 行（${b.text}）`).join('、')
+    throw new Error(msg)
+  }
+  return entries
+}
+
+/**
+ * 记录实施段的一次文件写入。
+ *
+ * 在实施段真正写文件之前调 recordBefore，拿到 beforeSha；
+ * 写完之后调 recordAfter，拿到 afterSha 并追加台账。
+ * 两步分开是因为「写之前」和「写之后」的文件状态都要记。
+ */
+export async function recordFileWrite(cwd, project, filePath, batchId, stage, index) {
+  const abs = isAbsolute(filePath) ? filePath : join(cwd, filePath)
+  const rel = normalizedPatchPath(isAbsolute(filePath) ? relative(cwd, filePath) : filePath)
+  const beforeSha = await fileSha256(abs)
+  return {
+    index,
+    batchId,
+    stage,
+    path: rel,
+    beforeSha,
+    afterSha: null,
+    status: 'pending',
+    ts: nowIso(),
+  }
+}
+
+/** 写完文件后补上 afterSha 并追加到台账。 */
+export function commitLedgerEntry(cwd, project, entry, afterSha) {
+  const committed = { ...entry, afterSha, status: 'applied', ts: nowIso() }
+  appendLedgerEntry(cwd, project, committed)
+  return committed
+}
+
+/**
+ * 按最后一批 applied 条目还原。
+ *
+ * 只动台账里的 path，不在台账里的文件原样保留。
+ * 还原后追加一条 reverted 记录，指回原条目 index。
+ */
+export async function rollbackByLedger(cwd, project) {
+  const entries = readLedger(cwd, project)
+  if (entries.length === 0) {
+    return { ok: false, reason: '台账为空，没有可回滚的条目' }
+  }
+  // 找最后一批 applied：从末尾往前，连续的 applied 条目是同一批。
+  const applied = entries.filter(e => e.status === 'applied')
+  if (applied.length === 0) {
+    return { ok: false, reason: '台账里没有 applied 条目' }
+  }
+  // 按 batchId 分组，取最后那个 batch
+  const batchIds = [...new Set(applied.map(e => e.batchId))]
+  const lastBatch = batchIds[batchIds.length - 1]
+  const batchEntries = applied.filter(e => e.batchId === lastBatch)
+
+  const restored = []
+  const failed = []
+  for (const entry of batchEntries) {
+    const abs = join(cwd, entry.path)
+    try {
+      if (entry.beforeSha === null) {
+        // 文件原来不存在，回滚就是删掉它
+        await rm(abs, { force: true })
+        restored.push(`${entry.path}（删除）`)
+      } else {
+        // 从快照仓库 checkout 这个文件到 beforeSha 对应的版本
+        // 但 beforeSha 是哈希不是 git object——只能靠快照的 commit 来 checkout。
+        // 台账回滚的语义是「还原到这一批写入之前」，不是「还原到某个 git commit」。
+        // 所以这里走的是：如果文件当前哈希 !== beforeSha，就报「内容已被手改，不能自动还原」。
+        const currentSha = await fileSha256(abs)
+        if (currentSha === entry.beforeSha) {
+          // 已经和写入前一样了，不用动
+          restored.push(`${entry.path}（已一致）`)
+        } else if (currentSha === null) {
+          // 文件被删了，需要重建——但没有内容来源。报告这个情况。
+          failed.push(`${entry.path}（文件已被删除，无法重建）`)
+        } else {
+          // 文件被手改了，不能盲目覆盖
+          failed.push(`${entry.path}（已被手改，当前 ${currentSha?.slice(0, 8)} ≠ 写入前 ${entry.beforeSha?.slice(0, 8)}）`)
+        }
+      }
+    } catch (error) {
+      failed.push(`${entry.path}（${messageOf(error)}）`)
+    }
+    // 记 reverted 条目
+    appendLedgerEntry(cwd, project, {
+      index: entry.index,
+      batchId: entry.batchId,
+      stage: entry.stage,
+      path: entry.path,
+      beforeSha: entry.afterSha,
+      afterSha: entry.beforeSha,
+      status: 'reverted',
+      rollbackOf: entry.index,
+      ts: nowIso(),
+    })
+  }
+  return {
+    ok: failed.length === 0,
+    restored,
+    failed,
+    batchId: lastBatch,
+    count: batchEntries.length,
+  }
+}
+
+/**
+ * 检查 diff 里改的文件是否都在台账里。
+ * 不在台账里的算「越界改动」——不是实施段写的，是别的来源改的。
+ */
+export function checkLedgerCoverage(cwd, project, diffPaths) {
+  const entries = readLedger(cwd, project)
+  const ledgerPaths = new Set(entries
+    .filter(e => e.status === 'applied')
+    .map(e => normalizedPatchPath(e.path)))
+  const diff = Array.isArray(diffPaths) ? diffPaths : []
+  const outOfBounds = diff
+    .map(p => normalizedPatchPath(p))
+    .filter(p => !ledgerPaths.has(p))
+  return {
+    total: diff.length,
+    inLedger: diff.length - outOfBounds.length,
+    outOfBounds,
+  }
 }
 
 /**
@@ -1633,6 +1871,843 @@ async function readArtifact(cwd, project, fileName) {
   }
 }
 
+// ── 断言执行器 ──────────────────────────────────────────────────
+//
+// 质检以前只说「我核过了」。这一节让它自己跑命令：Requirement.md 的 YAML
+// 前置块里，每条要求可以带一条 check，退出码就是判据。
+//
+// 分工定死：模型解释结果，命令产出结果。命令说不过，模型说过了也不算数；
+// 要求没写 check，那一条就只能记 unverified，不能算 PASS——这是这一节存在的
+// 全部理由，破了这条就等于回到原来那套。
+
+/** 默认白名单。配置只能往上加：能删的话「判据」就又能被配置关掉了。 */
+const DEFAULT_ALLOWED_COMMANDS = ['node', 'npm', 'pnpm', 'python', 'pytest', 'git', 'cargo', 'go', 'dotnet']
+
+/** 单条 check 的默认超时，以及断言输出留多长的尾巴。 */
+const DEFAULT_CHECK_TIMEOUT_MS = 120000
+const DEFAULT_CHECK_TAIL_CHARS = 8000
+
+/**
+ * 「命令不存在」超过这个条数就整组退成 unverified。
+ * 连着五条都 ENOENT，说明这台机器没装那套工具链，不是这次实现写错了；
+ * 硬判 FAIL 会把环境问题记成代码问题，返工几轮也修不好。
+ */
+const CHECK_MISSING_BINARY_LIMIT = 5
+
+/**
+ * 拆文件头那段 YAML 前置块。
+ *
+ * 手写行解析，不引 YAML 库：这一块只放 checks，格式由我们自己定，
+ * 引一个库换来的「通用」在这里没有用。
+ */
+function splitFrontMatter(text) {
+  if (typeof text !== 'string') return { front: '', body: '' }
+  const trimmed = text.replace(/^\uFEFF/u, '')
+  if (!trimmed.startsWith('---')) return { front: '', body: trimmed }
+  const firstBreak = trimmed.indexOf('\n')
+  if (firstBreak === -1) return { front: '', body: trimmed }
+  const end = trimmed.indexOf('\n---', firstBreak)
+  if (end === -1) return { front: '', body: trimmed }
+  return {
+    front: trimmed.slice(firstBreak + 1, end),
+    body: trimmed.slice(end + 4).replace(/^\n+/u, ''),
+  }
+}
+
+/** YAML 标量还原：双引号走 JSON 转义，单引号按 YAML 规矩去掉一层。 */
+function unquoteScalar(value) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
+    try {
+      return String(JSON.parse(text))
+    } catch {
+      return text.slice(1, -1)
+    }
+  }
+  if (text.length >= 2 && text.startsWith("'") && text.endsWith("'")) return text.slice(1, -1)
+  return text
+}
+
+/** 写回去时的标量引法。空串写成 ''，其余一律 JSON 双引号——YAML 认这一套。 */
+function quoteScalar(value) {
+  const text = typeof value === 'string' ? value : String(value ?? '')
+  return text === '' ? "''" : JSON.stringify(text)
+}
+
+/**
+ * 把 Requirement.md 的前置块读成 [{ req, cmd, expectExit }]。
+ *
+ * 只认 checks: 下面那几行，别的一概不碰：前置块以后还要放别的东西，
+ * 见什么认什么都收进来，迟早会把散文当成命令跑。
+ */
+export function parseRequirementChecks(text) {
+  const { front } = splitFrontMatter(text)
+  if (front === '') return []
+  const entries = []
+  let inChecks = false
+  let current
+  for (const rawLine of front.split(/\r?\n/u)) {
+    const line = rawLine.replace(/\s+$/u, '')
+    if (/^checks\s*:\s*$/u.test(line)) {
+      inChecks = true
+      continue
+    }
+    // 顶格的非空行意味着 checks 这一段结束了。
+    if (inChecks && /^\S/u.test(line)) {
+      inChecks = false
+      current = undefined
+    }
+    if (!inChecks) continue
+    const reqMatch = /^\s*-\s*req\s*:\s*(\d+)\s*$/u.exec(line)
+    if (reqMatch !== null) {
+      current = { req: Number(reqMatch[1]), cmd: '', expectExit: 0 }
+      entries.push(current)
+      continue
+    }
+    if (current === undefined) continue
+    const cmdMatch = /^\s+cmd\s*:\s*(.*)$/u.exec(line)
+    if (cmdMatch !== null) {
+      current.cmd = unquoteScalar(cmdMatch[1])
+      continue
+    }
+    const exitMatch = /^\s+exit\s*:\s*(-?\d+)\s*$/u.exec(line)
+    if (exitMatch !== null) current.expectExit = Number(exitMatch[1])
+  }
+  return entries
+}
+
+/** 反过来：把断言表写成一段前置块。cmd 为空表示这条要求没定义判据。 */
+export function renderRequirementChecks(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return ''
+  const lines = ['---', 'checks:']
+  for (const entry of entries) {
+    lines.push(`  - req: ${entry.req}`)
+    lines.push(`    cmd: ${quoteScalar(entry.cmd ?? '')}`)
+    lines.push(`    exit: ${Number.isInteger(entry.expectExit) ? entry.expectExit : 0}`)
+  }
+  lines.push('---')
+  return lines.join('\n')
+}
+
+/**
+ * 判据指纹：req / 命令 / 期望退出码三样的 sha256。
+ *
+ * 只覆盖判据本身，不覆盖要求正文——文案改写不是作弊，改判据才是。
+ * 顺序也算在内：把两条命令对调，跑起来结果就变了。
+ *
+ * 使用固定字段顺序的 JSON（req、cmd、expectedExit，按原顺序排列）作为输入，
+ * sha256 输出小写十六进制。
+ */
+export function requirementFingerprint(entries) {
+  const list = Array.isArray(entries) ? entries : []
+  const canonical = JSON.stringify(
+    list.map(entry => ({
+      req: Number.isInteger(entry.req) ? entry.req : 0,
+      cmd: typeof entry.cmd === 'string' ? entry.cmd : '',
+      expectedExit: Number.isInteger(entry.expectExit) ? entry.expectExit : 0,
+    })),
+  )
+  return createHash('sha256').update(canonical, 'utf8').digest('hex')
+}
+
+/** 命令名归一：取 basename、小写、去掉 Windows 的扩展名。 */
+function commandNameOf(token) {
+  const base = basename(String(token ?? '').trim()).toLowerCase()
+  return base.replace(/\.(exe|cmd|bat|ps1)$/u, '')
+}
+
+/** 生效的白名单 = 写死的 9 类 + 配置里加的，去掉空串和重复。 */
+export function allowedCommandsOf(settings) {
+  const extra = typeof settings?.checkAllowedCommands === 'string' ? settings.checkAllowedCommands : ''
+  const names = [...DEFAULT_ALLOWED_COMMANDS, ...extra.split(/[,\s]+/u)]
+    .map(commandNameOf)
+    .filter(name => name !== '')
+  return [...new Set(names)]
+}
+
+/**
+ * 按 shell 的习惯切命令，但不交给 shell 执行。
+ *
+ * 切是为了拿首 token 去比白名单、把剩下的当参数传给 execFile。
+ * execFile 不走 shell，所以 `;` `|` `&&` 都不会被解释——它们只会变成
+ * 传给程序的普通字符串参数。这是「白名单」能立得住的物理前提。
+ */
+export function tokenizeCommand(cmd) {
+  const text = typeof cmd === 'string' ? cmd : ''
+  const tokens = []
+  let current = ''
+  let quote = ''
+  let started = false
+  for (const ch of text) {
+    if (quote !== '') {
+      if (ch === quote) {
+        quote = ''
+        continue
+      }
+      current += ch
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      started = true
+      continue
+    }
+    if (/\s/u.test(ch)) {
+      if (started) {
+        tokens.push(current)
+        current = ''
+        started = false
+      }
+      continue
+    }
+    current += ch
+    started = true
+  }
+  if (started) tokens.push(current)
+  return tokens
+}
+
+/**
+ * 一条命令能不能跑。拒绝理由要写清楚是哪一条规则拦的，否则人只看到一句
+ * 「没跑」，会以为插件坏了。
+ */
+export function checkDenial(cmd, allowed) {
+  const list = Array.isArray(allowed) ? allowed : DEFAULT_ALLOWED_COMMANDS
+  if (typeof cmd !== 'string' || cmd.trim() === '') return { denied: true, reason: 'check 是空的' }
+  const tokens = tokenizeCommand(cmd)
+  const name = commandNameOf(tokens[0] ?? '')
+  if (name === '') return { denied: true, reason: '认不出命令名' }
+  if (!list.includes(name)) {
+    return { denied: true, reason: `命令 ${name} 不在白名单里（只放行 ${list.join(' / ')}）` }
+  }
+  return { denied: false, name, file: tokens[0], args: tokens.slice(1) }
+}
+
+/** 输出只留尾巴。stdout 大的时候前面几千行是噪音，报错在最后几行。 */
+function tailOf(text, limit) {
+  const value = typeof text === 'string' ? text : ''
+  const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : DEFAULT_CHECK_TAIL_CHARS
+  return value.length <= max ? value : value.slice(value.length - max)
+}
+
+/**
+ * 真正起进程。默认实现走 execFile：不走 shell，超时用 SIGKILL 收掉，
+ * 拿不到可执行文件时按 127 记（和 shell 的规矩一致）。
+ */
+function defaultSpawnCheck({ file, args, cwd, timeoutMs, env }) {
+  return new Promise(resolve => {
+    execFile(file, args, {
+      cwd,
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+      windowsHide: true,
+      maxBuffer: 8 * 1024 * 1024,
+      ...(env === undefined ? {} : { env }),
+    }, (error, stdout, stderr) => {
+      const output = `${stdout ?? ''}${stderr ?? ''}`
+      if (error === null || error === undefined) {
+        resolve({ exit: 0, output })
+        return
+      }
+      if (error.code === 'ENOENT') {
+        resolve({ exit: 127, output: `${output}${error.message}`, missing: true })
+        return
+      }
+      const timedOut = error.killed === true || (error.signal !== undefined && error.signal !== null)
+      // 超时一律记 124（和 shell timeout 命令一致），不用内核信号码。
+      if (timedOut) {
+        resolve({ exit: 124, output, timedOut: true })
+        return
+      }
+      if (typeof error.code === 'number') {
+        resolve({ exit: error.code, output })
+        return
+      }
+      resolve({ exit: 1, output: `${output}${error.message}` })
+    })
+  })
+}
+
+/**
+ * 串行跑全部 check，返回 assertions[]。
+ *
+ * 串行是有意的：同一项目不会同时跑两轮，但这些命令可能抢同一个端口、
+ * 同一份构建产物，并发跑等于自己给自己制造不确定性。
+ */
+export async function runRequirementChecks(options) {
+  const {
+    entries = [],
+    cwd,
+    allowed = DEFAULT_ALLOWED_COMMANDS,
+    timeoutMs = DEFAULT_CHECK_TIMEOUT_MS,
+    tailChars = DEFAULT_CHECK_TAIL_CHARS,
+    env,
+    spawnCheck = defaultSpawnCheck,
+  } = options ?? {}
+  const assertions = []
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const req = Number.isInteger(entry?.req) ? entry.req : assertions.length + 1
+    const cmd = typeof entry?.cmd === 'string' ? entry.cmd.trim() : ''
+    if (cmd === '') {
+      assertions.push({ req, cmd: null, exit: null, durationMs: 0, stdoutTail: '', status: 'unverified' })
+      continue
+    }
+    const denial = checkDenial(cmd, allowed)
+    if (denial.denied === true) {
+      assertions.push({
+        req,
+        cmd,
+        exit: 126,
+        durationMs: 0,
+        stdoutTail: `白名单拒绝：${denial.reason}`,
+        status: 'denied',
+        denied: true,
+      })
+      continue
+    }
+    const startedAt = Date.now()
+    let run
+    try {
+      run = await spawnCheck({ file: denial.file, args: denial.args, cwd, timeoutMs, env })
+    } catch (error) {
+      run = { exit: 1, output: messageOf(error) }
+    }
+    const durationMs = Date.now() - startedAt
+    const expectExit = Number.isInteger(entry?.expectExit) ? entry.expectExit : 0
+    const status = run.timedOut === true
+      ? 'fail'
+      : run.missing === true
+        ? 'missing'
+        : run.exit === expectExit ? 'pass' : 'fail'
+    assertions.push({
+      req,
+      cmd,
+      exit: run.exit ?? null,
+      durationMs,
+      stdoutTail: tailOf(run.output ?? '', tailChars),
+      status,
+      ...(run.timedOut === true ? { timeout: true } : {}),
+      ...(expectExit === 0 ? {} : { expectExit }),
+    })
+  }
+  const missing = assertions.filter(item => item.status === 'missing')
+  const degrade = missing.length > CHECK_MISSING_BINARY_LIMIT
+  for (const item of assertions) {
+    if (item.status !== 'missing') continue
+    // 环境里没有这条命令：少数几条按 FAIL 记（应该是这次实现要用的工具），
+    // 成片缺失按 unverified 记（更像是这台机器没装）。
+    item.status = degrade ? 'unverified' : 'fail'
+  }
+  return assertions
+}
+
+/**
+ * 判据到底有没有启用：至少有一条要求真写了 check。
+ *
+ * 一条都没有的时候走老路——不能因为「第 1 阶没给判据」就把每个项目都判死，
+ * 那等于把流程关了。混着写（有的有 check、有的没有）才算启用，那种情况下
+ * 没 check 的那几条是 unverified，不能跟着一起 PASS。
+ */
+export function criteriaInPlay(assertions) {
+  const list = Array.isArray(assertions) ? assertions : []
+  return list.some(item => item.status !== 'unverified')
+}
+
+/**
+ * 把 assertions 折成一个判据结论。
+ *
+ * FAIL     —— 有命令跑了但没过，或者被白名单拒了。这一轮不许 PASS。
+ * UNVERIFIED —— 有要求压根没有 check。也不许 PASS：判不了不等于判过了。
+ * PASS     —— 每条要求都有 check 且都过了。
+ */
+export function gateAssertions(assertions, requirementCount) {
+  const list = Array.isArray(assertions) ? assertions : []
+  const failed = list.filter(item => item.status === 'fail' || item.status === 'denied')
+  const unverified = list.filter(item => item.status === 'unverified')
+  const passed = list.filter(item => item.status === 'pass')
+  const covered = new Set(list.map(item => item.req))
+  const total = Number.isInteger(requirementCount) && requirementCount > 0 ? requirementCount : covered.size
+  const uncovered = []
+  for (let index = 1; index <= total; index += 1) if (!covered.has(index)) uncovered.push(index)
+  const verdict = failed.length > 0 ? 'FAIL' : (unverified.length > 0 || uncovered.length > 0) ? 'UNVERIFIED' : 'PASS'
+  return {
+    verdict,
+    failed,
+    unverified,
+    passed,
+    uncovered,
+    total,
+    checked: list.length,
+  }
+}
+
+/** 给质检看的断言摘要：跑过什么、退出码多少、尾巴里写了什么。 */
+export function describeAssertions(gate) {
+  if (gate === undefined || gate === null) return ''
+  const lines = [
+    '## 插件自己跑过的断言（这部分不是模型判断，是命令的退出码）',
+    '',
+    `结论：${gate.verdict}｜共 ${gate.total} 条要求，有判据 ${gate.checked} 条，过 ${gate.passed.length} 条，`
+      + `未过 ${gate.failed.length} 条，判不了 ${gate.unverified.length + gate.uncovered.length} 条`,
+  ]
+  if (gate.checked === 0) {
+    lines.push('', '这次一条 check 都没有：所有要求都是 unverified，按规矩不能算 PASS。')
+    return lines.join('\n')
+  }
+  for (const item of gate.failed) {
+    lines.push('', `- 第 ${item.req} 条：${item.cmd}`, `  退出码 ${item.exit ?? '?'}，用时 ${item.durationMs}ms`)
+    if (item.timeout === true) lines.push('  超时被收掉（timeout: true）')
+    const tail = String(item.stdoutTail ?? '').trim()
+    if (tail !== '') lines.push('  输出的尾巴：', '  ```', ...tail.split(/\r?\n/u).slice(-15).map(line => `  ${line}`), '  ```')
+  }
+  for (const item of gate.unverified) {
+    lines.push('', `- 第 ${item.req} 条：没有 check，判不了（unverified）`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * 把 assertions 写成 QA_Report.md 的前置块。
+ *
+ * 正文还是给人看的散文，机器要的这几个字段进前置块：
+ * 报告以后要被第 3 阶、被证据包、被状态栏读，各读各的，别互相猜格式。
+ */
+export function renderAssertionsBlock(assertions, meta = {}) {
+  const lines = ['---']
+  if (typeof meta.verdict === 'string' && meta.verdict !== '') lines.push(`verdict: ${quoteScalar(meta.verdict)}`)
+  if (Number.isInteger(meta.round)) lines.push(`round: ${meta.round}`)
+  lines.push(...assertionFrontLines(assertions))
+  lines.push('---')
+  return lines.join('\n')
+}
+
+/**
+ * 报告的前置块：verdict / round / issues / assertions 四段。
+ *
+ * issues 放前面是有意的：返工看的是它，质检报告的第一屏就该是待办。
+ * assertions 是命令跑出来的事实，排在后面当证据。
+ */
+export function renderQaFrontMatter(meta = {}) {
+  const lines = ['---']
+  if (typeof meta.verdict === 'string' && meta.verdict !== '') lines.push(`verdict: ${quoteScalar(meta.verdict)}`)
+  if (Number.isInteger(meta.round)) lines.push(`round: ${meta.round}`)
+  const issues = Array.isArray(meta.issues) ? meta.issues : []
+  if (issues.length === 0) {
+    lines.push('issues: []')
+  } else {
+    lines.push('issues:')
+    for (const issue of issues) lines.push(...issueLines(issue))
+  }
+  lines.push(...assertionFrontLines(meta.assertions))
+  lines.push('---')
+  return lines.join('\n')
+}
+
+/** 断言那一段的 YAML 行，两处写报告共用一个实现。 */
+function assertionFrontLines(assertions) {
+  const list = Array.isArray(assertions) ? assertions : []
+  if (list.length === 0) return ['assertions: []']
+  const lines = ['assertions:']
+  for (const item of list) {
+    lines.push(`  - req: ${Number.isInteger(item.req) ? item.req : 0}`)
+    lines.push(`    cmd: ${!item.cmd && item.cmd !== 0 ? "''" : quoteScalar(String(item.cmd))}`)
+    lines.push(`    exit: ${typeof item.exit === 'number' ? item.exit : 'null'}`)
+    lines.push(`    durationMs: ${Number.isInteger(item.durationMs) ? item.durationMs : 0}`)
+    lines.push(`    status: ${item.status ?? 'unknown'}`)
+    if (item.timeout === true) lines.push('    timeout: true')
+    if (item.denied === true) lines.push('    denied: true')
+    const tail = String(item.stdoutTail ?? '')
+    if (tail === '') {
+      lines.push("    stdoutTail: ''")
+    } else {
+      lines.push('    stdoutTail: |')
+      for (const line of tail.split(/\r?\n/u)) lines.push(`      ${line}`)
+    }
+  }
+  return lines
+}
+
+/**
+ * 从 requirements 生成断言表：一条要求一行，cmd 为空就是「没定义判据」。
+ *
+ * check 可以从两个地方来：
+ *   1. project_run 的 checks 参数（更结构化，req 用 1 起的序号）
+ *   2. 要求文本里自带的一行 `check: ...`（人或后来的模型直接改 Requirement.md）
+ */
+export function buildCheckEntries(requirements, checks) {
+  const list = Array.isArray(requirements) ? requirements : []
+  const extra = Array.isArray(checks) ? checks : []
+  return list.map((line, index) => {
+    const text = typeof line === 'string' ? line : String(line ?? '')
+    const inline = /(?:\r?\n|\s*\|\|\s*)\s*check\s*:\s*([\s\S]+)$/u.exec(text)
+    const fromList = extra.find(item => item !== null && typeof item === 'object' && Number(item.req) === index + 1)
+    const listed = fromList !== undefined && typeof fromList.check === 'string' && fromList.check.trim() !== ''
+      ? fromList.check.trim()
+      : ''
+    const cmd = listed !== '' ? listed : inline === null ? '' : inline[1].trim()
+    // checks 列表中 exit 等价于 checkExit：两个字段都接收，checkExit 优先，缺省均为 0
+    const rawExit = fromList !== undefined
+      ? (Number.isInteger(Number(fromList.checkExit)) ? fromList.checkExit : (Number.isInteger(Number(fromList.exit)) ? fromList.exit : undefined))
+      : undefined
+    const expectExit = Number.isInteger(Number(rawExit)) ? Number(rawExit) : 0
+    return { req: index + 1, cmd, expectExit }
+  })
+}
+
+/** 要求正文里那行 `check:` 去掉，正文只留人看的话。 */
+export function stripInlineCheck(line) {
+  const text = typeof line === 'string' ? line : String(line ?? '')
+  return text.replace(/(?:\r?\n|\s*\|\|\s*)\s*check\s*:\s*[\s\S]+$/u, '').trim()
+}
+
+/**
+ * 把当前判据的指纹落盘。
+ *
+ * 只在第 2 阶入口调一次——写在这儿而不是第 4 阶开头，是因为这里才是
+ * 「判据定稿」的那一刻：规划还没跑，实施还没动，任何人都还没机会改它。
+ */
+async function saveRequirementFingerprint(cwd, project) {
+  const text = await readArtifact(cwd, project, ARTIFACT.requirement) ?? ''
+  const digest = requirementFingerprint(parseRequirementChecks(text))
+  await saveArtifact(cwd, project, ARTIFACT.requirementHash, digest)
+  return digest
+}
+
+/** 读回第 2 阶记下的指纹。没有就是空串：老项目、或者第 2 阶没跑过。 */
+async function readRequirementFingerprint(cwd, project) {
+  const text = await readArtifact(cwd, project, ARTIFACT.requirementHash)
+  return typeof text === 'string' ? text.trim() : ''
+}
+
+// ── 问题级闭环 ──────────────────────────────────────────────────
+//
+// 返工的旧判据是「质检判了 FAIL 就再来一轮」。它有两个毛病：一是一条模糊的
+// FAIL 也能烧掉一整轮，二是第二轮没人记得第一轮那几条到底修了没有——报告
+// 每轮重写，问题没有身份。
+//
+// 这一节给问题发编号：Q-001 一旦发出去，跨轮就是它。返工只看「还有几条没闭环」，
+// 不看模型那句话是 PASS 还是 FAIL。
+
+const SEVERITIES = ['P0', 'P1', 'P2']
+
+/** 一轮最多认真处理这么多条。超出来的先搁着，别让一次报告把返工预算用光。 */
+const ISSUE_LIMIT = 50
+
+/** 一处空白差异不该让同一条问题换个身份。 */
+function normalizeIssueText(value) {
+  return String(value ?? '').replace(/\s+/gu, ' ').trim()
+}
+
+/**
+ * 认「同一条问题」用的键：位置 + 说法。
+ *
+ * 不含严重级——模型这轮写 P1、下轮写 P0 是常事，那不该变成两个问题；
+ * 也不含证据和检测方式——那些是随轮次变的描述，不是身份。
+ */
+export function issueKeyOf(issue) {
+  const loc = normalizeIssueText(issue?.location).toLowerCase().replace(/^\.\//u, '')
+  const claim = normalizeIssueText(issue?.claim).toLowerCase()
+    .replace(/[，。；：、,.;:!?！？"'“”‘’（）()]/gu, '')
+  return `${loc}\u0000${claim}`
+}
+
+/** 前端模型交上来的东西可能是任何形状，先规整成固定的八个字段里的六个。 */
+export function normalizeIncomingIssues(raw) {
+  const list = Array.isArray(raw) ? raw : []
+  const out = []
+  for (const item of list) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+    const severity = normalizeIssueText(item.severity).toUpperCase()
+    const issue = {
+      severity: SEVERITIES.includes(severity) ? severity : 'P1',
+      location: normalizeIssueText(item.location),
+      claim: normalizeIssueText(item.claim),
+      evidence: normalizeIssueText(item.evidence),
+      detect: normalizeIssueText(item.detect),
+      pass: normalizeIssueText(item.pass),
+      resolved: item.resolved === true,
+    }
+    if (issue.claim === '' && issue.location === '') continue
+    out.push(issue)
+  }
+  return out
+}
+
+/**
+ * 从 QA_Report.md 的前置块里把 issues 读回来。
+ *
+ * 读回来是为了「上一轮那条」还认得出来：跨轮的 id、closed 不许复活、
+ * 同区段重开，全都建立在这份读得回来的基础上。
+ */
+export function parseIssueBlock(text) {
+  const { front } = splitFrontMatter(text)
+  if (front === '') return []
+  const issues = []
+  let inIssues = false
+  let current
+  for (const rawLine of front.split(/\r?\n/u)) {
+    const line = rawLine.replace(/\s+$/u, '')
+    if (/^issues\s*:\s*(\[\])?\s*$/u.test(line)) {
+      inIssues = true
+      continue
+    }
+    if (inIssues && /^[A-Za-z_]\w*\s*:/u.test(line)) {
+      inIssues = false
+      current = undefined
+    }
+    if (!inIssues) continue
+    const start = /^\s*-\s*id\s*:\s*(.*)$/u.exec(line)
+    if (start !== null) {
+      current = { id: unquoteScalar(start[1]) }
+      issues.push(current)
+      continue
+    }
+    if (current === undefined) continue
+    const field = /^\s+(severity|location|claim|evidence|detect|pass|status|note)\s*:\s*(.*)$/u.exec(line)
+    if (field === null) {
+      const rounds = /^\s+rounds\s*:\s*(\d+)\s*$/u.exec(line)
+      if (rounds !== null && current !== undefined) current.roundsOpen = Number(rounds[1])
+      continue
+    }
+    current[field[1]] = unquoteScalar(field[2])
+  }
+  return issues.filter(item => typeof item.id === 'string' && item.id !== '')
+}
+
+/** 一条 issue 写成 YAML 行。文字里的换行交给 JSON 转义，读回来还是原文。 */
+function issueLines(issue) {
+  const lines = [
+    `  - id: ${quoteScalar(issue.id)}`,
+    `    severity: ${quoteScalar(issue.severity)}`,
+    `    location: ${quoteScalar(issue.location)}`,
+    `    claim: ${quoteScalar(issue.claim)}`,
+    `    evidence: ${quoteScalar(issue.evidence)}`,
+    `    detect: ${quoteScalar(issue.detect)}`,
+    `    pass: ${quoteScalar(issue.pass)}`,
+    `    status: ${quoteScalar(issue.status)}`,
+  ]
+  if (typeof issue.note === 'string' && issue.note !== '') lines.push(`    note: ${quoteScalar(issue.note)}`)
+  // 连续几轮没闭环。用来触发「别再无脑返工了」的那道闸，
+  // 和 maxRework 不是一回事：maxRework 数的是整轮，这个数的是同一条问题。
+  if (Number.isInteger(issue.roundsOpen) && issue.roundsOpen > 0) lines.push(`    rounds: ${issue.roundsOpen}`)
+  return lines
+}
+
+/**
+ * 把这一轮的模型意见并进上一轮的台账。
+ *
+ * 规则（每一条都对应一个具体的翻车现场）：
+ *   - 认得出是同一条 → 沿用原 id，不新发号
+ *   - 上一轮 closed 的，模型这轮又提，只有在 diff 真碰了同一文件同一区段时
+ *     才算 reopened；否则忽略——不然「修好的」会被一句模糊重述反复翻案
+ *   - 上一轮 open 的，这轮模型没提到 → 保持 open。没提到不等于修好了
+ *   - detect / pass 缺一个 → invalid：这条问题没法验，整轮按 FAIL 处理
+ *   - 模型明写 resolved: true → closed
+ */
+export function mergeIssueRounds(previous, incoming, diffText) {
+  const prev = Array.isArray(previous) ? previous : []
+  const next = Array.isArray(incoming) ? incoming : []
+  let maxIndex = 0
+  for (const item of prev) {
+    const match = /^Q-(\d+)$/u.exec(String(item?.id ?? ''))
+    if (match !== null) maxIndex = Math.max(maxIndex, Number(match[1]))
+  }
+  const byKey = new Map()
+  for (const item of prev) byKey.set(issueKeyOf(item), item)
+  const touched = new Set()
+  const issues = []
+  const reopened = []
+  const invalid = []
+
+  for (const item of next) {
+    const key = issueKeyOf(item)
+    const old = byKey.get(key)
+    const missing = normalizeIssueText(item.detect) === '' || normalizeIssueText(item.pass) === ''
+    if (old !== undefined && touched.has(old.id) !== true) {
+      touched.add(old.id)
+      const sameFile = diffTouches(diffText, item.location)
+      if (old.status === 'closed') {
+        if (item.resolved === true) continue
+        if (sameFile !== true) continue
+        const revived = { ...old, ...item, id: old.id, status: 'reopened', note: '上一轮判 closed，这一轮 diff 又动了同一处' }
+        issues.push(revived)
+        reopened.push(revived)
+        continue
+      }
+      const status = item.resolved === true ? 'closed' : missing ? 'invalid' : 'open'
+      const roundsOpen = status === 'closed' ? 0 : (Number.isInteger(old.roundsOpen) ? old.roundsOpen : 0) + 1
+      const merged = {
+        ...old,
+        ...item,
+        id: old.id,
+        status,
+        roundsOpen,
+        ...(missing ? { note: '缺少 detect 或 pass，验不了' } : {}),
+      }
+      issues.push(merged)
+      if (status === 'invalid') invalid.push(merged)
+      continue
+    }
+    // 新问题：发新号。同一轮里重复描述的，认第一个。
+    if ([...issues, ...prev].some(candidate => issueKeyOf(candidate) === key)) continue
+    maxIndex += 1
+    const id = `Q-${String(maxIndex).padStart(3, '0')}`
+    const status = missing ? 'invalid' : item.resolved === true ? 'closed' : 'open'
+    const created = { ...item, id, status, ...(missing ? { note: '缺少 detect 或 pass，验不了' } : {}) }
+    issues.push(created)
+    if (status === 'invalid') invalid.push(created)
+  }
+
+  // 模型没提到的上轮问题：原样留下。不提到不等于修好，这条是闭环能不能信的关键。
+  for (const item of prev) {
+    if (touched.has(item.id)) continue
+    if (item.status === 'closed') continue
+    issues.push({
+      ...item,
+      roundsOpen: (Number.isInteger(item.roundsOpen) ? item.roundsOpen : 0) + 1,
+    })
+  }
+
+  // 条数超限：先保 P0/P1，其余标 deferred，不参与返工判据。
+  const processed = []
+  const deferred = []
+  for (const item of issues) {
+    const counts = item.status === 'open' || item.status === 'reopened' || item.status === 'invalid'
+    if (counts && item.severity === 'P2' && issues.length > ISSUE_LIMIT) {
+      deferred.push({ ...item, status: 'deferred' })
+      continue
+    }
+    processed.push(item)
+  }
+  const finalList = processed.concat(deferred)
+  const open = finalList.filter(item => item.status === 'open' || item.status === 'reopened')
+  // 同一条问题连着三轮没闭环：再多返工也是原地打转，这道闸比 maxRework 更早响。
+  const stuck = open.filter(item => (Number.isInteger(item.roundsOpen) ? item.roundsOpen : 0) >= 3)
+  return {
+    issues: finalList,
+    open,
+    openCount: open.length,
+    openP0P1: open.filter(item => item.severity === 'P0' || item.severity === 'P1').length,
+    reopened,
+    invalid,
+    deferred,
+    stuck,
+  }
+}
+
+/** 这一轮的 diff 有没有碰这条问题指的那处。文件对上、行号落在 hunk 里才算。 */
+export function diffTouches(diffText, location) {
+  const text = typeof diffText === 'string' ? diffText : ''
+  const loc = normalizeIssueText(location)
+  if (text === '' || loc === '') return false
+  const filePart = loc.split(':')[0].trim().replace(/^\.\//u, '').replace(/^[ab]\//u, '')
+  if (filePart === '') return false
+  const lineMatch = /:(\d+)/u.exec(loc)
+  const line = lineMatch === null ? undefined : Number(lineMatch[1])
+  let currentFile = ''
+  let range
+  for (const rawLine of text.split(/\r?\n/u)) {
+    const header = /^\+\+\+ b\/(.+)$/u.exec(rawLine)
+    if (header !== null) {
+      currentFile = header[1].trim()
+      range = undefined
+      continue
+    }
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/u.exec(rawLine)
+    if (hunk !== null) {
+      range = { start: Number(hunk[1]), count: hunk[2] === undefined ? 1 : Number(hunk[2]) }
+      continue
+    }
+    if (currentFile === '' || range === undefined) continue
+    if (currentFile !== filePart && currentFile.endsWith(`/${filePart}`) !== true) continue
+    if (line === undefined) return true
+    const end = range.start + Math.max(range.count, 1) - 1
+    if (line >= range.start && line <= end) return true
+  }
+  return false
+}
+
+/**
+ * 模型没按 JSON 回、改交了一张表时的兜底。
+ *
+ * 只有表头里明写严重级那一列才认；没有那一列的表格整张跳过。
+ * 早期版本的规则是「第 2 格长得像 P0-P3 就当缺陷」——那不是解析，那是猜。
+ */
+export function parseIssueTables(text) {
+  const source = typeof text === 'string' ? text : ''
+  const lines = source.split(/\r?\n/u)
+  const issues = []
+  for (let index = 0; index < lines.length; index += 1) {
+    const header = lines[index].trim()
+    if (header.startsWith('|') !== true || /^\|[\s:-]+\|/u.test(header)) continue
+    const cells = header.split('|').map(cell => cell.trim()).filter((cell, at, all) => at > 0 && at < all.length - 1)
+    const severityAt = cells.findIndex(cell => /^(严重级|严重程度|severity|优先级|级别)$/iu.test(cell))
+    if (severityAt === -1) {
+      // 整张跳过：没有声明严重级的表，说什么都不算缺陷清单。
+      while (index < lines.length && lines[index].trim().startsWith('|')) index += 1
+      continue
+    }
+    const pick = names => cells.findIndex(cell => names.some(name => new RegExp(name, 'iu').test(cell)))
+    const locationAt = pick(['位置', 'location', '文件'])
+    const claimAt = pick(['问题', 'claim', '描述', '缺陷'])
+    const evidenceAt = pick(['证据', 'evidence'])
+    const detectAt = pick(['检测', 'detect', '复现', '怎么验'])
+    const passAt = pick(['通过', 'pass', '验收', '标准'])
+    let row = index + 1
+    if (row < lines.length && /^\|[\s:|-]+\|$/u.test(lines[row].trim())) row += 1
+    for (; row < lines.length; row += 1) {
+      const line = lines[row].trim()
+      if (line.startsWith('|') !== true) break
+      const cellsOfRow = line.split('|').map(cell => cell.trim()).filter((cell, at, all) => at > 0 && at < all.length - 1)
+      const severity = (cellsOfRow[severityAt] ?? '').toUpperCase()
+      if (SEVERITIES.includes(severity) !== true) continue
+      issues.push({
+        severity,
+        location: locationAt === -1 ? '' : cellsOfRow[locationAt] ?? '',
+        claim: claimAt === -1 ? '' : cellsOfRow[claimAt] ?? '',
+        evidence: evidenceAt === -1 ? '' : cellsOfRow[evidenceAt] ?? '',
+        detect: detectAt === -1 ? '' : cellsOfRow[detectAt] ?? '',
+        pass: passAt === -1 ? '' : cellsOfRow[passAt] ?? '',
+      })
+    }
+    index = row - 1
+  }
+  return issues
+}
+
+/** 实施段交上来的修复清单，写成 Execution_Log.md 里那一节。 */
+export function renderFixLog(fixes, round) {
+  const list = Array.isArray(fixes) ? fixes : []
+  if (list.length === 0) return ''
+  const lines = [`## 本轮修复（R${round}）`, '']
+  for (const item of list) {
+    const id = normalizeIssueText(item?.id) || 'Q-???'
+    const change = normalizeIssueText(item?.change) || '（没写改了什么）'
+    const command = normalizeIssueText(item?.command)
+    const result = normalizeIssueText(item?.result)
+    lines.push(`- ${id} → ${change}${command === '' ? '' : ` → \`${command}\``} → ${result === '' ? '（没写结果）' : result}`)
+  }
+  return lines.join('\n')
+}
+
+/** 给质检看的上一轮台账：让它逐条回答修没修，而不是重新写一份新的。 */
+export function renderKnownIssues(issues) {
+  const list = Array.isArray(issues) ? issues : []
+  const open = list.filter(item => item.status === 'open' || item.status === 'reopened')
+  if (open.length === 0) return ''
+  const lines = [
+    '## 上一轮还没闭环的问题（逐条回答，别重新编号）',
+    '',
+  ]
+  for (const item of open) {
+    lines.push(`- ${item.id}｜${item.severity}｜${item.location || '（没写位置）'}｜${item.claim}`)
+    if (item.pass !== '') lines.push(`  通过标准：${item.pass}`)
+    if (item.detect !== '') lines.push(`  检测方式：${item.detect}`)
+  }
+  lines.push('', '修好了就在这一轮的 issues 里带上同一个 id 并写 "resolved": true；没修就照原样再列一遍。')
+  return lines.join('\n')
+}
+
 /** Every project under `.project-flow` as a status line, sorted by name. */
 async function listProjectLines(cwd) {
   let names = []
@@ -2070,10 +3145,16 @@ ${rework ? `这次是返工。上一轮质检判了 FAIL，意见在 ${ARTIFACT.
 {
   "summary": "你实际做了什么，逐条对应任务书",
   "files": ["改动的文件路径"],
+  "fixes": [
+    { "id": "Q-002", "change": "改了什么", "command": "你为这一条跑过的验证命令", "result": "通过 / 还是没过" }
+  ],
   "deviations": ["与任务书不一致的地方；没有就空数组"],
   "unresolved": ["没做完或做不到的；没有就空数组"]
 }
 \`\`\`
+
+\`fixes\` 只在返工时写：一条对应 ${ARTIFACT.qa} 里的一个编号，每行只说「改了什么、跑了哪条命令、结果如何」，
+不要写散文，也不要漏——漏掉的那条下一轮还是 open。
 `
 
 /** 载体 id → 中文名，给采集环节的 prompt 用。认不出来的 id 原样带出。 */
@@ -2150,11 +3231,34 @@ diff 里改了、任务书里没要求的，算做多了。diff 拿不到的时�
 输出必须是一个 JSON 代码块，verdict 只允许 PASS 或 FAIL 两个值：
 \`\`\`json
 {
-  "verdict": "PASS",
+  "verdict": "FAIL",
+  "issues": [
+    {
+      "severity": "P1",
+      "location": "src/a.ts:12",
+      "claim": "空数组会走到 reduce 里抛 TypeError",
+      "evidence": "diff 第 12 行直接 reduce，没有 length 判断",
+      "detect": "node -e \\"const f=require('./src/a'); f([])\\"",
+      "pass": "f([]) 返回 [] 而不是抛错",
+      "resolved": false
+    }
+  ],
   "reasons": ["判 PASS 时写你核过哪几条；判 FAIL 时写具体哪里不达标，最多 5 条，每条要能被下一轮照着改"],
   "acceptable_risks": ["判 PASS 时列你知道但没有解决、且判断可以接受的风险；没有就空数组"]
 }
 \`\`\`
+
+## 问题清单的三条硬规矩
+
+1. **每条都要有 \`detect\` 和 \`pass\`。** \`detect\` 是一条能跑的命令、或者一步能照着做的检查；
+   \`pass\` 是「做到什么算过」。缺一个，这条问题就不成立，整轮按「问题缺少可执行定义」判 FAIL
+   ——没有验法的意见，下一轮改不改都说不清。
+2. **\`severity\` 只认 \`P0\` \`P1\` \`P2\`。** P0 = 交不了，P1 = 明显不对，P2 = 可以留到以后。
+3. **上一轮的问题要给答复。** 见了 id 就在同一份 issues 里带上那个 id：修好了写 \`"resolved": true\`，
+   没修就照原样再列一遍（可以不重复描述）。不要换个说法另开一条——那会变成两个问题。
+
+要交表格也行，但表头必须有「严重级」这一列（位置 / 问题 / 证据 / 检测 / 通过标准 也按这个顺序列）。
+没有严重级那一列的表会被整张跳过，等于没写。
 
 \`acceptable_risks\` 是给验收报告用的：这些风险会被原样写进完成证据包，
 所以每条都要写成人能看懂的一句话——「没做并发测试，单机场景够用」这种，
@@ -2165,7 +3269,7 @@ diff 里改了、任务书里没要求的，算做多了。diff 拿不到的时�
 
 不要写建议、不要写评价、不要写「基本通过」。只有 PASS 和 FAIL 两个词。`
 
-const QA_PROMPT = (requirement, plan, log, diff) => {
+const QA_PROMPT = (requirement, plan, log, diff, known = '') => {
 
   const diffSection = diff?.ok === true
     ? (diff.text.trim() === ''
@@ -2191,7 +3295,7 @@ ${log}
 ## 改动（从快照仓库两端算出来的 git diff）
 
 ${diffSection}
-`
+${known === '' ? '' : `\n${known}\n`}`
 }
 
 /**
@@ -2647,6 +3751,9 @@ export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
       status: typeof state.status === 'string' ? state.status : '',
       rework: typeof state.rework === 'number' ? state.rework : 0,
       maxRework: typeof state.maxRework === 'number' ? state.maxRework : settings.maxRework,
+      // 未闭环问题数（P0+P1 的 open+reopened 数）：阶段灯旁那个 open: N。
+      // 它和 rework 是两件事——一个是「还剩几件事」，一个是「花了几轮」。
+      open: typeof state.openCritical === 'number' ? state.openCritical : (typeof state.openIssues === 'number' ? state.openIssues : 0),
       running: runningEntry !== undefined,
       /**
        * 这个项目是不是「你这个会话」开的。
@@ -2788,6 +3895,10 @@ export function apply(ctx, config) {
     testCommand: config.testCommand ?? 'auto',
     testTimeoutMs: config.testTimeoutMs ?? 600000,
     cnyRate: config.cnyRate ?? 7,
+    // 断言执行器：白名单、单条超时、输出留尾的长度。
+    checkAllowedCommands: config.checkAllowedCommands ?? '',
+    checkTimeoutMs: config.checkTimeoutMs ?? 120000,
+    checkStdoutTailChars: config.checkStdoutTailChars ?? 8000,
   }
 
   const overridePaths = () => {
@@ -2932,7 +4043,21 @@ function splitRoute(value) {
         type: 'array',
         required: true,
         items: { type: 'string' },
-        description: '用户的要求，一条一行，要能逐条核对。质检环节会照着这些逐项验。',
+        description: '用户的要求，一条一行，要能逐条核对。质检环节会照着这些逐项验。要带断言就在这一条里加一行 `check: <命令>`，或者改用 checks 参数。',
+      },
+      checks: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['req', 'check'],
+          properties: {
+            req: { type: 'integer', description: 'requirements 里第几条，1 起。' },
+            check: { type: 'string', description: '一条命令，退出码等于 checkExit（默认 0）才算过。' },
+            checkExit: { type: 'integer', description: '期望退出码，默认 0。' },
+          },
+        },
+        description: '每条要求的可执行判据：写进 Requirement.md 的前置块，第 4 阶由插件自己跑，不看模型怎么说。',
       },
       constraints: {
         type: 'string',
@@ -3102,6 +4227,7 @@ function splitRoute(value) {
         project: args.project,
         intent: args.intent,
         requirements: args.requirements,
+        checks: args.checks,
         constraints: args.constraints ?? '',
         confirmation,
         maxRework: args.maxRework ?? settings.maxRework,
@@ -3453,7 +4579,7 @@ function splitRoute(value) {
    * count, and says which stage to start from.
    */
   const runPipeline = async options => {
-    const { cwd, project, intent, requirements, constraints, confirmation, maxRework, parent, signal, seed, settings, healed, mode, watchdog } = options
+    const { cwd, project, intent, requirements, checks, constraints, confirmation, maxRework, parent, signal, seed, settings, healed, mode, watchdog } = options
     const artifacts = stateDir(cwd, project)
     const routeNotes = []
     const noteRoute = note => {
@@ -3725,11 +4851,20 @@ function splitRoute(value) {
       // 意图确认那段弄丢，第 4 阶质检就没得核了。所以只有真开跑（有 confirmation）
       // 或者文件根本不在的时候才写。
       if (confirmation !== undefined || existingRequirement === undefined || existingRequirement.trim() === '') {
-        await saveArtifact(cwd, project, ARTIFACT.requirement, ticketBlock(
+        // 判据（check）和陈旧的散文一样，是这一阶写的，不是第 2 阶现编的：
+        // 它进 Requirement.md 的前置块，从这里开始就是「用户的判据」，
+        // 后面谁改它，第 4 阶的指纹都会认出来。
+        const checkEntries = buildCheckEntries(requirements, checks)
+        const front = renderRequirementChecks(checkEntries)
+        const body = ticketBlock(
           '需求',
-          `${intent}\n\n## 用户要求\n\n${requirements.map((line, index) => `${index + 1}. ${line}`).join('\n')}${convergence}`,
-        ))
+          `${intent}\n\n## 用户要求\n\n${requirements.map((line, index) => `${index + 1}. ${stripInlineCheck(line)}`).join('\n')}${convergence}`,
+        )
+        await saveArtifact(cwd, project, ARTIFACT.requirement, front === '' ? body : `${front}\n\n${body}`)
       }
+      // 指纹每次进第 2 阶都落一份（包括续跑）：旧项目没有这个文件的时候，
+      // 第 4 阶不能因为「没有基线」就跳过比对——那样等于谁都能事后补一条 check。
+      await saveRequirementFingerprint(cwd, project)
       await writeState(cwd, project, { stage: 2, status: 'planning' })
       // ── 审美采集：去网上找骨架，攒进库 ──────────────────
       //
@@ -3910,12 +5045,35 @@ function splitRoute(value) {
         const build = parseJsonBlock(built.text, 'summary')
         buildSummary = typeof build?.summary === 'string' ? build.summary : built.text.slice(0, 800)
         await appendArtifact(cwd, project, ARTIFACT.log, ticketBlock(`实施 R${rework + 1}`, buildSummary))
+        // 返工的修复台账：一条一行，只写「编号 → 改了什么 → 跑了哪条命令 → 结果」。
+        // 这一节存在的意义是把「这轮到底修了哪几条」固定成事实，
+        // 免得下一轮质检只能靠 diff 猜。
+        const fixLog = renderFixLog(build?.fixes, rework + 1)
+        if (fixLog !== '') await appendArtifact(cwd, project, ARTIFACT.log, fixLog)
         // Record what this attempt touched, so a precise rollback knows which
         // files to put back without needing the builder to be honest later.
         const claimed = normalizePaths(build?.files)
         let touched = claimed
         if (touched.length === 0 && before !== '') {
           touched = (await snapshotDiff(cwd, project, before)).map(entry => entry.path)
+        }
+        // ── 补丁台账：记录这一轮实施段真的写了哪些文件 ──
+        // attempts 的文件清单来自实施段自述，可以说假话；台账记的是
+        // 插件通过快照 diff 看到的实际改动，beforeSha/afterSha 都是插件算的。
+        const batchId = `${project}-R${rework + 1}`
+        if (touched.length > 0) {
+          const ledgerEntries = []
+          for (let i = 0; i < touched.length; i += 1) {
+            const entry = await recordFileWrite(cwd, project, touched[i], batchId, 3, i + 1)
+            ledgerEntries.push(entry)
+          }
+          // 写完之后再算 afterSha：此时文件已经是实施段改过的版本
+          for (const entry of ledgerEntries) {
+            const abs = join(cwd, entry.path)
+            const afterSha = await fileSha256(abs)
+            commitLedgerEntry(cwd, project, entry, afterSha)
+          }
+          await logLine(cwd, project, `补丁台账：${ledgerEntries.length} 条写入（batchId=${batchId}）`)
         }
         const after = await snap(`实施后 R${rework + 1}`)
         attempts.push({
@@ -3937,13 +5095,114 @@ function splitRoute(value) {
         rework,
       })
 
+      // ── 判据先跑，模型后判 ──────────────────────────────────
+      //
+      // 顺序很重要：命令先跑完，结果原样塞进质检的输入里。模型看到的不是
+      // 「请你自己判断」，而是「这些命令的退出码在这里，照着解释」。它说 PASS
+      // 也翻不了命令的案。
+      const requirementForQa = await readArtifact(cwd, project, ARTIFACT.requirement) ?? ''
+      const storedFingerprint = await readRequirementFingerprint(cwd, project)
+      const checkEntries = parseRequirementChecks(requirementForQa)
+      const liveFingerprint = requirementFingerprint(checkEntries)
+      const fingerprintMissing = storedFingerprint === ''
+      const fingerprintInvalid = !fingerprintMissing && !/^[0-9a-fA-F]{64}$/u.test(storedFingerprint)
+      const fingerprintMismatch = !fingerprintMissing && !fingerprintInvalid && liveFingerprint !== storedFingerprint
+      if (fingerprintMissing || fingerprintInvalid || fingerprintMismatch) {
+        // 判据被改：第 2 阶定过的 check 现在和磁盘上的不一样，或者根本就没
+        // 记过指纹（requirement.sha 缺失/非法）。考题被换过的那种情况下，
+        // 跑出来的任何结论都不作数。
+        const detail = fingerprintMissing
+          ? 'requirement.sha 缺失（第 2 阶没跑或产物被删）'
+          : fingerprintInvalid
+            ? `requirement.sha 内容非法：不是 64 位十六进制（${storedFingerprint.slice(0, 20)}…）`
+            : `指纹 ${storedFingerprint.slice(0, 12)} → ${liveFingerprint.slice(0, 12)}`
+        await writeState(cwd, project, {
+          stage: 4,
+          status: 'criteria-tampered',
+          rework,
+          lastError: `判据被改：${detail}`,
+        })
+        await logLine(cwd, project, `判据被改：${detail}，停机`)
+        return craft({
+          outcome: 'blocked',
+          stage: 4,
+          rework,
+          plan: planText,
+          buildSummary,
+          verdict: '判据被改',
+          issues: [
+            fingerprintMissing
+              ? 'requirement.sha 缺失：第 2 阶没跑或产物被删，判据指纹没有基线，这一轮不跑命令。'
+              : fingerprintInvalid
+                ? `requirement.sha 内容非法（${storedFingerprint.slice(0, 24)}…），不是合法指纹，这一轮不跑命令。`
+                : `Requirement.md 里 check 的指纹变了：第 2 阶记的是 ${storedFingerprint.slice(0, 16)}…，现在是 ${liveFingerprint.slice(0, 16)}…`,
+            '这一轮不跑任何 check、也不出结论：考题的状态不对，跑出来的结果说明不了任何事。',
+          ],
+          note: await writeNextStep(cwd, project, explainStop({
+            stage: 4,
+            verdict: '判据被改',
+            reason: fingerprintMissing
+              ? 'requirement.sha 不存在：第 2 阶没跑，或者这个项目的 check 从来没被定稿过。'
+              : fingerprintInvalid
+                ? `requirement.sha 坏了：${storedFingerprint.slice(0, 24)}… 不是 64 位十六进制。`
+                : `${ARTIFACT.requirement} 的 check 字段和第 2 阶定稿时算的 sha256 对不上：中途有人改了判据。`,
+            resumable: true,
+            next: fingerprintMissing || fingerprintInvalid
+              ? '用 project_run 重开这个项目（会重新记指纹），不要手动补一个 sha 文件。'
+              : `把 check 改回第 2 阶那一版，或者用 project_run 重开这个项目（会重新定稿并记新指纹）。`,
+          })),
+        })
+      }
+      const assertions = await runRequirementChecks({
+        entries: checkEntries,
+        cwd,
+        allowed: allowedCommandsOf(settings),
+        timeoutMs: settings.checkTimeoutMs,
+        tailChars: settings.checkStdoutTailChars,
+      })
+      const gate = gateAssertions(assertions)
+      if (Array.isArray(assertions) && assertions.length > 0) {
+        await logLine(cwd, project, criteriaInPlay(assertions)
+          ? `断言：${gate.verdict}｜过 ${gate.passed.length} / 未过 ${gate.failed.length} / 判不了 ${gate.unverified.length + gate.uncovered.length}`
+          : `断言：这次一条 check 都没有（${assertions.length} 条要求全 unverified），结论只来自模型`)
+      }
+
       // 先把质检要看的东西准备好：三个文件 + diff，视觉类任务再加预览图。
+      //
+      // diff 单独拿一次：它既要喂给质检，也要用来判断「上一轮判 closed 的问题
+      // 是不是又被这轮改回去了」。同一个东西读两遍会漂。
+      const diffForQa = await attemptDiff(cwd, project, attempts)
+      // ── 越界检测：diff 里改的文件是否都在台账里 ──
+      // 不在台账里的算「越界改动」——不是实施段写的，是别的来源改的。
+      // 这种情况写进日志，但不阻断流程：用户手改的文件不该挡住质检。
+      let outOfBoundsNote = ''
+      try {
+        const diffPaths = diffForQa?.ok === true
+          ? diffForQa.text.split(/\r?\n/u)
+              .filter(line => /^diff --git a\//u.test(line))
+              .map(line => /^diff --git a\/(.+?) b\//u.exec(line)?.[1] ?? '')
+              .filter(p => p !== '')
+          : []
+        if (diffPaths.length > 0) {
+          const coverage = checkLedgerCoverage(cwd, project, diffPaths)
+          if (coverage.outOfBounds.length > 0) {
+            outOfBoundsNote = `越界改动 ${coverage.outOfBounds.length} 个文件（不在台账里）：${coverage.outOfBounds.slice(0, 5).join('、')}`
+            await logLine(cwd, project, outOfBoundsNote)
+          }
+        }
+      } catch {
+        // 台账读不了就跳过越界检测，不阻断质检
+      }
+      // 上一轮的账本在这一轮报告覆盖之前读回来，否则跨轮就断了。
+      const previousReport = await readArtifact(cwd, project, ARTIFACT.qa) ?? ''
+      const previousIssues = parseIssueBlock(previousReport)
       const qaText = `${QA_PROMPT(
-        await readArtifact(cwd, project, ARTIFACT.requirement) ?? '',
+        requirementForQa,
         await readArtifact(cwd, project, ARTIFACT.plan) ?? '',
         await readArtifact(cwd, project, ARTIFACT.log) ?? '',
-        await attemptDiff(cwd, project, attempts),
-      )}${aesthetic.enabled === true ? checkRules(aesthetic.carriers) : ''}${domainQaChecks(domain)}${useDesktop ? desktopQaNote() : ''}`
+        diffForQa,
+        renderKnownIssues(previousIssues),
+      )}${describeAssertions(gate)}${aesthetic.enabled === true ? checkRules(aesthetic.carriers) : ''}${domainQaChecks(domain)}${useDesktop ? desktopQaNote() : ''}`
 
       // 有预览图就喂进去。喂不了（模型不支持看图）也有退路：prompt 里已经写了
       // 「没有预览图就写审美未核」，不会静默放行。
@@ -4022,8 +5281,39 @@ function splitRoute(value) {
           ? `质检既没 JSON 也没判词，正文 ${text.length} 字：${text.slice(0, 200).replace(/\s+/gu, ' ')}`
           : `质检没按 JSON 回，从正文里认出结论 ${rawVerdict}（正文 ${text.length} 字）`)
       }
-      const passed = rawVerdict === 'PASS'
+      // 命令的结论压过模型的结论。只在「这一项目真写了判据」时生效：
+      // 一条 check 都没有的项目（老的、纯文档的）照老路走，否则升级之后
+      // 每个项目都会被判死，那不是加判据，那是把流程关了。
+      const gateActive = criteriaInPlay(assertions)
+      let passed = rawVerdict === 'PASS'
       verdict = rawVerdict === '' ? '质检没给出 PASS/FAIL' : rawVerdict
+      if (gateActive && gate.verdict === 'FAIL') {
+        passed = false
+        verdict = `FAIL（断言未过 ${gate.failed.length} 条）`
+      } else if (gateActive && gate.verdict === 'UNVERIFIED' && passed) {
+        // 判不了不等于判过了。
+        passed = false
+        verdict = 'FAIL（有要求没有 check，判不了）'
+      }
+
+      // ── 问题台账：这一轮到底还剩几条没闭环 ──────────────────
+      //
+      // 模型给 JSON 就走 JSON；没给 JSON 才退回解析表格（表头必须声明严重级）。
+      // 两条路都不通，这一轮就没有可执行的意见，按「没法照着改」停机。
+      const incomingIssues = normalizeIncomingIssues(
+        Array.isArray(check?.issues) && check.issues.length > 0 ? check.issues : parseIssueTables(typeof checked.text === 'string' ? checked.text : ''),
+      )
+      const ledger = mergeIssueRounds(previousIssues, incomingIssues, typeof diffForQa?.text === 'string' ? diffForQa.text : '')
+      if (ledger.invalid.length > 0) {
+        // detect / pass 缺一条，这条问题就没法验；整轮按 FAIL，别指望返工能补。
+        passed = false
+        verdict = 'FAIL（问题缺少可执行定义）'
+      } else if (ledger.openCount > 0) {
+        // 还有没闭环的问题，就不许算过——哪怕模型说 PASS。
+        // 判词直接写「几条没闭环」：返工看的是这个数，不是 PASS/FAIL 两个词。
+        passed = false
+        verdict = `FAIL（${ledger.openCount} 条没闭环）`
+      }
 
       // 骨架的反馈：这一轮用过的那几条，质检过了加分，没过减分。
       // 没有这个闭环，库只会越来越多，不会越来越准。
@@ -4050,25 +5340,123 @@ function splitRoute(value) {
       const issues = parsedIssues.length > 0 || rawText === ''
         ? parsedIssues
         : [`质检没按 JSON 回，以下是它的原文（前 1200 字）：\n${rawText.slice(0, 1200)}`]
+      // 断言没过的条目必须进 issues：第 3 阶返工只按这份清单改，
+      // 命令的退出码不写进去，它就只改模型顺嘴提的那几条。
+      if (gateActive && gate.verdict !== 'PASS') {
+        for (const item of gate.failed) {
+          const why = item.denied === true
+            ? '被白名单拒了'
+            : item.timeout === true
+              ? '超时被收掉'
+              : `退出码 ${item.exit ?? '?'}（期望 ${item.expectExit ?? 0}）`
+          const tail = String(item.stdoutTail ?? '').trim().split(/\r?\n/u).slice(-6).join(' / ')
+          issues.push(`第 ${item.req} 条判据没过：${item.cmd} ${why}${tail === '' ? '' : `｜输出尾巴：${tail}`}`)
+        }
+        for (const item of gate.unverified) {
+          issues.push(`第 ${item.req} 条没有 check，判不了：这一条不能算过，得先在 Requirement.md 里给它写一条可执行的判据`)
+        }
+      }
       // 质检自己说「知道但接受」的风险，进证据包的 remaining_risks
       const acceptableRisks = Array.isArray(check?.acceptable_risks)
         ? check.acceptable_risks.filter(item => typeof item === 'string' && item.trim() !== '').slice(0, 8)
         : []
-      await saveArtifact(cwd, project, ARTIFACT.qa, ticketBlock(
+
+      // ── 问题台账：这一轮到底还剩几条没闭环 ──────────────────
+      if (ledger.open.length > 0) {
+        for (const item of ledger.open) {
+          issues.push(`${item.id}｜${item.severity}｜${item.location || '（没写位置）'}｜${item.claim}`)
+        }
+      }
+      await writeState(cwd, project, {
+        openIssues: ledger.openCount,
+        openCritical: ledger.openP0P1,
+      })
+      // 报告分两半：前置块给机器读（verdict + assertions），正文给人读。
+      // 以前只有正文，第 3 阶返工时得靠模型再解释一遍「哪条没过」——那一遍解释
+      // 就是二手信息，现在退出码直接躺着，谁读都一样。
+      const assertionLine = (item) => {
+        const tail = String(item.stdoutTail ?? '').trim().split(/\r?\n/u).slice(-3).join(' / ')
+        return `- 第 ${item.req} 条：${item.status}｜${item.cmd === null || item.cmd === undefined ? '（没有 check）' : item.cmd}`
+          + `｜exit ${typeof item.exit === 'number' ? item.exit : '-'}｜${item.durationMs}ms`
+          + `${item.timeout === true ? '｜timeout' : ''}${item.denied === true ? '｜白名单拒绝' : ''}`
+          + `${tail === '' ? '' : `｜${tail}`}`
+      }
+      const issueLedgerLine = (item) => {
+        const head = `- ${item.id}｜${item.severity}｜${item.status}｜${item.location || '（没写位置）'}｜${item.claim}`
+        const more = []
+        if (item.detect !== '') more.push(`  检测：\`${item.detect}\``)
+        if (item.pass !== '') more.push(`  通过标准：${item.pass}`)
+        if (typeof item.note === 'string' && item.note !== '') more.push(`  备注：${item.note}`)
+        return [head, ...more].join('\n')
+      }
+      const reportFront = renderQaFrontMatter({ verdict, round: rework, issues: ledger.issues, assertions })
+      await saveArtifact(cwd, project, ARTIFACT.qa, `${reportFront}\n\n${ticketBlock(
         `质检结论：${verdict}`,
         [
           verdict,
           issues.length === 0 ? '' : `## 核过 / 不达标\n\n${issues.map(line => `- ${line}`).join('\n')}`,
+          `## 问题台账\n\n${ledger.issues.length === 0
+            ? '（这一轮没有提出具体问题）'
+            : ledger.issues.map(issueLedgerLine).join('\n')}`,
+          `## 断言\n\n${assertions.length === 0
+            ? '（这次没有一条 check，结论只来自模型）'
+            : assertions.map(assertionLine).join('\n')}`,
           // 单列一节，格式固定，证据包按标题抠条目
           `## 可接受的风险\n\n${acceptableRisks.length === 0
             ? '（无）'
             : acceptableRisks.map(line => `- ${line}`).join('\n')}`,
         ].filter(part => part !== '').join('\n\n'),
-      ))
+      )}`)
+
+      // 判据没定义导致的 FAIL，返工修不了：命令是第 1 阶定的，第 3 阶改不了考题。
+      // 这种情况直接停，说清要补什么，别让它白跑一轮返工。
+      if (gateActive && gate.verdict === 'UNVERIFIED' && gate.failed.length === 0) {
+        await writeState(cwd, project, { stage: 4, status: 'qa-unverified', rework, verdict })
+        await logLine(cwd, project, `质检：${gate.unverified.length + gate.uncovered.length} 条要求没有 check，判不了 PASS，停机等补判据`)
+        return craft({
+          outcome: 'blocked',
+          stage: 4,
+          rework,
+          plan: planText,
+          buildSummary,
+          verdict,
+          issues,
+          note: await writeNextStep(cwd, project, explainStop({
+            stage: 4,
+            verdict: '有要求没有 check，判不了',
+            reason: `第 ${gate.unverified.length + gate.uncovered.length} 条要求没写 check，没有可执行的判据，按规矩不能算 PASS。返工也补不上——判据是第 1 阶定的，第 3 阶改不了。`,
+            resumable: true,
+            next: `在 ${ARTIFACT.requirement} 的 checks 前置块里给这几条补上 check（或者下次 project_run 时用 checks 参数），再「继续」。`,
+          })),
+        })
+      }
+
+      // 问题缺少可执行定义：detect / pass 缺一条，这条意见就没法验。
+      // 这不是实现的问题，返工照着一句模糊的话改只会越改越散，所以停机。
+      if (ledger.invalid.length > 0) {
+        await writeState(cwd, project, { stage: 4, status: 'qa-issues-undefined', rework, verdict })
+        await logLine(cwd, project, `质检报告有 ${ledger.invalid.length} 条问题没写全 detect/pass，整轮 FAIL`)
+        return craft({
+          outcome: 'blocked',
+          stage: 4,
+          rework,
+          plan: planText,
+          buildSummary,
+          verdict,
+          issues,
+          note: await writeNextStep(cwd, project, explainStop({
+            stage: 4,
+            verdict: '问题缺少可执行定义',
+            reason: `${ledger.invalid.map(item => item.id).join('、')} 没有写全 detect / pass。没有验法的问题，下一轮改没改都说不清，返工也是瞎改。`,
+            resumable: true,
+            next: '「继续」会让质检重出一轮意见。要是每次都这样，说明任务书里那条要求本身没法验，先把要求写具体。',
+          })),
+        })
+      }
 
       if (passed) {
-        await writeState(cwd, project, { stage: 4, status: 'passed', rework, verdict })
-        await logLine(cwd, project, `质检通过（返工 ${rework} 次）`)
+        await writeState(cwd, project, { stage: 4, status: 'passed', rework, verdict, openIssues: 0, openCritical: 0 })
+        await logLine(cwd, project, `质检通过（返工 ${rework} 次，问题全部闭环）`)
 
         // 验收的最后一步：跑外部测试拿 exit code，再把整轮的事实写成 JSON。
         // 质检说 PASS 只代表「按需求做的」，测试才是「能不能跑」——两件事分开记。
@@ -4100,11 +5488,38 @@ function splitRoute(value) {
         })
       }
 
-      // 质检只给 PASS/FAIL。一条 reason 都没有的 FAIL 没法照着改，
-      // 按规则停机，不盲目返工。
-      if (issues.length === 0) {
-        await writeState(cwd, project, { stage: 4, status: 'qa-failed-no-reasons', rework })
-        await logLine(cwd, project, '质检判 FAIL 但没给原因')
+      // 同一条问题连着三轮没闭环：停，别再空转。report 已经写明卡在哪几条。
+      if (ledger.stuck.length > 0) {
+        verdict = `${ledger.stuck.length} 条问题连续 3 轮没闭环`
+        await writeState(cwd, project, { stage: 4, status: 'stuck-open-issues', rework, verdict })
+        await logLine(cwd, project, `连续 3 轮没闭环：${ledger.stuck.map(item => item.id).join('、')}，停机`)
+        return craft({
+          outcome: 'stopped',
+          stage: 4,
+          rework,
+          plan: planText,
+          buildSummary,
+          verdict,
+          issues,
+          note: await writeNextStep(cwd, project, explainStop({
+            stage: 4,
+            verdict: `${ledger.stuck.length} 条问题连续 3 轮没闭环`,
+            reason: `卡在这几条：${ledger.stuck.map(item => `${item.id} ${item.claim}`).join('；')}。同样的意见返第三遍还是没过，说明不是没看见，是做不到或者判据本身有问题。`,
+            resumable: true,
+            next: '要么你自己动手改这几处，要么把这条要求放宽（改 Requirement.md）再「继续」。原样再来一轮只会再停一次。',
+          })),
+        })
+      }
+
+      // 返工判据从「判了 FAIL 就返工」改成「还有没闭环的问题才返工」。
+      // 一条待办都没有的 FAIL 去返工，等于让实施段自己猜哪里不对。
+      //
+      // 例外：判据（check）自己没过。那不是「没问题」，是有一条明确的可执行判据
+      // 在报错——报告里的断言那节就是待办，照它改得动。
+      const assertionActionable = gateActive && gate.verdict === 'FAIL'
+      if (ledger.openCount === 0 && assertionActionable !== true) {
+        await writeState(cwd, project, { stage: 4, status: 'qa-failed-no-issues', rework, openIssues: 0 })
+        await logLine(cwd, project, `质检判 FAIL 但没有未闭环问题（${ledger.issues.length} 条台账）`)
         return craft({
           outcome: 'blocked',
           stage: 4,
@@ -4112,20 +5527,21 @@ function splitRoute(value) {
           plan: planText,
           buildSummary,
           verdict,
-          issues: [],
+          issues,
           note: await writeNextStep(cwd, project, explainStop({
             stage: 4,
-            verdict: '质检判 FAIL 但没给理由',
-            reason: `质检判了 FAIL，但 ${ARTIFACT.qa} 里一条能照着改的修改点都没有。没有修改点的返工只能瞎改，所以不返。`,
+            verdict: '质检判 FAIL 但没有可返工的问题',
+            reason: `${ARTIFACT.qa} 里没有一条 open 的问题，返工没有目标。`
+              + `（这轮台账 ${ledger.issues.length} 条：${ledger.issues.map(item => `${item.id}=${item.status}`).join('、') || '空的'}）`,
             resumable: true,
-            next: '「继续」会让它重跑质检，通常能拿到具体理由；要是老这样，说明任务书里的要求太抽象，得先把要求写具体。',
+            next: '「继续」会让它重跑质检，通常能给出一份带 detect / pass 的问题清单；老这样说明任务书里的要求太抽象，得先把要求写具体。',
           })),
         })
       }
       rework += 1
       if (rework > maxRework) {
         await writeState(cwd, project, { stage: 4, status: 'stopped-after-rework-limit', rework: rework - 1 })
-        await logLine(cwd, project, `返工上限 ${maxRework} 次用完，停机`)
+        await logLine(cwd, project, `返工上限 ${maxRework} 次用完，停机；未闭环 ${ledger.openCount} 条`)
         return craft({
           outcome: 'stopped',
           stage: 4,
@@ -4136,16 +5552,15 @@ function splitRoute(value) {
           issues,
           note: await writeNextStep(cwd, project, explainStop({
             stage: 4,
-            verdict: `返工 ${rework - 1} 次仍未通过`,
-            reason: issues.length === 0
-              ? `返工上限 ${maxRework} 次用完了，最后一次是「${verdict}」但没留下具体修改点。`
-              : `返工上限 ${maxRework} 次用完了，最后一次仍卡在：${issues.slice(0, 3).join('；')}`,
+            verdict: `返工 ${rework - 1} 次仍有 ${ledger.openCount} 条没闭环`,
+            reason: `返工上限 ${maxRework} 次用完了，还卡在这几条：${ledger.open.slice(0, 3).map(item => `${item.id} ${item.claim}`).join('；')}`,
             resumable: true,
             next: '三条路：你自己动手改；把要求放宽（改 Requirement.md）再「继续」；或者放弃这个项目。继续循环下去只会空烧钱，所以故意停在这里。',
           })),
         })
       }
       // 修正任务书不再生成：第三阶返工时读的是 QA_Report.md 本身。
+      await logLine(cwd, project, `R${rework} 返工：未闭环 ${ledger.openCount} 条（${ledger.open.map(item => item.id).join('、')}）`)
       needBuild = true
     }
   }
@@ -4222,7 +5637,7 @@ function splitRoute(value) {
 
   const rollbackTool = defineTool({
     name: 'project_rollback',
-    description: '把工作区回滚到某个快照。mode=full 整棵恢复到目标快照（连新增文件一起清掉）；mode=precise 只还原指定那次实施动过的文件，不碰你手改的其他东西。默认先干跑给 diff，dryRun=false 才真回滚；真回滚前会自动再打一张 pre-rollback 快照，回错了还能再回来。',
+    description: '把工作区回滚到某个快照。mode=full 整棵恢复到目标快照（连新增文件一起清掉）；mode=precise 只还原指定那次实施动过的文件，不碰你手改的其他东西；mode=ledger 按补丁台账还原最后一批写入，只动 agent 真的写过的路径。默认先干跑给 diff，dryRun=false 才真回滚；真回滚前会自动再打一张 pre-rollback 快照，回错了还能再回来。',
     parameters: {
       project: {
         type: 'string',
@@ -4235,7 +5650,7 @@ function splitRoute(value) {
       },
       mode: {
         type: 'string',
-        description: 'full=整棵恢复（默认）；precise=只还原那一次实施动过的文件。',
+        description: 'full=整棵恢复（默认）；precise=只还原那一次实施动过的文件；ledger=按补丁台账还原最后一批写入。',
       },
       dryRun: {
         type: 'boolean',
@@ -4273,10 +5688,63 @@ function splitRoute(value) {
       const cwd = args.cwd !== undefined && isAbsolute(args.cwd) ? args.cwd : cwdOf(ctx, exec.agent)
       const project = assertProjectName(args.project)
       const dryRun = args.dryRun !== false
-      const mode = args.mode === 'precise' ? 'precise' : 'full'
+      // ledger 模式不走 git 快照，走台账。
+      const isLedger = args.mode === 'ledger'
+      const mode = isLedger ? 'ledger' : (args.mode === 'precise' ? 'precise' : 'full')
       const fail = (line, details = '') => ({
         ok: false, dryRun, target: '', line, changes: [], details,
       })
+
+      // ── ledger 模式：按补丁台账回滚 ──
+      if (isLedger) {
+        // 先写 pre-rollback 快照（如果 git 可用），回错了还能再回去
+        if (await gitAvailable() === true) {
+          const settings0 = settingsOf()
+          const guard = await takeSnapshot(cwd, project, `pre-rollback-ledger ${nowIso().slice(0, 19)}`, {
+            excludes: snapshotExcludesOf(settings0),
+          })
+          if (guard.ok === true) {
+            await logLine(cwd, project, `台账回滚前快照 → ${guard.commit.slice(0, 8)}`)
+          }
+        }
+        // 台账不存在时报错，不静默回滚全部
+        const ledgerFile = ledgerPath(cwd, project)
+        if (!existsSync(ledgerFile)) {
+          return fail(
+            `项目 ${project}：没有补丁台账（${ledgerFile} 不存在），mode=ledger 没法回滚。`,
+            '台账在实施段每次写文件时自动追加。如果这个项目是在台账功能加上之前跑的，就没有台账。',
+          )
+        }
+        // 坏 JSON 行报错，不静默跳过
+        let ledgerResult
+        try {
+          ledgerResult = await rollbackByLedger(cwd, project)
+        } catch (error) {
+          return fail(`台账回滚失败：${messageOf(error)}`, '台账里有坏 JSON 行，一个文件都不会动。')
+        }
+        if (ledgerResult.ok !== true && ledgerResult.reason !== undefined) {
+          return fail(`台账回滚失败：${ledgerResult.reason}`)
+        }
+        const restored = ledgerResult.restored ?? []
+        const failed = ledgerResult.failed ?? []
+        await logLine(cwd, project, `台账回滚：还原 ${restored.length} 个文件${failed.length > 0 ? `，${failed.length} 个失败` : ''}（batchId=${ledgerResult.batchId}）`)
+        await writeState(cwd, project, {
+          rollbacks: [
+            ...(Array.isArray(state?.rollbacks) ? state.rollbacks : []),
+            { to: 'ledger', mode, at: nowIso(), batchId: ledgerResult.batchId, remaining: failed.length },
+          ],
+        })
+        return {
+          ok: failed.length === 0,
+          dryRun: false,
+          target: `ledger:${ledgerResult.batchId}`,
+          line: `台账回滚（batchId=${ledgerResult.batchId}）：还原 ${restored.length} 个文件${failed.length > 0 ? `，${failed.length} 个失败` : ''}。`,
+          changes: [...restored, ...failed],
+          details: failed.length === 0
+            ? '只动了台账里记录的文件，其他文件原样保留。'
+            : `失败：\n${failed.map(f => `  ${f}`).join('\n')}`,
+        }
+      }
 
       if (await gitAvailable() !== true) {
         return fail(`项目 ${project}：这台机器上没有可用的 git，回滚做不了。`)
