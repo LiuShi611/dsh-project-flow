@@ -17,12 +17,15 @@
 const TOP_KEYS = ['process', 'limits', 'phases']
 
 /** 认得的 phase 键。 */
-const PHASE_KEYS = ['id', 'reads', 'writes', 'gate', 'model', 'on_success', 'on_gate_fail']
+const PHASE_KEYS = ['id', 'reads', 'writes', 'gate', 'model', 'instructions', 'on_success', 'on_gate_fail']
 
 /** 认得的 gate 键。 */
 const GATE_KEYS = ['kind', 'min_score', 'blindspots', 'on_fail', 'max_rework', 'assertions_exit_zero']
 
 const KNOWN_GATE_KINDS = ['intent', 'artifact_present', 'assertions_exit_zero', 'verdict']
+
+/** 内置四阶的 id。不在这四个里的环节要靠 instructions 才知道该做什么。 */
+const BUILTIN_PHASE_IDS = ['requirement', 'plan', 'build', 'qa']
 
 /**
  * 去掉行尾注释。
@@ -311,6 +314,13 @@ export function validateFlow(doc) {
       if (!PHASE_KEYS.includes(key)) warn(0, `环节 \`${id}\` 有不认识的键 \`${key}\`，会被忽略`)
     }
 
+    // 内置四阶各有专用实现，不写 instructions 也知道干什么。
+    // 别的环节没有专用实现，只能靠 instructions——不写就别指望它跑出东西来。
+    const instructions = typeof raw.instructions === 'string' ? raw.instructions.trim() : ''
+    if (!BUILTIN_PHASE_IDS.includes(id) && instructions === '') {
+      warn(0, `环节 \`${id}\` 不是内置四阶之一，又没写 \`instructions\`：跑起来会因为不知道该做什么而被跳过`)
+    }
+
     const reads = normalizeStringList(raw.reads)
     const writes = normalizeStringList(raw.writes)
     if (reads === null) err(0, `环节 \`${id}\` 的 \`reads\` 必须是列表`)
@@ -346,6 +356,7 @@ export function validateFlow(doc) {
       writes: writes ?? [],
       gate: gate === undefined || gate === null ? null : gate,
       model: raw.model === undefined ? null : raw.model,
+      instructions: typeof raw.instructions === 'string' ? raw.instructions : '',
       onSuccess: typeof raw.on_success === 'string' ? raw.on_success.trim() : '',
       onGateFail: typeof raw.on_gate_fail === 'string' ? raw.on_gate_fail.trim() : '',
     })

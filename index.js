@@ -4493,13 +4493,13 @@ function splitRoute(value) {
       if (flowResolution.errors.length > 0) {
         throw new Error(`项目 ${project} 的 flow.yaml 有问题，先改好再跑：\n${describeFlowProblems(flowResolution)}`)
       }
-      // 执行器目前认定四阶：需求、规划、实施、质检。加减阶段不是配置层面的事，
-      // 要连着改门的实现和返工路径。与其让五个阶段里有一个永远不执行，
-      // 不如在这里说清楚——静默忽略比报错更坑人。
-      if (flowResolution.flow.phases.length !== 4) {
+      // 执行器的顺序语义是「按位置认」：第 1 个=需求、第 2 个=规划、第 3 个=
+      // 实施、最后 1 个=质检，中间那些是插在实施和质检之间的额外阶段。
+      // 少于四个就没法凑出这四件事，直接拒。
+      if (flowResolution.flow.phases.length < 4) {
         throw new Error(
-          `项目 ${project} 的 flow.yaml 写了 ${flowResolution.flow.phases.length} 个环节，执行器现在只支持四阶。`
-          + '加减阶段需要改执行器，这一步还没做——删掉 flow.yaml 用内置四阶，或者把环节写回四个（id 和读写清单可以改）。',
+          `项目 ${project} 的 flow.yaml 只有 ${flowResolution.flow.phases.length} 个环节，至少要四个：`
+          + '需求、规划、实施、质检。顺序按位置认，中间多出来的会插在实施和质检之间跑。',
         )
       }
     }
@@ -5175,6 +5175,109 @@ function splitRoute(value) {
         })
         await writeState(cwd, project, { attempts })
         needBuild = false
+      }
+
+      // ── 中间阶段 ──────────────────────────────────────────────
+      //
+      // flow.yaml 允许在实施和质检之间插阶段（任务书举的例子是安全评审）。
+      // 位置语义：前三个是需求/规划/实施，最后一个是质检，中间那些才是额外阶段。
+      // 所以是 slice(3, -1) 而不是 slice(2, -1)——内置四阶下它切出空数组，
+      // 一个都不跑，「没有 flow.yaml 时行为完全不变」就是在这一句兑现的。
+      //
+      // 中间阶段用通用子会话：读它声明的文件，按 instructions 干活。四阶各有
+      // 专用 prompt，但未知阶段没法预先写专用 prompt，所以只能通用。没写
+      // instructions 的直接跳过并记日志，不猜它想干什么——猜错了是白花钱。
+      const middleFlow = (await resolveFlow(cwd, project)).flow
+      const middlePhases = middleFlow.phases.slice(3, -1)
+      for (const phase of middlePhases) {
+        cancelled()
+        const instruction = typeof phase.instructions === 'string' ? phase.instructions.trim() : ''
+        if (instruction === '') {
+          await logLine(cwd, project, `中间阶段 ${phase.id} 没写 instructions，跳过`)
+          continue
+        }
+        await writeState(cwd, project, { stage: 3, status: `extra:${phase.id}`, rework })
+        const inputs = []
+        for (const file of phase.reads) {
+          // 只喂产物文件。src/** 这类 glob 指的是代码目录，喂不进上下文，跳过。
+          const text = await readArtifact(cwd, project, basename(file))
+          if (text !== undefined) inputs.push(`## ${file}\n\n${text.trim()}`)
+        }
+        const extra = await runStage(ctx, stageOptions({
+          provider: settings.provider,
+          llmProvider: settings.planProvider,
+          model: settings.planModel,
+          label: `${project} ${phase.id}${rework === 0 ? '' : ` R${rework + 1}`}`,
+          stageKey: phase.id,
+          prompt: `${instruction}${inputs.length === 0 ? '' : `\n\n${inputs.join('\n\n')}`}`,
+        }))
+        noteRoute(extra.routeNote)
+        await watchdog?.afterStage(extra)
+        await recordCost()
+        cancelled()
+        if (!extra.ok) {
+          const why = diagnoseEmptyError(extra.stopReason, extra.diagnostic)
+          await writeState(cwd, project, {
+            stage: 3,
+            status: `中间阶段 ${phase.id} 失败`,
+            rework,
+            lastError: why,
+          })
+          await logLine(cwd, project, `中间阶段 ${phase.id} 失败：${extra.stopReason}｜${why}`)
+          return craft({
+            outcome: 'blocked',
+            stage: 3,
+            rework,
+            plan: planText,
+            buildSummary,
+            verdict: `中间阶段 ${phase.id} 没跑完`,
+            issues: [why],
+            note: await writeNextStep(cwd, project, explainStop({
+              stage: 3,
+              verdict: `${phase.id} 没跑完`,
+              reason: `中间阶段 ${phase.id} 试了 ${settings.maxStageRetries + 1} 次都没正常结束：${why}。`,
+              resumable: true,
+              next: '「继续」会从这个中间阶段接着跑，前面几阶不重做。',
+            })),
+          })
+        }
+        // 门禁只认「产物在不在」。intent 要问用户、verdict 属于质检那一段的
+        // 职责、assertions 要跑命令——这些在这里重复一遍就是两套判定。
+        const gateOfMiddle = phase.gate !== null && typeof phase.gate === 'object' ? phase.gate : {}
+        if (gateOfMiddle.kind === 'artifact_present') {
+          const produced = []
+          for (const file of phase.writes) {
+            const text = await readArtifact(cwd, project, basename(file))
+            if (text !== undefined && text.trim() !== '') produced.push(file)
+          }
+          if (produced.length === 0) {
+            const why = `中间阶段 ${phase.id} 跑完了，但没产出它声明的任何文件（${phase.writes.join('、') || 'writes 是空的'}）`
+            await writeState(cwd, project, { stage: 3, status: `extra-missing:${phase.id}`, rework, lastError: why })
+            await logLine(cwd, project, why)
+            return craft({
+              outcome: 'blocked',
+              stage: 3,
+              rework,
+              plan: planText,
+              buildSummary,
+              verdict: why,
+              issues: [why],
+              note: await writeNextStep(cwd, project, explainStop({
+                stage: 3,
+                verdict: `中间阶段 ${phase.id} 没产出`,
+                reason: why,
+                resumable: true,
+                next: '「继续」会重跑这个中间阶段，前面几阶不重做。',
+              })),
+            })
+          }
+        }
+        await appendArtifact(
+          cwd,
+          project,
+          ARTIFACT.log,
+          ticketBlock(`${phase.id} R${rework + 1}`, typeof extra.text === 'string' ? extra.text.slice(0, 800) : ''),
+        )
       }
 
       await writeState(cwd, project, {
