@@ -27,6 +27,7 @@ import { homedir, tmpdir } from 'node:os'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import z from '@deepseek-ai/schemastery'
+import { loadFlow, describeFlowProblems, BUILTIN_FLOW } from './flow.schema.mjs'
 import {
   Watchdog,
   WatchdogFault,
@@ -612,10 +613,14 @@ async function attemptDiff(cwd, project, attempts, limitChars = DIFF_LIMIT_CHARS
  * 按 STAGE_IO 拼出某一阶该看到的全部上下文。
  * extraKeys 只给返工用（实施阶额外读上一轮的 QA_Report）。
  * 读不到的文件直接跳过，不报错——缺产物由调用方按各自的规则处理。
+ *
+ * 传了 flow 就按 flow.yaml 里声明的 reads 读；不传走内置四阶。两条路
+ * 拿到的都是 ARTIFACT 的 key，下游 readArtifact 不用改。
  */
-async function stageContext(cwd, project, stage, extraKeys = []) {
-  const spec = STAGE_IO[stage]
-  const keys = [...spec.reads, ...extraKeys]
+async function stageContext(cwd, project, stage, extraKeys = [], flow = undefined) {
+  const keys = flow === undefined
+    ? [...(STAGE_IO[stage]?.reads ?? []), ...extraKeys]
+    : [...phaseReadKeys(flow.phases?.[stage - 1]), ...extraKeys]
   const parts = []
   for (const key of keys) {
     let text = await readArtifact(cwd, project, ARTIFACT[key])
@@ -844,6 +849,71 @@ function assertIntentConverged(confirmation) {
 
 function stateDir(cwd, project) {
   return join(cwd, '.project-flow', project)
+}
+
+// ── 声明式流程 ──────────────────────────────────────────────────
+//
+// 四阶以前是写死的：想加一个「安全评审」阶，或者换某一阶读哪些文件，
+// 得改 index.js。现在项目目录里放一份 flow.yaml 就能改，代码只负责校验和执行。
+//
+// 向后兼容是硬要求：没有 flow.yaml 时走 BUILTIN_FLOW，行为和 0.8.x 逐条一致。
+// 所以 STAGE_IO 留着不动——它是内置四阶的「不装 flow.yaml 时的那份」，
+// 也是解析不出 flow.yaml 时的退路。
+
+/** 项目自己的 flow.yaml。和 Requirement.md 放一起，一个项目一份。 */
+function flowPath(cwd, project) {
+  return join(stateDir(cwd, project), 'flow.yaml')
+}
+
+/** 产物文件名 → ARTIFACT 的 key。flow.yaml 里写文件名，内部认 key。 */
+const ARTIFACT_KEY_BY_FILE = new Map(
+  Object.entries(ARTIFACT).map(([key, fileName]) => [fileName, key]),
+)
+
+/**
+ * 读某个项目生效的流程。
+ *
+ * 三种结果：
+ *   - 没有 flow.yaml：返回内置四阶，`configured=false`
+ *   - 有且合法：返回它，`configured=true`
+ *   - 有但不合法：返回内置四阶并带上 errors——调用方决定是拒跑还是照跑。
+ *     只在 project_run 入口拒，别的路径（状态栏、诊断）不该因为配置写错就整个不可用。
+ */
+async function resolveFlow(cwd, project) {
+  const file = flowPath(cwd, project)
+  let text
+  try {
+    text = await readFile(file, 'utf8')
+  } catch {
+    return { flow: BUILTIN_FLOW, configured: false, errors: [], warnings: [] }
+  }
+  const result = loadFlow(text)
+  if (!result.ok) {
+    return { flow: BUILTIN_FLOW, configured: true, errors: result.errors, warnings: result.warnings }
+  }
+  return {
+    flow: { process: result.doc.process, phases: result.phases },
+    configured: true,
+    errors: [],
+    warnings: result.warnings,
+  }
+}
+
+/**
+ * 把 flow.yaml 里写的文件名换算成 ARTIFACT 的 key。
+ *
+ * 认不出来的是 glob（比如 `src/**`）——那不是产物，不参与「这一阶该读到什么」，
+ * 直接跳过。跳过不是错误：flow.yaml 允许声明它读取代码目录，只是这一层喂不了。
+ */
+function phaseReadKeys(phase) {
+  if (phase === undefined || phase === null || !Array.isArray(phase.reads)) return []
+  const keys = []
+  for (const entry of phase.reads) {
+    if (typeof entry !== 'string') continue
+    const key = ARTIFACT_KEY_BY_FILE.get(entry) ?? ARTIFACT_KEY_BY_FILE.get(basename(entry))
+    if (key !== undefined) keys.push(key)
+  }
+  return keys
 }
 
 /**
@@ -4416,6 +4486,24 @@ function splitRoute(value) {
     // here, so one check covers them all.
     assertProjectName(project)
     const settings = settingsOf()
+    // flow.yaml 写错了就别开跑：跑到一半才发现配置不对，钱已经花出去了。
+    // 没有 flow.yaml 时 configured=false，这一段整段跳过，行为和 0.8.x 逐条一致。
+    const flowResolution = await resolveFlow(cwd, project)
+    if (flowResolution.configured) {
+      if (flowResolution.errors.length > 0) {
+        throw new Error(`项目 ${project} 的 flow.yaml 有问题，先改好再跑：\n${describeFlowProblems(flowResolution)}`)
+      }
+      // 执行器目前认定四阶：需求、规划、实施、质检。加减阶段不是配置层面的事，
+      // 要连着改门的实现和返工路径。与其让五个阶段里有一个永远不执行，
+      // 不如在这里说清楚——静默忽略比报错更坑人。
+      if (flowResolution.flow.phases.length !== 4) {
+        throw new Error(
+          `项目 ${project} 的 flow.yaml 写了 ${flowResolution.flow.phases.length} 个环节，执行器现在只支持四阶。`
+          + '加减阶段需要改执行器，这一步还没做——删掉 flow.yaml 用内置四阶，或者把环节写回四个（id 和读写清单可以改）。',
+        )
+      }
+    }
+    const activeFlow = flowResolution.flow
     // 顺手把模型配置落一份给状态栏：它只读文件，不调命令
     void writePanelFile(cwd, settings)
     // 状态栏的停止按钮要有东西可停。这一轮自己的开关，和外面传进来的信号合成一份，
@@ -5010,7 +5098,7 @@ function splitRoute(value) {
           stageKey: 'build',
           // 实施只读 Plan.md；返工时额外读上一轮的 QA_Report.md。
           // 读什么由 STAGE_IO 决定，不在这里手工拼内存变量。
-          prompt: `${BUILDER_RULES(rework)}${aesthetic.enabled === true ? `\n${buildRules(aesthetic.carriers)}\n${describePatterns(patterns)}` : ''}${domainBuildRules(domain)}${useDesktop ? desktopBuildNote() : ''}\n\n${await stageContext(cwd, project, 3, rework > 0 ? ['qa'] : [])}`,
+          prompt: `${BUILDER_RULES(rework)}${aesthetic.enabled === true ? `\n${buildRules(aesthetic.carriers)}\n${describePatterns(patterns)}` : ''}${domainBuildRules(domain)}${useDesktop ? desktopBuildNote() : ''}\n\n${await stageContext(cwd, project, 3, rework > 0 ? ['qa'] : [], (await resolveFlow(cwd, project)).flow)}`,
         }))
         noteRoute(built.routeNote)
         await watchdog?.afterStage(built)

@@ -48,6 +48,7 @@
     "index.js",
     "client.js",
     "gate.mjs",
+    "flow.schema.mjs",
     "watchdog.mjs",
     "prices.mjs",
     "evidence.mjs",

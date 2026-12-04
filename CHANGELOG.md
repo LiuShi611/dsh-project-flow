@@ -38,9 +38,17 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 - `beforeSha`/`afterSha` 都是插件自己算的，不靠实施段自述。
 - 台账有坏行时报行号并拒绝回滚，不静默跳过。
 
+### T4 · 声明式流程（第一部分）
+
+- **每阶读哪些文件可以配了**：项目目录下放一份 `flow.yaml`，`phases[].reads` / `writes` 写什么就读什么，代码不再写死。新增 `flow.schema.mjs`，手写 YAML 子集解析，不引依赖。
+- 校验分两档：`errors` 让 `project_run` 直接拒跑，`warnings` 只写日志。**每条错误都带行号**——不给行号的配置错误，用户拿着只能从头数。
+- `on_fail` / `on_success` 只能指向前面出现过的环节。指向后面会成环，`max_rework` 管的是同一个环节返工几次，管不了跨环节来回跳。
+- 没有 `flow.yaml` 时走内置四阶，行为和 0.8.x 逐条一致，由 `run-all.mjs` 那 27 套守着。
+- **动态阶段数还没做**：执行器现在认死四阶。`flow.yaml` 写了 5 个环节会被拒绝并说明原因，不会静默忽略多出来那个。加减阶段要改门的实现和返工路径，是下一步。
+
 ### 测试
 
-`run-all.mjs` 从 21 套涨到 **26 套**，全部通过：新增 `qa-assertions.test.mjs`、`assertions-e2e.mjs`、`issue-loop.test.mjs`、`issues-e2e.mjs`、`patch-ledger.test.mjs`。
+`run-all.mjs` 从 21 套涨到 **27 套**，全部通过：新增 `qa-assertions.test.mjs`、`assertions-e2e.mjs`、`issue-loop.test.mjs`、`issues-e2e.mjs`、`patch-ledger.test.mjs`、`flow-schema.test.mjs`。
 
 ---
 
