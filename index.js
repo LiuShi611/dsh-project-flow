@@ -4876,11 +4876,41 @@ async function decorateCost(result, settings, requirements, cwd) {
   ctx.inject(['webServer'], webCtx => {
     const webServer = webCtx.get('webServer')
     if (webServer === undefined) return
+    // 下面四个路由都是只读的，但原先没有任何来源检查：浏览器里随便哪个网页
+    // 都能对 127.0.0.1 发一条简单请求。跨域拿不到响应体，可 ?cwd= 是请求方
+    // 可控的，靠响应大小和耗时就能一位一位地问出某个路径下有没有项目。
+    // 这层壳只放同源页面和地址栏直开，别的来源一律 403。
+    const localOnly = handler => (req, res) => {
+      const site = req.headers['sec-fetch-site']
+      if (typeof site === 'string' && site !== 'same-origin' && site !== 'none') {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('cross-site blocked')
+        return
+      }
+      // 不认 sec-fetch-site 的老客户端退回比对 Origin；Origin 也没有的
+      // 是命令行（curl 之类），本地诊断还要用，照常放行。
+      const origin = req.headers.origin
+      if (typeof site !== 'string' && typeof origin === 'string' && origin !== '') {
+        let same = false
+        try {
+          same = new URL(origin).host === (req.headers.host ?? '')
+        } catch {
+          same = false
+        }
+        if (!same) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
+          res.end('cross-site blocked')
+          return
+        }
+      }
+      return handler(req, res)
+    }
+
     webCtx.effect(() => {
       const offPing = webServer.register({
         kind: 'exact',
         path: '/plugins/dsh-project-flow/ping',
-        handler: (req, res) => {
+        handler: localOnly((req, res) => {
           let stage = ''
           try {
             stage = new URL(req.url ?? '/', 'http://localhost').searchParams.get('stage') ?? ''
@@ -4895,7 +4925,7 @@ async function decorateCost(result, settings, requirements, cwd) {
           // 装到别人机器上，往自己的安装目录写文件是不该做的事（可能只读、也会留垃圾）。
           res.writeHead(204, { 'cache-control': 'no-store' })
           res.end()
-        },
+        }),
       })
 
       // 模型清单：客户端下拉的选项全部来自这里，代码里不再写死模型名。
@@ -4903,7 +4933,7 @@ async function decorateCost(result, settings, requirements, cwd) {
       const offModels = webServer.register({
         kind: 'exact',
         path: '/plugins/dsh-project-flow/models',
-        handler: (req, res) => {
+        handler: localOnly((req, res) => {
           void (async () => {
             try {
               const catalog = await listModelCatalog()
@@ -4918,7 +4948,7 @@ async function decorateCost(result, settings, requirements, cwd) {
               res.end(JSON.stringify({ providers: [], error: messageOf(error) }))
             }
           })()
-        },
+        }),
       })
 
       // 状态栏不显示的时候，光盯着界面分不清三件事：
@@ -4927,7 +4957,7 @@ async function decorateCost(result, settings, requirements, cwd) {
       const offDiag = webServer.register({
         kind: 'exact',
         path: '/plugins/dsh-project-flow/diag',
-        handler: (req, res) => {
+        handler: localOnly((req, res) => {
           void (async () => {
             let version = ''
             try {
@@ -4983,7 +5013,7 @@ async function decorateCost(result, settings, requirements, cwd) {
             })
             res.end(body)
           })()
-        },
+        }),
       })
 
       // 状态栏的数据出口。命令那条路只用来触发计算，真数据从这儿取——
@@ -5011,7 +5041,7 @@ async function decorateCost(result, settings, requirements, cwd) {
       const offPanel = webServer.register({
         kind: 'exact',
         path: '/plugins/dsh-project-flow/panel',
-        handler: (req, res) => {
+        handler: localOnly((req, res) => {
           void (async () => {
             let body
             try {
@@ -5044,7 +5074,7 @@ async function decorateCost(result, settings, requirements, cwd) {
             })
             res.end(body)
           })()
-        },
+        }),
       })
 
       return () => {
