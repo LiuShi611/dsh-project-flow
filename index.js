@@ -3970,6 +3970,21 @@ export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
       mine: runningEntry !== undefined
         && sessionId !== undefined
         && runningEntry.sessionId === sessionId,
+      /**
+       * 这个项目是不是「你这个对话」碰过的——跑完之后也算。
+       *
+       * mine 只覆盖「正在跑」，跑完就假了；状态栏靠这一条才能一个对话一个，
+       * 而不是所有对话都退回显示同一个项目。
+       *
+       * 三种值，缺一不可：
+       *   true     归我
+       *   false    不归我（这个项目有归属记录，但里面没有我这个会话）
+       *   null     未知归属——升级之前跑的老项目没有 ownerSessions，
+       *            不能judge成「不是我的」，否则升级当天所有老项目一起消失
+       */
+      owned: sessionId !== undefined && Array.isArray(state.ownerSessions)
+        ? state.ownerSessions.includes(sessionId)
+        : null,
       // 已花掉的钱：每阶结束都会落盘，状态栏直接读，不用再算
       cost: state.cost === undefined ? undefined : {
         cny: state.cost.spentCny,
@@ -4656,6 +4671,26 @@ function splitRoute(value) {
       controller: stop,
       sessionId: options.parent?.id ?? options.parent?.session?.id,
     })
+
+    // 记下「这个项目被哪些会话碰过」，落盘。
+    //
+    // 上面那个 panelStops 只在本轮运行期间有效——跑完就清掉，于是 mine 变假，
+    // 状态栏退回「全表第一个项目」，所有对话看到的都是同一个。用户说的
+    // 「所有工作区对话共用一条状态栏」就是这条退路造成的。
+    // 落盘之后，跑完、重启、隔天回来都还认得出来。
+    //
+    // 存数组不是单个值：A 对话开的项目，B 对话可以接着 resume，两边都该看得见。
+    // 只留最近 8 个，防止长年累月越攒越长。
+    const panelSessionId = options.parent?.id ?? options.parent?.session?.id
+    if (typeof panelSessionId === 'string' && panelSessionId !== '') {
+      const before = await readState(cwd, project)
+      const owners = Array.isArray(before?.ownerSessions)
+        ? before.ownerSessions.filter(item => typeof item === 'string' && item !== '')
+        : []
+      if (!owners.includes(panelSessionId)) {
+        await writeState(cwd, project, { ownerSessions: [...owners, panelSessionId].slice(-8) })
+      }
+    }
     const signal = mergeSignals(options.signal, stop.signal)
     const claim = await acquireLock(cwd, project, settings)
     if (claim.ok !== true) {

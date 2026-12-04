@@ -556,18 +556,35 @@ function beacon(stage) {
       }, [runCommand, refresh])
 
       const running = panel.projects.find(project => project.running === true)
-      // 优先级：我这个会话开的那个 → 任意在跑的 → 当前目录对着的 → 最近更新的。
+      // 优先级：我这个对话开的那个 → 我碰过的里最近的 → 当前目录对着的。
       //
-      // 第一档是修「两个项目同时跑，两条状态栏显示一样」：
-      // 以前只认 running，两个都在跑时 find 永远返回排在前面的那个，
-      // 于是两个会话看到的是同一个项目。mine 由宿主按「这一轮是哪个会话发起的」标记。
+      // 两个字段分工不同，缺一不可：
+      //   mine  只在这一轮正在跑时为真，跑完就假了；
+      //   owned 是这个会话碰过的全部项目，落盘的，跑完、重启都还在。
+      // 以前只有 mine，跑完就退回「全表第一个项目」——于是每个对话都显示
+      // 同一个项目，用户说的「所有对话共用一条状态栏」就是它。
       const mine = panel.projects.find(project => project.mine === true)
+      // owned 有三种值，缺一不可：
+      //   true  归我
+      //   false 不归我（有归属记录，但没有我这个会话）
+      //   null  未知归属——升级前跑的老项目没有 ownerSessions
+      //
+      // 老项目不能judge成「不是我的」，否则升级当天所有历史项目一起从栏里消失。
+      // 但也不能拿「未知」当「我的」去顶掉别人的——所以它排在自己的项目后面。
+      const owned = panel.projects
+        .filter(project => project.owned === true)
+        .sort((left, right) => String(right.updatedAt ?? '').localeCompare(String(left.updatedAt ?? '')))
+      const legacy = panel.projects.filter(project => project.owned !== true && project.owned !== false)
       const focused = panel.focus === undefined
         ? undefined
         : panel.projects.find(project => project.project === panel.focus)
-      const target = mine ?? running ?? focused ?? panel.projects[0]
-      // 「停止」按钮该停谁：我自己开的优先，其次才是任意在跑的那个。
-      const stoppable = mine ?? running
+      // 自己的项目优先；没有就退到「归属未知」的老项目；再没有就是空态。
+      // 明确不归我的（false）永远不顶上来——那正是「共用一条状态栏」的来源。
+      const target = mine ?? owned[0] ?? focused ?? legacy[0]
+      // 停止按钮：自己的优先，其次自己碰过且在跑的，最后才轮到归属未知的。
+      const stoppable = mine
+        ?? owned.find(project => project.running === true)
+        ?? legacy.find(project => project.running === true)
       const routes = panel.routes ?? target?.routes ?? undefined
       const stage = target === undefined ? 0 : target.stage
       const doneCount = target === undefined
@@ -630,8 +647,13 @@ function beacon(stage) {
             // 只报状态词：已通过 / 未通过 / 进行中。
             // 之前报「4/4」和「3 个项目」，既不像状态，也容易被读成
             // 「当前这个活干完了」——用户要的是判词，不是计数。
-            const verdict = target === undefined ? verdictOf(panel.projects) : verdictOf([target])
+            const verdict = target === undefined ? '' : verdictOf([target])
             if (verdict === '') {
+              // 这个对话自己没有项目，但工作流里躺着别人的——明说，别拿别人的
+              // 结论充数，也别让人以为数据丢了。
+              if (target === undefined && panel.projects.length > 0) {
+                return `这个对话还没开工 · 另有 ${panel.projects.length} 个`
+              }
               return panel.inside !== true
                 ? (typeof panel.willCreate === 'string' ? '工作模式 · 自动建目录' : '工作模式 · 未启用')
                 : '工作模式 · 就绪'
