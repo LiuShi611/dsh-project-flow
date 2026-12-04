@@ -1169,7 +1169,7 @@ const FLOW_DIR_NAME = '工作流'
  */
 const FLOW_GATE_MODES = ['strict', 'off']
 
-function flowModeOf(settings) {
+export function flowModeOf(settings) {
   const raw = typeof settings?.flowGate === 'string' ? settings.flowGate.trim().toLowerCase() : ''
   return FLOW_GATE_MODES.includes(raw) ? raw : 'strict'
 }
@@ -1180,7 +1180,7 @@ function flowModeOf(settings) {
  * `flowRoot` 配了绝对路径就只认那个路径及其子目录；没配就认 cwd 里
  * 名为「工作流」的那一段（cwd 本身叫工作流，或者在某个 …/工作流/ 之下）。
  */
-function flowRootOf(cwd, settings) {
+export function flowRootOf(cwd, settings) {
   const configured = typeof settings.flowRoot === 'string' ? settings.flowRoot.trim() : ''
   if (configured !== '' && isAbsolute(configured)) return resolve(configured)
   return join(resolve(cwd), configured === '' ? FLOW_DIR_NAME : configured)
@@ -1226,7 +1226,7 @@ function flowRootTargetOf(cwd, settings) {
  * 1. flowRoot 配了绝对路径 —— 这是明确表态「只在这个子树里用」，那就守它
  * 2. flowGate=strict —— 用户主动要那道边界
  */
-function insideFlow(cwd, settings) {
+export function insideFlow(cwd, settings) {
   const configured = typeof settings.flowRoot === 'string' ? settings.flowRoot.trim() : ''
   const here = resolve(cwd)
   // 配了绝对路径：就是那个目录的子树，别处一律不算。这条不看 flowGate，
@@ -1271,20 +1271,26 @@ function flowGateMessage(cwd, settings) {
  * @returns {{ root: string, created: boolean, moved: boolean }}
  *   root 这次该用的工作目录；created 表示这次新建了目录；moved 表示 base 从 cwd 换成了 root
  */
-async function ensureFlowRoot(cwd, settings) {
+export async function ensureFlowRoot(cwd, settings) {
   if (insideFlow(cwd, settings)) {
     return { root: cwd, created: false, moved: false }
   }
   const root = flowRootOf(cwd, settings)
-  let created = false
+  // mkdir recursive 对已存在的目录不报错，所以「建成功了」和「这次新建了」
+  // 是两件事，得分开判。以前把两者混成一个 created，于是每次调用都报
+  // 「新建了」——状态栏和日志里都会说一句假话。
+  const existed = existsSync(root)
   try {
     await mkdir(root, { recursive: true })
-    created = true
-  } catch {
-    // 建不出来（权限、只读盘）就退回原目录，让调用方按老规矩拒绝并说清
-    return { root: cwd, created: false, moved: false }
+  } catch (error) {
+    // 建不出来就说清是哪条路走不通。
+    //
+    // 以前这里静默退回，用户看到的只有一句「不在工作流目录里」——他完全
+    // 不知道该干什么：是权限问题？盘只读？还是路径本身不合法？
+    // 一句「建不出来」比一句「不行」有用得多。
+    return { root: cwd, created: false, moved: false, error: messageOf(error), attempted: root }
   }
-  return { root, created: true, moved: true }
+  return { root, created: !existed, moved: true }
 }
 
 /** 上次在这个工作流目录里确认过的盲区与假设，放在工作流根下的一个文件里。 */
@@ -4535,12 +4541,17 @@ function splitRoute(value) {
       // 但**配了绝对 flowRoot 就不许挪**：那代表用户明确表态「只在那儿用」。
       // 擅自把活挪过去，会在用户工程目录旁边另起一个 .project-flow，
       // 项目就散了——用户的原话是「默认工作区里不可以跑工作流」。
+      let createError
+      let createAttempt
       if (!flowRootConfigured(settings)
         && settings.autoCreateFlowDir === true
         && flowModeOf(settings) === 'strict'
         && !insideFlow(cwd, settings)) {
         const ensured = await ensureFlowRoot(cwd, settings)
         if (ensured.created === true) cwd = ensured.root
+        // 建不出来要留话：后面那句拒绝只说「不在工作流目录里」，看不出是权限问题。
+        createError = ensured.error
+        createAttempt = ensured.attempted
       }
       // 在这儿开过工就记下来：下次在别的目录打开会话，状态栏照样知道该看哪儿。
       // 不记的话，人一换目录，那边就只剩一句「未启用」——正是用户报的那个问题。
@@ -4556,7 +4567,7 @@ function splitRoute(value) {
           verdict: `不在「${FLOW_DIR_NAME}」目录里`,
           issues: [],
           artifacts: stateDir(cwd, args.project),
-          note: flowGateMessage(cwd, settings),
+          note: flowGateMessage(cwd, settings) + (createError === undefined ? '' : `\n\n工作流目录本来该自动建出来的，但建失败了：${createAttempt}\n${createError}\n换个能写的盘，或者把 flowRoot 配成你确定有权限的绝对路径。`),
         }
       }
       // 门控过了就记下来：下次在同一个目录开工，五格能直接沿用，不用再问用户一遍。
