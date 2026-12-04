@@ -917,6 +917,36 @@ function phaseReadKeys(phase) {
 }
 
 /**
+ * 某一阶到底用哪个模型。
+ *
+ * 优先级：flow.yaml 里 phase 的 `model` > project-flow.json 里的 > 继承主对话。
+ * 三者都空就是「跟主对话走」——空串在这个插件里一直是这个意思，不是「没设」。
+ *
+ * 只在调用点算，不缓存到模块变量：两个项目可以同时跑（maxConcurrentProjects=2），
+ * 一个项目级的状态放在模块上就会串。
+ */
+export function stageModelOf(settings, flow, stageNo, fallback) {
+  const phase = flow?.phases?.[stageNo - 1]
+  const configured = phase !== undefined && phase !== null && typeof phase.model === 'object' && phase.model !== null
+    ? phase.model
+    : null
+  const fromPhase = key => {
+    if (configured === null) return ''
+    const value = configured[key]
+    return typeof value === 'string' ? value.trim() : ''
+  }
+  const phaseProvider = fromPhase('provider')
+  const phaseModel = fromPhase('model')
+  return {
+    provider: settings.provider,
+    llmProvider: phaseProvider !== '' ? phaseProvider : fallback.llmProvider,
+    model: phaseModel !== '' ? phaseModel : fallback.model,
+    // 这个模型是 flow.yaml 指定的，还是配置里来的——回退日志要说清是谁的锅。
+    source: phaseModel !== '' ? 'flow.yaml' : fallback.llmProvider === '' && fallback.model === '' ? 'inherit' : 'config',
+  }
+}
+
+/**
  * Reject a project name that would escape `.project-flow`.
  *
  * The name becomes a directory component, and it arrives from a model or a
@@ -1436,23 +1466,28 @@ async function runStage(ctx, options) {
     try {
       let activation
       let used = routes[0]
-      let firstError
+      // 每级失败都留一条，不只是第一个：三级都试过之后，用户要知道是哪一级
+      // 顶住了。只记 firstError 的话，「配置那个起不来」会把「继承主对话也起不来」
+      // 吞掉，日志上看着像一次成功回退。
+      const failures = []
       for (const route of routes) {
         try {
           activation = await start(route)
           used = route
           break
         } catch (error) {
-          firstError ??= error
+          failures.push({ route, error })
         }
       }
-      if (activation === undefined) throw firstError ?? new Error('所有路由都起不来')
+      if (activation === undefined) throw failures[0]?.error ?? new Error('所有路由都起不来')
       const describe = route => route.model === ''
         ? '主对话模型'
         : `${route.llmProvider === '' ? route.provider : route.llmProvider}/${route.model}`
       if (used !== routes[0]) {
-        routeNote = `${label}：${describe(routes[0])} 起不来`
-          + `（${messageOf(firstError).slice(0, 160)}），已改走 ${describe(used)}`
+        routeNote = `${label}｜` + failures
+          .map(item => `tried=${describe(item.route)} reason=${messageOf(item.error).slice(0, 120)}`)
+          .join('；')
+          + `｜fellBackTo=${describe(used)}`
       }
 
       let outcome = await settle(activation)
@@ -5008,10 +5043,15 @@ function splitRoute(value) {
       // 规划不再从内存拿 intent 变量，而是读刚落的 Requirement.md——
       // 这样它和用户之间就只剩这一个文件。
       const requirementText = await readArtifact(cwd, project, ARTIFACT.requirement)
-      const planned = await runStage(ctx, stageOptions({
-        provider: settings.provider,
+      // flow.yaml 里 plan 环节写了 model 就用它，没写就用配置里的。
+      const planRoute = stageModelOf(settings, (await resolveFlow(cwd, project)).flow, 2, {
         llmProvider: settings.planProvider,
         model: settings.planModel,
+      })
+      const planned = await runStage(ctx, stageOptions({
+        provider: planRoute.provider,
+        llmProvider: planRoute.llmProvider,
+        model: planRoute.model,
         label: `${project} 规划`,
         stageKey: 'plan',
         prompt: PLANNER_PROMPT(requirementText, constraints, (await listFiles(cwd)).join('\n'))
@@ -5087,10 +5127,16 @@ function splitRoute(value) {
         })
         // The pre-build snapshot is what "roll this attempt back" means later.
         const before = await snap(`实施前 R${rework + 1}`)
-        const built = await runStage(ctx, stageOptions({
-          provider: settings.provider,
+        // 返工循环里每轮都算一次：flow.yaml 里的 model 是这一轮的真相，
+        // 不在循环外缓存——中途改了配置，下一轮就该按新的来。
+        const buildRoute = stageModelOf(settings, (await resolveFlow(cwd, project)).flow, 3, {
           llmProvider: settings.buildProvider,
           model: settings.buildModel,
+        })
+        const built = await runStage(ctx, stageOptions({
+          provider: buildRoute.provider,
+          llmProvider: buildRoute.llmProvider,
+          model: buildRoute.model,
           // 轮次用 rework+1：rework 是「已经返工过几次」，返工 1 次说明这是第 2 轮。
           // 之前写成 R${rework}，结果快照说「实施前 R2」、日志标签说「实施 R1」，
           // 对着日志数轮次会数错。
@@ -5407,10 +5453,14 @@ function splitRoute(value) {
         await logLine(cwd, project, `质检输入：${preview.note}`)
       }
 
-      const checked = await runStage(ctx, stageOptions({
-        provider: settings.provider,
+      const checkRoute = stageModelOf(settings, (await resolveFlow(cwd, project)).flow, 4, {
         llmProvider: settings.checkProvider,
         model: settings.checkModel,
+      })
+      const checked = await runStage(ctx, stageOptions({
+        provider: checkRoute.provider,
+        llmProvider: checkRoute.llmProvider,
+        model: checkRoute.model,
         label: `${project} 质检${rework === 0 ? '' : ` R${rework}`}`,
         stageKey: 'check',
         // 质检只读三个文件加一份 diff，不碰内存里的 intent / planText / buildSummary。
@@ -6386,6 +6436,9 @@ async function decorateCost(result, settings, requirements, cwd) {
         return { ok: false, line: `不认识的阶段「${args.stage}」。用 规划 / 实施 / 质检。` }
       }
       const value = (args.model ?? '').trim()
+      // 写错名字当场拒，别等跑起来才在回退日志里看见。
+      const unknown = await unknownModelMessage(value)
+      if (unknown !== undefined) return { ok: false, line: unknown }
       if (value === '' || value === '清空' || value === 'reset') {
         await writeOverride({ [key]: '' })
         return { ok: true, line: `已把「${args.stage}」恢复成继承当前模型，立即生效。` }
@@ -6491,6 +6544,34 @@ async function decorateCost(result, settings, requirements, cwd) {
       }
     }
     return { providers: groups.filter(group => group.models.length > 0 || group.failed === true) }
+  }
+
+  /**
+   * 模型名写错要在保存时拦住，不能等跑起来才在回退日志里看见。
+   *
+   * 只有真探到列表时才校验。一个都探不出来（llm 服务没起、profile 里没配模型）
+   * 就放行——那种情况下拦人等于把人锁死在配置界面外面，而错名字本来也有
+   * 三级回退兜着。
+   *
+   * 三种写法都认：`kimi`、`workbuddy/kimi`、`workbuddy kimi`。用户记不清
+   * 该带不带 provider 前缀，不该因为写法差异被判「模型不存在」。
+   */
+  const unknownModelMessage = async model => {
+    if (typeof model !== 'string' || model.trim() === '') return undefined
+    const wanted = model.trim()
+    const catalog = await listModelCatalog()
+    const known = []
+    for (const group of catalog.providers ?? []) {
+      for (const item of group.models ?? []) {
+        if (typeof item.id !== 'string' || item.id === '') continue
+        known.push(item.id, `${group.id}/${item.id}`, `${group.id} ${item.id}`)
+      }
+    }
+    if (known.length === 0) return undefined
+    const lower = wanted.toLowerCase()
+    if (known.some(id => id.toLowerCase() === lower)) return undefined
+    const unique = [...new Set(known)]
+    return `模型「${wanted}」不在本机可用列表里，没有写入。可用的有：\n${unique.map(id => `  ${id}`).join('\n')}`
   }
 
   /**

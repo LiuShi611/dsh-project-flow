@@ -48,9 +48,18 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 - 没有 `flow.yaml` 时走内置四阶，`slice(3, -1)` 切出空数组，一个额外阶段都不跑——行为和 0.8.x 逐条一致，由 `run-all.mjs` 那 28 套守着。
 - 额外环节没写 `instructions` 会给一条提醒，跑起来则跳过并记日志，不拿空 prompt 硬起子会话。
 
+### T6 · 阶段级模型路由
+
+- **每一阶可以单独配模型了**：`flow.yaml` 的 phase 上写 `model: { provider, model }`，这一阶就用它。优先级 phase 配置 > `project-flow.json` > 继承主对话；三个都空还是「跟主对话走」，空串的语义没变。
+- 接入点是规划、实施、质检三处。实施段在返工循环里每轮重新算一次——中途改了配置，下一轮就按新的来。
+- 审美采集（`stageKey: 'search'`）不吃这个覆盖：它不是四阶里的任何一阶。
+- **回退日志改成每级都记**：`tried=<哪一级> reason=<为什么>｜fellBackTo=<落到哪>。以前只留第一个错误，「配置那个起不来」会把「继承主对话也起不来」吞掉，日志上看着像一次成功回退。
+- **模型名写错当场拒**：`project_set_model` 保存前查本机模型目录，不在就拒绝并列出可用的，不再等跑起来才在回退日志里看见。三种写法都认（`kimi`、`workbuddy/kimi`、`workbuddy kimi`）；一个模型都探不到时放行——那时候拦人等于把人锁在配置外面。
+- **没做**：`/flow-set 模型 <phase> <model>` 写 `flow.yaml` 的入口。现在 `/flow-set` 改的仍是 `project-flow.json`。
+
 ### 测试
 
-`run-all.mjs` 从 21 套涨到 **28 套**，全部通过：新增 `qa-assertions.test.mjs`、`assertions-e2e.mjs`、`issue-loop.test.mjs`、`issues-e2e.mjs`、`patch-ledger.test.mjs`、`flow-schema.test.mjs`、`extra-phase.test.mjs`。
+`run-all.mjs` 从 21 套涨到 **29 套**，全部通过：新增 `qa-assertions.test.mjs`、`assertions-e2e.mjs`、`issue-loop.test.mjs`、`issues-e2e.mjs`、`patch-ledger.test.mjs`、`flow-schema.test.mjs`、`extra-phase.test.mjs`、`stage-model.test.mjs`。
 
 ---
 
