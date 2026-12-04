@@ -861,6 +861,113 @@ function stateDir(cwd, project) {
   return join(cwd, '.project-flow', project)
 }
 
+// ── 完成契约 ────────────────────────────────────────────────────
+//
+// 长任务跨压缩之后，模型容易忘掉第 1 阶确认过的要求和禁改范围，后半段
+// 开始自由发挥。这里把「要做什么、不许碰什么、什么算做完」存成一份文件，
+// 每一阶都重新塞进 prompt——压缩带走的是对话，带不走磁盘。
+//
+// 长度上限 1200 字符是硬的：这段要进每一阶的 prompt，太长就把真正的内容挤掉了。
+
+const CONTRACT_FILE = 'contract.json'
+const CONTRACT_MAX_CHARS = 1200
+
+const filled = value => typeof value === 'string' && value.trim() !== ''
+
+/**
+ * 契约指纹。
+ *
+ * 只覆盖三份内容，不含创建时间之类的噪音——同内容必须同指纹，
+ * 否则「契约被换了」会天天误报。
+ */
+export function contractSha(contract) {
+  const basis = JSON.stringify({
+    requirements: Array.isArray(contract?.requirements) ? contract.requirements : [],
+    forbidden: Array.isArray(contract?.forbidden) ? contract.forbidden : [],
+    doneWhen: Array.isArray(contract?.doneWhen) ? contract.doneWhen : [],
+  })
+  return createHash('sha256').update(basis, 'utf8').digest('hex')
+}
+
+export async function readContract(cwd, project) {
+  try {
+    const parsed = JSON.parse(await readFile(join(stateDir(cwd, project), CONTRACT_FILE), 'utf8'))
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+    return parsed
+  } catch {
+    return undefined
+  }
+}
+
+export async function writeContract(cwd, project, input) {
+  const dir = stateDir(cwd, project)
+  await mkdir(dir, { recursive: true })
+  const next = {
+    requirements: Array.isArray(input?.requirements) ? input.requirements.filter(filled).map(item => item.trim()) : [],
+    forbidden: Array.isArray(input?.forbidden) ? input.forbidden.filter(filled).map(item => item.trim()) : [],
+    doneWhen: Array.isArray(input?.doneWhen) ? input.doneWhen.filter(filled).map(item => item.trim()) : [],
+  }
+  next.sha = contractSha(next)
+  await writeFileAtomic(join(dir, CONTRACT_FILE), `${JSON.stringify(next, null, 2)}\n`)
+  return next
+}
+
+/**
+ * 把契约压成一段 prompt。
+ *
+ * 超长时的砍法有顺序：先砍「算做完」，再砍要求（从最后一条往前砍），
+ * 禁改项最后砍。理由是禁改项一旦被砍掉，越界就没人拦得住——那是这份契约
+ * 唯一能造成实际损失的地方，宁可少讲两条要求。
+ */
+export function contractBlock(contract) {
+  if (contract === undefined || contract === null) return ''
+  const reqs = Array.isArray(contract.requirements) ? contract.requirements : []
+  const forbidden = Array.isArray(contract.forbidden) ? contract.forbidden : []
+  const done = Array.isArray(contract.doneWhen) ? contract.doneWhen : []
+  if (reqs.length === 0 && forbidden.length === 0 && done.length === 0) return ''
+
+  const build = (r, f, d) => [
+    '## 这次任务的约定（每阶都重贴，压缩后也还在）',
+    ...(r.length === 0 ? [] : ['要求：', ...r.map((line, index) => `${index + 1}. ${line}`)]),
+    ...(d.length === 0 ? [] : ['算做完：', ...d.map(line => `- ${line}`)]),
+    ...(f.length === 0 ? [] : ['不许碰（碰了要回滚）：', ...f.map(line => `- ${line}`)]),
+  ].join('\n')
+
+  let text = build(reqs, forbidden, done)
+  if (text.length <= CONTRACT_MAX_CHARS) return text
+
+  text = build(reqs, forbidden, [])
+  if (text.length <= CONTRACT_MAX_CHARS) return text
+
+  let keep = reqs.length
+  while (keep > 0 && build(reqs.slice(0, keep), forbidden, []).length > CONTRACT_MAX_CHARS) keep -= 1
+  text = build(reqs.slice(0, keep), forbidden, [])
+  if (text.length <= CONTRACT_MAX_CHARS) return text
+
+  // 要求砍光还超，就只剩禁改项。这条再长也不砍——它是底线。
+  text = ['## 这次任务的约定', '不许碰（碰了要回滚）：', ...forbidden.map(line => `- ${line}`)].join('\n')
+  return text.length <= CONTRACT_MAX_CHARS ? text : text.slice(0, CONTRACT_MAX_CHARS)
+}
+
+/**
+ * 判断一个路径有没有踩到禁改项。
+ *
+ * 比的是「规范化之后的前缀或相等」——用户写 `src/legacy`，那 `src/legacy/a.ts`
+ * 也算踩。反过来写 `src/legacy/a.ts` 不该把整个目录判进来。
+ * 反斜杠统一成正斜杠，不然同一个路径在 Windows 上会有两种写法。
+ */
+export function hitsForbidden(filePath, forbidden) {
+  if (typeof filePath !== 'string' || filePath === '') return ''
+  const norm = value => value.replace(/\\+/gu, '/').replace(/\/+$/u, '').toLowerCase()
+  const target = norm(filePath)
+  for (const entry of Array.isArray(forbidden) ? forbidden : []) {
+    const rule = norm(String(entry))
+    if (rule === '') continue
+    if (target === rule || target.startsWith(`${rule}/`)) return String(entry)
+  }
+  return ''
+}
+
 // ── 声明式流程 ──────────────────────────────────────────────────
 //
 // 四阶以前是写死的：想加一个「安全评审」阶，或者换某一阶读哪些文件，
