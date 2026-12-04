@@ -57,9 +57,16 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 - **模型名写错当场拒**：`project_set_model` 保存前查本机模型目录，不在就拒绝并列出可用的，不再等跑起来才在回退日志里看见。三种写法都认（`kimi`、`workbuddy/kimi`、`workbuddy kimi`）；一个模型都探不到时放行——那时候拦人等于把人锁在配置外面。
 - **没做**：`/flow-set 模型 <phase> <model>` 写 `flow.yaml` 的入口。现在 `/flow-set` 改的仍是 `project-flow.json`。
 
+### T5 · 面板（数据层）
+
+- `/panel` 每个项目多带一个 `report`：还开着的问题清单（`id`/`severity`/`location`/`claim`/`detect`）、断言的分类计数（pass/fail/unverified）、挂掉的那几条命令（带退出码）。
+- 新增 `parseAssertionBlock()`，从 `QA_Report.md` 前置块读断言，和 `parseIssueBlock()` 同一个路子。`stdoutTail` 只判有无，不读内容——整段 stdout 塞进面板没法看。
+- 读不到报告返回空结构，不抛：没跑过质检的项目本来就没有这份文件。
+- **界面还没动**。DSH 客户端只暴露 `conversation.session.header.actions` 一个插槽，没有侧栏位；面板内容打算扩展现有的弹出层，不新增路由。
+
 ### 测试
 
-`run-all.mjs` 从 21 套涨到 **29 套**，全部通过：新增 `qa-assertions.test.mjs`、`assertions-e2e.mjs`、`issue-loop.test.mjs`、`issues-e2e.mjs`、`patch-ledger.test.mjs`、`flow-schema.test.mjs`、`extra-phase.test.mjs`、`stage-model.test.mjs`。
+`run-all.mjs` 从 21 套涨到 **30 套**，全部通过：新增 `qa-assertions.test.mjs`、`assertions-e2e.mjs`、`issue-loop.test.mjs`、`issues-e2e.mjs`、`patch-ledger.test.mjs`、`flow-schema.test.mjs`、`extra-phase.test.mjs`、`stage-model.test.mjs`、`panel-report.test.mjs`。
 
 ---
 

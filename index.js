@@ -2539,6 +2539,55 @@ export function normalizeIncomingIssues(raw) {
 }
 
 /**
+ * 从 QA_Report.md 的前置块里把 assertions 读回来。
+ *
+ * 和 parseIssueBlock 一个路子：只认 assertions: 那一段，别的不碰。
+ * 面板要显示「哪条命令挂了、退出码多少」，光一个 fail 计数说不出事。
+ *
+ * stdoutTail 是 `|` 块，可能是好几行，这里不读内容——面板只显示有没有输出、
+ * 失败时给个入口让人去看原文件。把整段 stdout 塞进面板反而没法看。
+ */
+export function parseAssertionBlock(text) {
+  const { front } = splitFrontMatter(text)
+  if (front === '') return []
+  const rows = []
+  let inBlock = false
+  let current
+  for (const rawLine of front.split(/\r?\n/u)) {
+    const line = rawLine.replace(/\s+$/u, '')
+    if (/^assertions\s*:\s*(\[\])?\s*$/u.test(line)) {
+      inBlock = true
+      continue
+    }
+    // 顶格的非空行意味着这一段结束了。
+    if (inBlock && /^[A-Za-z_]\w*\s*:/u.test(line)) {
+      inBlock = false
+      current = undefined
+    }
+    if (!inBlock) continue
+    const start = /^\s*-\s*req\s*:\s*(.+)$/u.exec(line)
+    if (start !== null) {
+      const req = Number.parseInt(unquoteScalar(start[1]), 10)
+      current = { req: Number.isInteger(req) ? req : rows.length + 1 }
+      rows.push(current)
+      continue
+    }
+    if (current === undefined) continue
+    const field = /^\s+(cmd|exit|durationMs|status)\s*:\s*(.*)$/u.exec(line)
+    if (field === null) continue
+    const [, key, rawValue] = field
+    const value = unquoteScalar(rawValue)
+    if (key === 'cmd') current.cmd = value
+    else if (key === 'status') current.status = value
+    else {
+      const num = Number.parseInt(value, 10)
+      current[key] = Number.isInteger(num) ? num : null
+    }
+  }
+  return rows
+}
+
+/**
  * 从 QA_Report.md 的前置块里把 issues 读回来。
  *
  * 读回来是为了「上一轮那条」还认得出来：跨轮的 id、closed 不许复活、
@@ -3825,6 +3874,57 @@ async function watchRootOf(cwd, settings) {
  * 客户端自己也能从 .project-flow 里读，但这个函数让模型和命令也能问
  * 「现在什么状态」，两边口径一致。
  */
+/**
+ * 面板要的那一小份报告摘要。
+ *
+ * 不返回全文：面板一屏放不下，QA_Report.md 本身是给人读的散文。
+ * 只留三样——还开着的问题、断言的分类计数、挂掉的那几条命令。
+ *
+ * 读不到就返回空结构，不报错：没跑过质检的项目本来就没有这份报告。
+ */
+async function panelReportOf(watch, name) {
+  let text
+  try {
+    text = await readArtifact(watch, name, ARTIFACT.qa)
+  } catch {
+    text = undefined
+  }
+  const empty = { issues: [], assertions: { total: 0, pass: 0, fail: 0, unverified: 0 }, failed: [] }
+  if (typeof text !== 'string' || text.trim() === '') return empty
+
+  const all = parseIssueBlock(text)
+  const assertions = parseAssertionBlock(text)
+  const count = status => assertions.filter(item => item.status === status).length
+  return {
+    issues: all
+      .filter(item => item.status === 'open' || item.status === 'reopened')
+      .map(item => ({
+        id: typeof item.id === 'string' ? item.id : '',
+        severity: typeof item.severity === 'string' ? item.severity : '',
+        location: typeof item.location === 'string' ? item.location.slice(0, 120) : '',
+        claim: typeof item.claim === 'string' ? item.claim.slice(0, 160) : '',
+        detect: typeof item.detect === 'string' ? item.detect.slice(0, 160) : '',
+        status: item.status,
+      })),
+    assertions: {
+      total: assertions.length,
+      pass: count('pass'),
+      fail: count('fail'),
+      unverified: count('unverified'),
+    },
+    // 挂掉的命令单独拎出来。面板上要显示「哪一条、退出码多少」——
+    // 只说「失败 1 条」等于让人再去翻文件。
+    failed: assertions
+      .filter(item => item.status === 'fail' || item.status === 'timeout' || item.status === 'denied')
+      .map(item => ({
+        req: item.req,
+        cmd: typeof item.cmd === 'string' ? item.cmd.slice(0, 160) : '',
+        exit: Number.isInteger(item.exit) ? item.exit : null,
+        status: item.status,
+      })),
+  }
+}
+
 export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
   const watch = await watchRootOf(cwd, settings)
   const inside = insideFlow(cwd, settings)
@@ -3878,6 +3978,11 @@ export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
       interruptedAt: state.interruptedAt ?? null,
       updatedAt: state.updatedAt ?? null,
       verdict: typeof state.verdict === 'string' ? state.verdict : '',
+      // 面板要能看到「还差哪几条」「哪条命令没过」。光有一个 open 数字
+      // 说不出事，用户还得去翻 QA_Report.md——那正是这个面板想省掉的一步。
+      //
+      // 读不到就返回空数组，不报错：没跑过质检的项目本来就没有这份报告。
+      report: await panelReportOf(watch, name),
     })
   }
   const snapshot = {
