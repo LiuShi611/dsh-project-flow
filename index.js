@@ -4880,6 +4880,21 @@ async function decorateCost(result, settings, requirements, cwd) {
     // 都能对 127.0.0.1 发一条简单请求。跨域拿不到响应体，可 ?cwd= 是请求方
     // 可控的，靠响应大小和耗时就能一位一位地问出某个路径下有没有项目。
     // 这层壳只放同源页面和地址栏直开，别的来源一律 403。
+    // 宿主的准入检查。DSH 的 connection 服务自己有 Host/Origin 围栏和浏览器
+    // 会话，它比下面这层更权威：它判跨站就一律拒。
+    // 它回 401 只表示「这个请求没带浏览器会话」——地址栏直开、curl、桌面端
+    // 都可能没有那个 cookie，本地诊断还要用，所以不拿 401 当拒绝。
+    // 老版本宿主没有这个服务，就只靠下面这层自己判。
+    const hostRejection = req => {
+      try {
+        const connection = webCtx.get('connection')
+        if (connection === undefined || typeof connection.requestRejection !== 'function') return undefined
+        return connection.requestRejection(req)
+      } catch {
+        return undefined
+      }
+    }
+
     const localOnly = handler => (req, res) => {
       const site = req.headers['sec-fetch-site']
       if (typeof site === 'string' && site !== 'same-origin' && site !== 'none') {
@@ -4902,6 +4917,12 @@ async function decorateCost(result, settings, requirements, cwd) {
           res.end('cross-site blocked')
           return
         }
+      }
+      // 宿主说是跨站，就按跨站拒；401 不算拒绝，见上面 hostRejection 的说明。
+      if (hostRejection(req) === 403) {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('cross-site blocked')
+        return
       }
       return handler(req, res)
     }
