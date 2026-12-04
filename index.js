@@ -689,24 +689,28 @@ class StopRequested extends Error {
 }
 
 /** Resolve the parent conversation's working directory without a hard dependency. */
-function cwdOf(ctx, agent) {
+export function cwdOf(ctx, agent) {
   const candidates = []
   if (agent !== undefined) {
+    // 会话自己记的 cwd 排第一：那才是用户在左边工作区里选的那个文件夹。
+    //
+    // workingDirectory 服务排在后面当兜底——它有时候给的是「进程启动目录」，
+    // 不是会话目录。照它算，用户在左边切到 D:\我的项目，插件拿到的还是
+    // C:\...\default-workspace，于是工作流建在默认工作区、状态栏也显示那儿。
+    // 用户报的「只有默认工作区」就是这个。
+    const recorded = agent.session?.header?.cwd
+    if (typeof recorded === 'string' && isAbsolute(recorded)) candidates.push(recorded)
     const workingDirectory = ctx.get('workingDirectory')
     if (workingDirectory !== undefined) {
       try {
         candidates.push(workingDirectory.get(agent.session))
       } catch {
-        // 拿不到就靠下面那个来源
+        // 拿不到就靠上面那个来源
       }
     }
-    const recorded = agent.session?.header?.cwd
-    if (typeof recorded === 'string' && isAbsolute(recorded)) candidates.push(recorded)
   }
   const valid = candidates.filter(item => typeof item === 'string' && item !== '')
-  // 两个来源打架时，优先选那个真在「工作流」里的。
-  // workingDirectory 有时给的是进程启动目录而不是会话目录，照它算就会得出
-  // 「工作流目录也算不在工作流里」——用户看到的状态栏永远是「未启用」。
+  // 两个来源打架时，优先选那个真在「工作流」里的——那是明确的意图信号。
   const inFlow = valid.find(item => item.split(/[\\/]+/u).includes(FLOW_DIR_NAME))
   return inFlow ?? valid[0] ?? process.cwd()
 }
@@ -1175,15 +1179,58 @@ export function flowModeOf(settings) {
 }
 
 /**
+ * 这个路径是不是落在系统盘上。
+ *
+ * Windows 上系统盘就是 `%SystemDrive%`（通常 C:）。别的平台没这个概念，
+ * 一律返回 false——这条规则是给 Windows 用户省系统盘用的。
+ */
+export function onSystemDrive(target) {
+  if (process.platform !== 'win32') return false
+  const system = (process.env.SystemDrive ?? 'C:').replace(/[\\/]+$/u, '').toLowerCase()
+  const normalized = String(target ?? '').replace(/\\+/gu, '/').toLowerCase()
+  return normalized === system.toLowerCase() || normalized.startsWith(`${system.toLowerCase()}/`)
+}
+
+/**
+ * 找一个能放数据的盘。
+ *
+ * 从 D 往后试：C 装系统和缓存，项目数据不该放那儿。都没有就返回 undefined，
+ * 调用方据此留在原地——单盘机器上没得选，报错也没用。
+ */
+export function pickDataDrive() {
+  if (process.platform !== 'win32') return undefined
+  for (const letter of ['D', 'E', 'F', 'G']) {
+    try {
+      if (existsSync(`${letter}:\\`)) return `${letter}:`
+    } catch {
+      // 这个盘符不可访问，试下一个
+    }
+  }
+  return undefined
+}
+
+/**
  * 工作模式的地盘在哪（只有 strict 模式用它算「应该在的目录」）。
  *
- * `flowRoot` 配了绝对路径就只认那个路径及其子目录；没配就认 cwd 里
- * 名为「工作流」的那一段（cwd 本身叫工作流，或者在某个 …/工作流/ 之下）。
+ * `flowRoot` 配了绝对路径就只认那个路径及其子目录；没配就看 cwd 落在哪个盘——
+ * 系统盘上不建，见下面的说明。
  */
 export function flowRootOf(cwd, settings) {
   const configured = typeof settings.flowRoot === 'string' ? settings.flowRoot.trim() : ''
   if (configured !== '' && isAbsolute(configured)) return resolve(configured)
-  return join(resolve(cwd), configured === '' ? FLOW_DIR_NAME : configured)
+  const base = resolve(cwd)
+  // 不往系统盘上建工作流。
+  //
+  // 用户的默认工作区就在 C 盘（DSH 装在 C，默认工作区跟着走），于是
+  // 「谁的工作区就在谁下面建」等于把项目数据全塞进系统盘。他明确说了
+  // 「默认不要在此盘」——那就是别在 C 盘上建。
+  //
+  // 有别的盘就挪过去（<盘>:\工作流），单盘机器上留在原地。
+  if (onSystemDrive(base)) {
+    const data = pickDataDrive()
+    if (data !== undefined) return join(`${data}${sep}`, FLOW_DIR_NAME)
+  }
+  return join(base, configured === '' ? FLOW_DIR_NAME : configured)
 }
 
 /**
