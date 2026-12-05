@@ -32,6 +32,7 @@ const SUITES = [
   ['停止与继续', 'stop-resume.test.mjs'],
   ['命令把话送到模型', 'steer-command.test.mjs'],
   ['工作流目录门控', 'flow-gate.test.mjs'],
+  ['交付模式', 'delivery-mode.test.mjs'],
   ['状态栏看哪个目录', 'watch-root.test.mjs'],
   ['质检读预览图的路径', 'preview-path.test.mjs'],
   ['diff / 停机说明 / 盲区记忆', 'feedback.test.mjs'],

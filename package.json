@@ -1,8 +1,8 @@
 {
   "name": "dsh-project-flow",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "private": false,
-  "description": "Four-stage project workflow: requirement, plan, build, QA, with an intent gate, a rework loop, self-healing recovery, a watchdog that stops runaway runs, snapshot rollback with a retention cap, a single status light, and a machine-readable Completion_Evidence.json.",
+  "description": "Delivery control for AI coding agents: every requirement gets a runnable check whose exit code decides the verdict, every write goes into a patch ledger so rollback can restore exactly that file, every round leaves a snapshot diff and a machine-readable completion evidence pack, and spend is capped before each call. Two paces: quick (one subagent) for small edits, safe (four gated stages) for long jobs.",
   "type": "module",
   "scripts": {
     "bench": "node bench/run.mjs",

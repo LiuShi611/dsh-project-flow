@@ -54,6 +54,20 @@ export const Config = z.object({
      */
     flowGate: z.string().default('off'),
     /**
+     * 交付模式。
+     *
+     *   safe  —— 规划、实施、质检各开一个子会话，四阶完整走。默认。
+     *   quick —— 跳过规划和质检这两次子会话：任务书直接取 Requirement.md 原文，
+     *            质检在「每条要求都有 check 且全过」时免掉模型复核。
+     *
+     * quick 不省判断，只省两次子会话：命令的退出码照样逐条跑，任何一条没过、
+     * 或者有要求没写 check，就退回派子会话，跟 safe 一样。
+     *
+     * 这是给「改一行配置」「修个错别字」这类活准备的。同一套流程硬套在它们
+     * 身上，用户会觉得还不如直接跟 agent 说话——流程重不重，得配得上这件事。
+     */
+    deliveryMode: z.string().default('safe'),
+    /**
      * 第一次在普通目录开工时，自动把「工作流」目录建出来。
      * 只有 flowGate 为 strict 时才起作用：off / auto 下根本不会走到这一步。
      */

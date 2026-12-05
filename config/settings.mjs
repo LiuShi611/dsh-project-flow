@@ -52,6 +52,9 @@ snapshotExcludes: config.snapshotExcludes ?? '',
 snapshotKeep: Number.isInteger(config.snapshotKeep) ? config.snapshotKeep : 40,
 flowRoot: config.flowRoot ?? '',
 flowGate: config.flowGate ?? 'off',
+// 交付模式：safe 走完整四阶，quick 跳过规划和质检两次子会话。
+// 注意默认值必须和 Config 里的一致，否则 settingsOf() 会把它读成 undefined。
+deliveryMode: normalizeDeliveryMode(config.deliveryMode),
 autoCreateFlowDir: config.autoCreateFlowDir === undefined ? true : config.autoCreateFlowDir,
 // 意图门控强度：off（默认，只由 project_run 自查）/ enforce（注册前置拦截）。
 // 少这一行的时候配置里写什么都没用——settingsOf() 会读成 undefined。
@@ -115,6 +118,21 @@ const readOverride = () => {
     }
   }
   return merged
+}
+
+/**
+ * 交付模式只认 safe 和 quick 两个值。
+ *
+ * 写错（'fast'、'quickmode'、拼错一个字母）一律退回 safe。方向不能反：
+ * 认不出来就当没配，宁可多跑两次子会话，也不能让人以为在完整跑、
+ * 实际上质检被跳过了。
+ *
+ * 大写和小写、前后空格都吃掉：用户手改配置时写 'Quick' 很常见，
+ * 那不该被当成 safe 悄悄降级。
+ */
+export function normalizeDeliveryMode(raw) {
+  const text = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  return text === 'quick' ? 'quick' : 'safe'
 }
 
 export const settingsOf = () => {

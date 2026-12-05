@@ -12,7 +12,7 @@ import { shouldUseDesktop, desktopBuildNote, desktopQaNote } from '../desktop.mj
 import { criteriaInPlay, describeAssertions, gateAssertions, renderQaFrontMatter } from '../checks/assertion.mjs'
 import { allowedCommandsOf, runRequirementChecks } from '../checks/command.mjs'
 import { buildCheckEntries, parseRequirementChecks, renderRequirementChecks, requirementFingerprint, stripInlineCheck } from '../checks/requirement.mjs'
-import { snapshotExcludesOf } from '../config/settings.mjs'
+import { normalizeDeliveryMode, snapshotExcludesOf } from '../config/settings.mjs'
 import { mergeIssueRounds, normalizeIncomingIssues, parseIssueBlock, parseIssueTables, renderFixLog, renderKnownIssues } from '../issues/issue.mjs'
 import { logLine, writeNextStep } from '../persistence/log.mjs'
 import { appendArtifact, contractBlock, readArtifact, readContract, readRequirementFingerprint, readState, resolveFlow, saveArtifact, saveRequirementFingerprint, writeState } from '../persistence/state.mjs'
@@ -32,6 +32,21 @@ export function createPipeline(ctx) {
   const runPipeline = async options => {
     const { cwd, project, intent, requirements, checks, constraints, confirmation, maxRework, parent, signal, seed, settings, healed, mode, watchdog } = options
     const artifacts = stateDir(cwd, project)
+
+    /**
+     * 交付模式。
+     *
+     *   safe（默认）—— 规划、实施、质检各开一个子会话，四阶完整走。
+     *   quick        —— 跳过规划和质检这两次子会话：任务书直接用 Requirement.md
+     *                   原文，质检只在「每条要求都有 check 且全过」时才免掉模型。
+     *
+     * quick 省的是两次子会话的钱和时间，不是省掉判断：命令的退出码照样逐条跑，
+     * 有任何一条没过、或者有要求压根没写 check，立刻退回派子会话，跟 safe 一样。
+     *
+     * 为什么要有这个：一件「把日志级别从 info 改成 debug」的小事，也走完整四阶的话，
+     * 用户会觉得还不如直接跟 agent 说。流程重不重，取决于它配不配得上这件事。
+     */
+    const quickMode = normalizeDeliveryMode(settings.deliveryMode) === 'quick'
     const routeNotes = []
     const noteRoute = note => {
       if (typeof note === 'string' && note !== '' && !routeNotes.includes(note)) routeNotes.push(note)
@@ -395,16 +410,38 @@ export function createPipeline(ctx) {
       // 契约现场读一次，不引用外层变量——规划段和写契约那段不在同一个函数作用域里，
 // 之前 activeFlow 就是这么踩的：看着在同一个函数，实际不是。
       const plannerContract = contractBlock(await readContract(cwd, project))
-      const planned = await runStage(ctx, stageOptions({
-        provider: planRoute.provider,
-        llmProvider: planRoute.llmProvider,
-        model: planRoute.model,
-        label: `${project} 规划`,
-        stageKey: 'plan',
-        prompt: `${plannerContract}${plannerContract === '' ? '' : '\n\n'}${PLANNER_PROMPT(requirementText, constraints, (await listFiles(cwd)).join('\n'))}`
-          + (aesthetic.enabled === true ? `${planNote(aesthetic.carriers)}\n${ceilingPlanNote(aesthetic.carriers)}\n${describePatterns(patterns)}` : '')
-          + domainPlanNote(domain),
-      }))
+      // ── 快速模式：不派规划子会话 ──────────────────────────────
+      //
+      // 只把「派子会话」这一步换掉，后面的解析、落盘、任务书检查、实施、质检
+      // 一个字都不用改。这样两条模式共用同一条流水，不会分叉出第二套行为——
+      // 分叉过的代码最后一定有一边没人维护。
+      //
+      // 拿 Requirement.md 原文当任务书是够的：第 1 阶已经把「要什么、判据是
+      // 什么」问清楚了，规划的价值主要在长任务上拆步骤，小修小改不值一次子会话。
+      const planned = quickMode
+        ? {
+          ok: true,
+          stopReason: 'completed',
+          routeNote: '',
+          text: JSON.stringify({
+            plan: '快速模式：跳过规划。任务书直接取 Requirement.md 原文。',
+            buildTicket: requirementText ?? '',
+          }),
+        }
+        : await runStage(ctx, stageOptions({
+          provider: planRoute.provider,
+          llmProvider: planRoute.llmProvider,
+          model: planRoute.model,
+          label: `${project} 规划`,
+          stageKey: 'plan',
+          prompt: `${plannerContract}${plannerContract === '' ? '' : '\n\n'}${PLANNER_PROMPT(requirementText, constraints, (await listFiles(cwd)).join('\n'))}`
+            + (aesthetic.enabled === true ? `${planNote(aesthetic.carriers)}\n${ceilingPlanNote(aesthetic.carriers)}\n${describePatterns(patterns)}` : '')
+            + domainPlanNote(domain),
+        }))
+      if (quickMode) {
+        await writeState(cwd, project, { stage: 2, status: 'plan-skipped' })
+        await logLine(cwd, project, '快速模式：跳过规划，按 Requirement.md 直接实施')
+      }
       noteRoute(planned.routeNote)
       await watchdog?.afterStage(planned)
       await recordCost()
@@ -935,22 +972,44 @@ export function createPipeline(ctx) {
         llmProvider: settings.checkProvider,
         model: settings.checkModel,
       })
-      const checked = await runStage(ctx, stageOptions({
-        provider: checkRoute.provider,
-        llmProvider: checkRoute.llmProvider,
-        model: checkRoute.model,
-        label: `${project} 质检${rework === 0 ? '' : ` R${rework}`}`,
-        stageKey: 'check',
-        // 质检只读三个文件加一份 diff，不碰内存里的 intent / planText / buildSummary。
-        // 它要判断的是「落盘的东西够不够」，不是「有人在对话里说了什么」。
-        // diff 从快照仓库算，是这一轮真实改了什么——自述可以说假话，diff 不会。
-        // 视觉类任务还要把预览图一并塞进去：看不见就别评。
-        prompt: qaText,
-        promptParts: qaText === '' ? undefined : [
-          { type: 'text', text: qaText },
-          ...preview.parts,
-        ],
-      }))
+      // ── 快速模式：判据说清了就不派质检子会话 ──────────────────────
+      //
+      // 只在「每条要求都有 check，而且这次全过」时才跳过。这不是放水：
+      // 退出码已经逐条回答了「做到没有」，模型再来一遍只是复述。
+      // 反过来说，只要有一条没过、或者有要求没写 check，就老老实实派子会话，
+      // 和完整模式一模一样。
+      const quickQa = quickMode && criteriaInPlay(assertions) && gate.verdict === 'PASS'
+      if (quickQa) {
+        await logLine(cwd, project, '快速模式：check 全过，跳过质检子会话')
+      }
+      const checked = quickQa
+        ? {
+          ok: true,
+          stopReason: 'completed',
+          routeNote: '',
+          // 形状要和模型返回的一致，后面 parseJsonBlock 才认得出来
+          text: JSON.stringify({
+            verdict: 'PASS',
+            issues: [],
+            note: '快速模式：Requirement.md 里的 check 全过，没有派质检子会话复核',
+          }),
+        }
+        : await runStage(ctx, stageOptions({
+          provider: checkRoute.provider,
+          llmProvider: checkRoute.llmProvider,
+          model: checkRoute.model,
+          label: `${project} 质检${rework === 0 ? '' : ` R${rework}`}`,
+          stageKey: 'check',
+          // 质检只读三个文件加一份 diff，不碰内存里的 intent / planText / buildSummary。
+          // 它要判断的是「落盘的东西够不够」，不是「有人在对话里说了什么」。
+          // diff 从快照仓库算，是这一轮真实改了什么——自述可以说假话，diff 不会。
+          // 视觉类任务还要把预览图一并塞进去：看不见就别评。
+          prompt: qaText,
+          promptParts: qaText === '' ? undefined : [
+            { type: 'text', text: qaText },
+            ...preview.parts,
+          ],
+        }))
       noteRoute(checked.routeNote)
       await watchdog?.afterStage(checked)
       await recordCost()
