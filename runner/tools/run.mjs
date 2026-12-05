@@ -12,7 +12,7 @@ import { pfState } from '../../state/registry.mjs'
 import { readState, writeRememberedContext } from '../../persistence/state.mjs'
 import { settingsOf } from '../../config/settings.mjs'
 import { stateDir } from '../../shared/util.mjs'
-import { statusLine } from '../../workspace/panel.mjs'
+import { statusLine, writePanelFile } from '../../workspace/panel.mjs'
 
 export function create(ctx, rt) {
   const executeRun = createExecuteRun(ctx, rt)
@@ -219,6 +219,15 @@ const runTool = defineTool({
       blindspots: confirmation.blindspots,
       assumptions: confirmation.assumptions,
     })
+    // 跑完（不管成没成）都刷一次面板数据。
+    //
+    // 以前只有 /flow 和 /flow-set 这两条斜杠命令会写 panel.json，走工具这条路
+    // 一次都不写——于是「已经开了工作模式，状态栏却什么都没变」。斜杠命令和工具
+    // 是同一个能力的两个入口，表现不该差这么多。
+    const finish = result => {
+      void writePanelFile(cwd, settings).catch(() => undefined)
+      return result
+    }
     // 幂等入口：同一个项目再调一次 project_run，不该把已经跑过的段推倒重来。
     // 有未完成的 state 就自动接上去，要真正重开才传 restart: true。
     if (args.restart !== true) {
@@ -234,7 +243,7 @@ const runTool = defineTool({
             parent,
             signal: exec.signal,
             mode: `${plan.options.mode}（project_run 自动续跑）`,
-          }).then(result => decorateCost(result, settings, args.requirements, cwd))
+          }).then(result => decorateCost(result, settings, args.requirements, cwd)).then(finish)
         }
       }
     }
@@ -253,7 +262,7 @@ const runTool = defineTool({
       signal: exec.signal,
       seed: undefined,
       mode: 'run',
-    }).then(result => decorateCost(result, settings, args.requirements, cwd))
+    }).then(result => decorateCost(result, settings, args.requirements, cwd)).then(finish)
   },
 })
 

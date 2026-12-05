@@ -208,7 +208,7 @@ export {
   listSnapshots,
   gitAvailable,
 } from './snapshot/repo.mjs'
-export { previewImageParts, collectPreviewParts, panelSnapshot } from './workspace/panel.mjs'
+export { previewImageParts, collectPreviewParts, panelSnapshot, writePanelFile } from './workspace/panel.mjs'
 export { steerInstruction } from './commands/steer.mjs'
 
 // config 里的 settingsOf 对外仍叫这个名字，语义没变。

@@ -10,7 +10,7 @@
  */
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, writeFile, rm, mkdtemp } from 'node:fs/promises'
+import { mkdir, writeFile, rm, mkdtemp, readFile } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -165,4 +165,34 @@ test('门控没被放松：inside 仍然只看当前目录', async () => {
   assert.equal(strict.inside, false)
   const off = await mod.panelSnapshot(otherDir, { ...SETTINGS, flowGate: 'off' })
   assert.equal(off.inside, true)
+})
+
+test('★ 面板写到状态栏正在看的那个目录，不写会话当前目录', async () => {
+  // 原来的 bug：在用项目子目录里干活时，writePanelFile 把 panel.json 写进了
+  // 那个子目录，而状态栏读的是工作流根——项目在跑、状态栏一动不动。
+  const proj = join(flowDir, 'newproj')
+  await mkdir(proj, { recursive: true })
+  const written = await mod.writePanelFile(proj, SETTINGS)
+  assert.ok(written !== undefined, '在工作流范围内就该写')
+
+  const atRoot = await readFile(join(flowDir, '.project-flow', 'panel.json'), 'utf8')
+  assert.equal(JSON.parse(atRoot).routes.plan, '继承主对话')
+  // 子目录里不许有自己的那份
+  await assert.rejects(
+    () => readFile(join(proj, '.project-flow', 'panel.json'), 'utf8'),
+    '会话目录下不该再冒出一份 panel.json',
+  )
+})
+
+test('★ 不在工作流范围内：一个字节都不写', async () => {
+  // 默认工作区里改模型不该在那边点亮状态栏
+  const before = await readFile(join(flowDir, '.project-flow', 'panel.json'), 'utf8')
+  const out = await mod.writePanelFile(otherDir, SETTINGS)
+  assert.equal(out, undefined)
+  const after = await readFile(join(flowDir, '.project-flow', 'panel.json'), 'utf8')
+  assert.equal(after, before, '别处调用不该改动工作流那份')
+  await assert.rejects(
+    () => readFile(join(otherDir, '.project-flow', 'panel.json'), 'utf8'),
+    '别处也不该新建一份',
+  )
 })

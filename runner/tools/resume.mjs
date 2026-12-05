@@ -10,7 +10,7 @@ import { isAbsolute } from 'node:path'
 import { pfState } from '../../state/registry.mjs'
 import { settingsOf } from '../../config/settings.mjs'
 import { stateDir } from '../../shared/util.mjs'
-import { statusLine } from '../../workspace/panel.mjs'
+import { statusLine, writePanelFile } from '../../workspace/panel.mjs'
 
 export function create(ctx, rt) {
   const executeRun = createExecuteRun(ctx, rt)
@@ -127,7 +127,13 @@ const resumeTool = defineTool({
       return give(`没有可用的施工任务书（${ARTIFACT.plan} 缺失或格式不对），从实施段接不上。跑 project_doctor 检查产物，或重新 project_run。`)
     }
 
+    // 续跑收尾也刷一次面板：project_resume 和 /flow-resume 是同一件事的
+    // 两个入口，状态栏不该只认其中一个。
     return executeRun({ ...plan.options, parent, signal: exec.signal })
+      .then(result => {
+        void writePanelFile(cwd, settings).catch(() => undefined)
+        return result
+      })
   },
 })
 

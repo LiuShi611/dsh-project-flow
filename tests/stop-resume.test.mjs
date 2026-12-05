@@ -20,6 +20,9 @@ void fileURLToPath
 // 悄悄验到「已经装好的旧副本」——看起来全过，其实验的不是手上这份代码。
 // 走 paths.mjs 就跟着 PF_LIVE_DIR / 包根走。
 const LIVE = join(LIVE_DIR, 'index.js')
+// 同上：测试不该受用户 flowGate 影响。strict 时这个目录不在他的工作流根下，
+// project_run 会被门控拒掉，然后卡在「等不到：规划开始」。
+process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'pf-stop-home-'))
 const mod = await import(pathToFileURL(LIVE).href + `?t=${Date.now()}`)
 
 const results = []

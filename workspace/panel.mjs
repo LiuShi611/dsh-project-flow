@@ -141,6 +141,17 @@ export async function writePanelFile(cwd, settings) {
   // 只在工作流目录里落这份：否则在普通目录改一下模型，状态栏就会在那边点亮，
   // 而那个目录其实不接受工作模式。
   if (!insideFlow(cwd, settings)) return undefined
+  // 写到「状态栏正在看的那个目录」，不是会话当前目录。
+  //
+  // 以前是 join(cwd, '.project-flow', 'panel.json')，于是同一个工作流会长出两份
+  // 面板数据：在外层壳目录开一次工落在壳里，项目却在它下面的「工作流」子目录里。
+  // 状态栏读一份、项目在另一份，界面上就是「项目在跑但状态栏没动」。
+  //
+  // 这里必须用 watchRootOf 而不是 flowRootTargetOf：读和写要用同一个解析函数，
+  // 否则「读哪儿」和「写哪儿」各算一套，错位比原来更难查。两者在配了绝对
+  // flowRoot 时结果相同，在没配时 flowRootTargetOf 会算出 cwd/工作流 这个
+  // 根本不存在的路径，而 watchRootOf 会正确回到 cwd 或找到祖先里那层「工作流」。
+  const root = await watchRootOf(cwd, settings)
   const route = (llmProvider, model) => (model === '' ? '继承主对话' : `${llmProvider}/${model}`)
   const payload = {
     routes: {
@@ -154,8 +165,8 @@ export async function writePanelFile(cwd, settings) {
     updatedAt: nowIso(),
   }
   try {
-    await mkdir(join(cwd, '.project-flow'), { recursive: true })
-    await writeFileAtomic(join(cwd, '.project-flow', 'panel.json'), `${JSON.stringify(payload, null, 2)}\n`)
+    await mkdir(join(root, '.project-flow'), { recursive: true })
+    await writeFileAtomic(join(root, '.project-flow', 'panel.json'), `${JSON.stringify(payload, null, 2)}\n`)
   } catch {
     // 写不进去只影响状态栏显示，不该拖累正在跑的东西
   }

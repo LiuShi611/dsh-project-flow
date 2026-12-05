@@ -16,6 +16,10 @@ import { LIVE_DIR } from './paths.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const LIVE = join(LIVE_DIR, 'index.js')
+// 不读用户自己的运行时配置。以前这里直接 import，于是用户一旦把
+// flowGate 调成 strict（只在自己的工作流目录里开工），测试目录立刻不在
+// 允许范围内，16 条断言能挂 14 条——看着像代码坏了，其实是配置在起作用。
+process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'pf-feedback-home-'))
 const mod = await import(pathToFileURL(LIVE).href + `?t=${Date.now()}`)
 
 const results = []
