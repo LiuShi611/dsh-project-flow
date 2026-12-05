@@ -42,7 +42,11 @@ foreach ($dir in @('locale', 'docs')) {
 $moduleDirs = @(
   'shared', 'state', 'config', 'persistence', 'snapshot', 'rollback',
   'checks', 'issues', 'runner', 'prompts', 'workspace', 'pricing',
-  'http', 'commands', 'ui'
+  'http', 'commands', 'ui',
+  # 0.13.0 之后加的：host 是 Codex 适配器，bin 是 CLI 入口。
+  # 漏掉这两个，DSH 里照常能跑（index.js 不 import 它们），但 `flow` 命令
+  # 和换宿主的入口在副本里就是空的——症状是「装了新版本但 flow 不存在」。
+  'host', 'bin'
 )
 foreach ($dir in $moduleDirs) {
   $from = Join-Path $Source $dir
