@@ -6,6 +6,61 @@ import { ARTIFACT, DIFF_LIMIT_CHARS, LOG_TAIL_CHARS, STAGE_IO, STAGE_LABEL } fro
 import { messageOf, sleep, textOf } from '../shared/util.mjs'
 import { snapshotCommand } from '../snapshot/repo.mjs'
 
+/**
+ * 哪些事件算「一个工具开始跑」。
+ *
+ * **只认 tool/call。** 名字里带 dispatch 的那几个（ptc-dispatch / code-dispatch）
+ * 看着也像工具开始，但它们跟 tool/result 不一定一对一——一个逻辑工具可能派发
+ * 两三次，收的时候只有一个 result。三个都记就会泄漏计数，而泄漏的计数会让
+ * 静默熔断在整个后续阶段失效，比误杀一阶更糟。
+ *
+ * 所以宁可少记：走派发路径的长命令仍可能被误判，但它最终也会发一个 tool/call，
+ * 覆盖率并不差。真要补，得先拿真实事件流确认配对关系，不能凭名字猜。
+ */
+const TOOL_START_TYPES = new Set(['tool/call'])
+
+/**
+ * 从工具事件里取工具名，取不到就空着。
+ *
+ * 宿主的事件形状没写进文档，所以按已知的几个字段挨个试，全都没有也不报错——
+ * 这个名字只在熔断时给人看，取不到不影响判定本身。
+ */
+function toolLabelOf(event) {
+  const data = event?.data ?? event
+  const name = data?.name ?? data?.tool ?? data?.toolName ?? data?.tool_name
+  return typeof name === 'string' ? name : ''
+}
+
+/**
+ * 从一条 session/event 回调参数里解出「这是不是工具的边界」。
+ *
+ * 独立成纯函数是因为这段逻辑的失效方式特别阴：接错一个参数，事件就全被当成
+ * 无关事件丢掉，长命令保护静默失效——代码全对、测试全绿、线上照样误杀。
+ * 抽出来才能把签名假设单独钉住。
+ *
+ * 签名按 `(subject, event)` 解，宿主是这么给的。只用参数个数区分，不硬把
+ * 第一个当 session：单参数调用（老版本、或者别处只递 event）也得吃得下。
+ */
+export function parseSessionEvent(args, session) {
+  const list = Array.isArray(args) ? args : []
+  const hasSubject = list.length >= 2
+  const event = hasSubject ? list[1] : list[0]
+  const subject = hasSubject ? list[0] : undefined
+  // 只看这个孩子自己的事件：ctx.on 挂在整个 agent 的上下文上，
+  // 不判归属的话，旁边随便谁动一下都会把心跳顶起来。
+  if (subject !== undefined && subject !== session) {
+    return { foreign: true, type: '', toolStart: false, toolEnd: false, label: '' }
+  }
+  const type = typeof event?.type === 'string' ? event.type : ''
+  return {
+    foreign: false,
+    type,
+    toolStart: TOOL_START_TYPES.has(type),
+    toolEnd: type === 'tool/result',
+    label: toolLabelOf(event),
+  }
+}
+
 export function subagentsOf(ctx) {
   const usable = candidate => (candidate?.startActivation === undefined ? undefined : candidate)
   try {
@@ -27,6 +82,7 @@ export async function runStage(ctx, options) {
   const {
     provider, llmProvider = '', model, label, prompt, promptParts, parent, signal, cwd,
     retries = 0, retryDelayMs = 0, timeoutMs = 0, onAttempt, onFail, onHeartbeat, onBegin,
+    onToolStart, onToolEnd, onToolReset, isBusy, onAgent, onAgentReset,
   } = options
   const notes = []
 
@@ -46,7 +102,16 @@ export async function runStage(ctx, options) {
     : [{ type: 'text', text: prompt }]
 
   const attemptOnce = async () => {
-    const deadline = stageDeadline(signal, timeoutMs)
+    const deadline = stageDeadline(signal, timeoutMs, { isBusy })
+
+    /**
+     * 这一阶到底接到了多少事件、多少次工具调用。
+     *
+     * 带出去是为了能自证：如果宿主换了签名或换了事件名，事件一个都接不上，
+     * 「长命令保护」就静默失效了——那是最难查的一种坏法，代码全对、测试全绿、
+     * 线上照样误杀。有了这两个数，调用方在一次事件都没接到时可以当场报警。
+     */
+    const beat = { events: 0, tools: 0 }
     const start = async route => subagentsOf(ctx).startActivation({
       provider: route.provider,
       label,
@@ -73,30 +138,44 @@ export async function runStage(ctx, options) {
     /**
      * 把子会话的内部动静接到守护器上。
      *
-     * 缺陷背景：以前只有「每阶结束」才 beat 一次心跳，一阶跑一小时，
+     * 缺陷背景一：以前只有「每阶结束」才 beat 一次心跳，一阶跑一小时，
      * 中间那一个小时在活性探针眼里跟挂死没区别。实测踩过——实施子会话一直在
      * 吐 token、一直在写渲染图（260k token / 114 步），却被连续 900 秒无心跳
      * 判成 FAULT_SILENT_HANG 掐掉。
      *
-     * 接入点选在子会话自己的 session/event 上：那是它每出一步都会响的地方，
-     * 文本增量、工具调用、工具结果都算。真正的静默是「连一个事件都不再有了」，
-     * 这一点只有接到会话流上才看得出来。
+     * 缺陷背景二（更难的那个）：只顶心跳救不了长命令。子会话调 bash 跑 ffmpeg，
+     * 发出 tool/call 之后事件流就断了——命令跑多久，断多久。2026-12-03 那个
+     * 「五个 30 秒成片」的活，五条 1080×1920 竖屏渲染九分钟，期间不吐 token、
+     * 不写文件、没有 API 往返，三条信号全断，探针当场判死，而产物十二条全对。
+     *
+     * 所以事件要分两类报：任何事件都算心跳，但 tool/call 到 tool/result 之间
+     * 额外告诉守护器「有个工具还在跑」，那段时间不该被算成静默。
+     *
+     * 回调签名按 (subject, event) 解——宿主是这么给的。单参数调用（老版本、
+     * 或者别的地方只把 event 递进来）也得吃得下，所以按参数个数分支，
+     * 不硬把第一个当 session。
      *
      * 非本地的 activation（外部后端）没有 session 可接，静默窗口还是老规矩
      * 按「每阶结束」算——那种情况下人也确实没别的信号可看。
      */
     const attachHeartbeat = activation => {
-      if (onHeartbeat === undefined) return () => {}
+      if (onHeartbeat === undefined && onToolStart === undefined) return () => {}
       const child = activation?.kind === 'local' ? activation.handle?.agent : undefined
       if (child?.ctx?.on === undefined) return () => {}
       const session = child.session
       let off
       try {
-        off = child.ctx.on('session/event', eventSession => {
-          // 只认这个孩子自己的事件：ctx.on 挂在整个 agent 的上下文上，
-          // 不判归属的话，旁边随便谁动一下都会把心跳顶起来。
-          if (eventSession !== undefined && eventSession !== session) return
-          onHeartbeat()
+        off = child.ctx.on('session/event', (...args) => {
+          const parsed = parseSessionEvent(args, session)
+          if (parsed.foreign === true) return
+          beat.events += 1
+          if (parsed.toolStart === true) {
+            beat.tools += 1
+            onToolStart?.(parsed.label)
+          } else if (parsed.toolEnd === true) {
+            onToolEnd?.()
+          }
+          onHeartbeat?.()
         })
       } catch {
         return () => {}
@@ -106,6 +185,19 @@ export async function runStage(ctx, options) {
           off?.()
         } catch {
           // 摘监听失败不能影响主流程收尾
+        }
+        // 收尾时把剩下的「在跑」全部作废：被取消的命令不会再有 tool/result，
+        // 计数留着就会漏到下一阶。
+        try {
+          onToolReset?.()
+        } catch {
+          // 同上，收尾不能让这里抛
+        }
+        // 子会话松手。统计不在这里清——调用方还要读它来判断这条路通没通。
+        try {
+          onAgentReset?.()
+        } catch {
+          // 同上
         }
       }
     }
@@ -167,6 +259,14 @@ export async function runStage(ctx, options) {
         }
       }
       if (activation === undefined) throw failures[0]?.error ?? new Error('所有路由都起不来')
+
+      // 把子会话本体交出去。探针之后靠问它「忙不忙」判断死没死——这条路不依赖
+      // 事件通道，而事件通道在真机上出现过 events=0 静默失效。
+      try {
+        onAgent?.(activation?.kind === 'local' ? activation.handle?.agent : undefined)
+      } catch {
+        // 交不出去不影响这一阶本身
+      }
       const describe = route => route.model === ''
         ? '主对话模型'
         : `${route.llmProvider === '' ? route.provider : route.llmProvider}/${route.model}`
@@ -200,6 +300,7 @@ export async function runStage(ctx, options) {
         diagnostic: outcome.diagnostic,
         text: outcome.text,
         routeNote,
+        heartbeat: beat,
       }
     } catch (error) {
       return {
@@ -210,6 +311,7 @@ export async function runStage(ctx, options) {
           : `${label}：启动或等待环节时出错（${messageOf(error).slice(0, 240)}）`,
         text: '',
         routeNote,
+        heartbeat: beat,
       }
     } finally {
       deadline.dispose()
@@ -263,23 +365,48 @@ export function diagnoseEmptyError(stopReason, diagnostic) {
     + '先看 project_models 当前路由，再用 project_set_model 或 /flow-set 换成列表里真有的模型'
 }
 
-export function stageDeadline(parent, timeoutMs) {
+/**
+ * 单阶超时。
+ *
+ * 语义是「这一阶闲了多久」，不是「墙上过去了多久」。两者在长命令上分道扬镳：
+ * 子会话调 bash 渲五条竖屏成片要九分钟，那九分钟它一直在干活，不该记进超时预算。
+ * 以前用 setTimeout 一刀切，上限一碰就断，断完发现产物其实全对
+ * （2026-12-03 那次就是：12 条要求逐条 PASS，插件却报实施失败）。
+ *
+ * 现在每 250 毫秒结一次账，只扣掉「没有工具在跑」的那部分时间。
+ * 代价是精度从 1 毫秒放宽到 250 毫秒——对分钟级的超时没有影响。
+ */
+export function stageDeadline(parent, timeoutMs, options = {}) {
   const controller = new AbortController()
   let timedOut = false
   const forward = () => controller.abort(new Error('aborted by caller'))
   if (parent?.aborted === true) forward()
   else parent?.addEventListener('abort', forward, { once: true })
+
+  const isBusy = typeof options?.isBusy === 'function' ? options.isBusy : () => false
+  let remaining = timeoutMs
+  let lastTick = Date.now()
   const timer = timeoutMs > 0
-    ? setTimeout(() => {
+    ? setInterval(() => {
+      const now = Date.now()
+      const delta = now - lastTick
+      lastTick = now
+      // 有工具在跑就不记账。这一行就是长命令能活下来的原因。
+      if (isBusy()) return
+      remaining -= delta
+      if (remaining > 0) return
+      clearInterval(timer)
       timedOut = true
       controller.abort(new Error('stage deadline exceeded'))
-    }, timeoutMs)
+    }, 250)
     : undefined
+  timer?.unref?.()
+
   return {
     signal: controller.signal,
     timedOut: () => timedOut,
     dispose: () => {
-      if (timer !== undefined) clearTimeout(timer)
+      if (timer !== undefined) clearInterval(timer)
       parent?.removeEventListener('abort', forward)
     },
   }

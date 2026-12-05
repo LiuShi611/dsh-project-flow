@@ -20,6 +20,7 @@ import { priceOf } from '../pricing/estimate.mjs'
 import { AESTHETIC_CARRIER_LABELS, BUILDER_RULES, PLANNER_PROMPT, QA_PROMPT, SEARCH_RULES } from '../prompts/rules.mjs'
 import { checkLedgerCoverage, commitLedgerEntry, recordFileWrite } from '../rollback/ledger.mjs'
 import { attemptDiff, buildSummaryFiles, diagnoseEmptyError, explainStop, mergeSignals, runStage, stageContext, ticketBlock } from './stage.mjs'
+import { describeReconcile, reconcileAfterFault } from './reconcile.mjs'
 import { ARTIFACT, BLINDSPOT_LABELS, STAGE_NO_OF } from '../shared/constants.mjs'
 import { fileSha256, messageOf, normalizePaths, nowIso, parseJsonBlock, stateDir } from '../shared/util.mjs'
 import { attemptFiles, snapshotCommand, snapshotDiff, takeSnapshot } from '../snapshot/repo.mjs'
@@ -96,6 +97,20 @@ export function createPipeline(ctx) {
       // 子会话每出一步就顶一下心跳。这一条是修「静默挂死误判」的关键：
       // 没有它，一阶跑过静默窗口（实施/质检 900 秒）就必被判死，哪怕它一直在干活。
       onHeartbeat: () => watchdog?.touch(),
+      // 但心跳救不了长命令：子会话调 bash 跑 ffmpeg，发出 tool/call 之后事件流
+      // 就断了，命令跑多久断多久。下面三行把「有工具在跑」这段单独报给守护器，
+      // 让它在渲染、编译、跑测试期间不算静默；收尾再清一次，免得上一次
+      // 被打断的工具把计数漏到下一次尝试。
+      onToolStart: label => watchdog?.toolStart(label),
+      onToolEnd: () => watchdog?.toolEnd(),
+      onToolReset: () => watchdog?.resetTools(),
+      // 第二道保险：把子会话本体交给探针，它每次 tick 直接问「你还忙吗」。
+      // 事件那条路在真机上跑出过 events=0（一个事件都没接到），
+      // 只靠它的话整条保护会静默失效。
+      onAgent: agent => watchdog?.watchAgent(agent),
+      onAgentReset: () => watchdog?.clearAgent(),
+      // 阶段超时也按这个走：只在「没在干活」的时候扣时间预算。
+      isBusy: () => watchdog?.busy === true,
       onFail: (attempt, outcome) => {
         // 每次没成都写清原因：是超时、是被取消、还是子会话自己报错。
         // 没有这一行，日志读起来就是「又跑了一遍」，看不出问题在哪。
@@ -481,35 +496,120 @@ export function createPipeline(ctx) {
         noteRoute(built.routeNote)
         await watchdog?.afterStage(built)
         await recordCost()
-        cancelled()
+
+        // ── 自相矛盾要当场纠正 ──────────────────────────────────────
+        // 这一阶明明成功了（子会话正常返回、产物落地），守护器却说它挂死了。
+        // 这种误伤常见于「干完最后一步之后又安静了一阵」——静默判据只看
+        // 「最近一次动静」，看不见「它其实已经交卷」。
+        //
+        // 不撤销的话后果很重：下一阶一启动就撞上已经 abort 掉的 signal，
+        // 立刻报 aborted by caller，整轮作废。2026-12-05 的 wd-final 和
+        // wd-final2 两次都是这样——实施段全对、断言全过，死在质检启动的那一毫秒。
+        //
+        // 这一段不依赖任何心跳信号，只看 built.ok。子会话都返回了，它就是活的。
+        if (built.ok === true && watchdog?.fault !== undefined) {
+          const code = watchdog.fault.code
+          watchdog.pardon()
+          await logLine(cwd, project, `守护器在收尾时熔断（${code}），但这一阶实际成功了，撤销熔断继续。`)
+        }
+
+        // 自证：把这一阶到底接到了多少事件、多少次工具调用写出来。
+        //
+        // 这两个数是「长命令保护有没有在工作」的唯一直接证据，而且**必须写在任何
+        // throw 之前**——熔断时下面要抛 watchdog.fault，一抛就再也记不下来，
+        // 而那正是最需要这两个数的时候：它们区分「保护压根没生效」和
+        // 「保护生效了、这活只是在慢慢跑」。
+        //
+        // 第一版就栽在这里：cancelled() 挡在日志前面，插件熔断时日志一个字都没留下，
+        // 只能靠文件 mtime 去反推保护有没有工作。
+        if (built.heartbeat !== undefined) {
+          const hb = built.heartbeat
+          const st = watchdog?.agentStats ?? { seen: 0, busy: 0 }
+          // 两道保险各自的成绩单：
+          //   事件 —— 灵敏，但可能整条接不上（真机上出现过 events=0）
+          //   agent 状态 —— 一定能读，但只能区分「闲」和「不闲」
+          // 一行写出两个数，下次哪一道坏了当场看得出来，不用再靠文件时间戳反推。
+          const parts = [
+            `${hb.events} 个事件`,
+            `${hb.tools} 次工具调用`,
+            `agent 状态问了 ${st.seen} 次（不闲 ${st.busy} 次）`,
+          ]
+          if (hb.tools === 0 && st.busy === 0) {
+            await logLine(cwd, project, `长命令保护两道保险都没工作（${parts.join('，')}）：`
+              + '事件一次没接到、agent 状态一次没见到非 idle，这一阶碰上长命令会被误杀。'
+              + '核对 runner/stage.mjs 的参数解析和 runner/pipeline.mjs 里的 onAgent 接线。')
+          } else {
+            await logLine(cwd, project, `心跳：${parts.join('，')}`)
+          }
+        }
+
+        // ── 熔断、超时之后回头看，别急着判死 ──────────────────────────
+        //
+        // 收尾失败不等于活没干完。渲染、编译、跑测试这类长命令干活时一个事件都不发，
+        // 静默熔断和阶段超时都可能半路把它掐掉，而产物其实全对了。
+        // 2026-12-03 那次就是这样：五条成片 12 条要求逐条 PASS，插件报实施失败，
+        // 还要人手动补质检。判失败之前先拿 check 跑一遍，全过就按完成处理。
+        //
+        // 这条路径以前走不到：cancelled() 挡在前面，熔断一抛就直接出函数了。
+        // 复核代码写得再对也只是摆设——这就是为什么第一版真机验证时它没被触发。
+        let reconcileNote = ''
         if (!built.ok) {
           const why = diagnoseEmptyError(built.stopReason, built.diagnostic)
-          await writeState(cwd, project, {
-            stage: 3,
-            status: `实施失败：${built.stopReason}`,
-            rework,
-            lastError: why,
-          })
-          await logLine(cwd, project, `实施失败：${built.stopReason}｜${why}`)
-          return craft({
-            outcome: 'blocked',
-            stage: 3,
-            rework,
-            plan: planText,
-            buildSummary: '',
-            verdict: `实施环节重试 ${settings.maxStageRetries} 次后仍未正常结束（${built.stopReason}）`,
-            issues: [why],
-            note: await writeNextStep(cwd, project, explainStop({
-            stage: 3,
-            verdict: '实施没跑完',
-            reason: `实施这一阶连续试了 ${settings.maxStageRetries + 1} 次都没正常结束：${why}。`,
-            resumable: true,
-            next: '「继续」会重跑实施，规划那一段不重做。如果同一个错反复出现，多半是任务书写得没法照着做，先看 run.log 再决定改任务书。',
-          })),
-          })
+          await logLine(cwd, project, `实施没收尾：${built.stopReason}｜${why}`)
+
+          // 用户主动叫停的例外：那是人叫的停，自动把它「修好」再跑起来等于不听人话。
+          const userStopped = signal?.aborted === true && watchdog?.fault === undefined
+          const reconciled = userStopped
+            ? { ok: false, verdict: 'CANCELLED', reason: '用户取消，不做复核' }
+            : await reconcileAfterFault({
+              requirementText: (await readArtifact(cwd, project, ARTIFACT.requirement)) ?? '',
+              cwd,
+              settings,
+            })
+
+          if (reconciled.ok === true) {
+            // 产物达标：按「实施已完成」继续往下走，进质检。
+            // 熔断只能说明子会话没来得及收尾，不能说明活没干完——这一点必须由
+            // check 的退出码说了算，不是由守护器的计时器说了算。
+            reconcileNote = describeReconcile(reconciled, { faultCode: watchdog?.fault?.code ?? built.stopReason })
+            await logLine(cwd, project, reconcileNote)
+            // 熔断本身撤销掉，否则后面每一处 cancelled() 都会把它重新抛出来，
+            // 复核就成了摆设。恢复出来的守护器继续管着段 4，别让质检卡死没人管。
+            watchdog?.pardon()
+          } else {
+            await writeState(cwd, project, {
+              stage: 3,
+              status: `实施失败：${built.stopReason}`,
+              rework,
+              lastError: why,
+            })
+            await logLine(cwd, project, `实施失败：${built.stopReason}｜${why}｜复核：${reconciled.reason}`)
+            // 熔断且产物也没达标：把熔断原样抛出去，外层要把它记成 watchdog-tripped。
+            // 这里不能悄悄 return 一个 blocked——用户看到的状态必须跟真实原因对得上。
+            if (watchdog?.fault !== undefined) throw watchdog.fault
+            return craft({
+              outcome: 'blocked',
+              stage: 3,
+              rework,
+              plan: planText,
+              buildSummary: '',
+              verdict: `实施环节重试 ${settings.maxStageRetries} 次后仍未正常结束（${built.stopReason}）`,
+              issues: [why, `熔断后复核没通过：${reconciled.reason}`],
+              note: await writeNextStep(cwd, project, explainStop({
+                stage: 3,
+                verdict: '实施没跑完',
+                reason: `实施这一阶连续试了 ${settings.maxStageRetries + 1} 次都没正常结束：${why}。`
+                  + `熔断后按 Requirement.md 里的 check 复核了一遍，也没过：${reconciled.reason}。`,
+                resumable: true,
+                next: '「继续」会重跑实施，规划那一段不重做。如果同一个错反复出现，多半是任务书写得没法照着做，先看 run.log 再决定改任务书。',
+              })),
+            })
+          }
         }
         const build = parseJsonBlock(built.text, 'summary')
-        buildSummary = typeof build?.summary === 'string' ? build.summary : built.text.slice(0, 800)
+        buildSummary = reconcileNote !== ''
+          ? `${reconcileNote}\n\n（本轮没有模型自述的总结和文件清单——子会话没来得及收尾。下面的改动清单来自快照 diff，不是它自己报的。）`
+          : (typeof build?.summary === 'string' ? build.summary : built.text.slice(0, 800))
         await appendArtifact(cwd, project, ARTIFACT.log, ticketBlock(`实施 R${rework + 1}`, buildSummary))
         // 返工的修复台账：一条一行，只写「编号 → 改了什么 → 跑了哪条命令 → 结果」。
         // 这一节存在的意义是把「这轮到底修了哪几条」固定成事实，

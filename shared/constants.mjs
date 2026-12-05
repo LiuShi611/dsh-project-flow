@@ -105,9 +105,17 @@ export const Config = z.object({
   // producing. Each one aborts the stage, saves progress, and hands back.
   watchdogEnabled: z.boolean().default(true),
   maxRepeatErrors: z.natural().default(3),
-  silentMsPlan: z.natural().default(300000),
-  silentMsBuild: z.natural().default(900000),
-  silentMsCheck: z.natural().default(900000),
+  silentMsPlan: z.natural().default(1800000),
+  silentMsBuild: z.natural().default(3600000),
+  silentMsCheck: z.natural().default(3600000),
+  /**
+   * 一个工具最多允许跑多久（毫秒），超了才算卡住。
+   *
+   * 静默窗口衡量的是「有没有动静」，量不到长命令——子会话调 bash 渲视频，
+   * 九分钟一个事件都没有，跟挂死一模一样。所以工具在跑的这段时间单独按这个
+   * 上限管：默认 30 分钟，够渲一部长片；要跑更久的活就把它调大。
+   */
+  busyCapMs: z.natural().default(1800000),
   // 预算上限。用 z.number 而不是 z.natural：z.natural 只收整数，
   // 想设 2.5 美元会被 schema 挡掉并报 "expected number multiple of 1"——
   // 一个按字符估的花费上限，粒度卡在 1 美元太粗了。

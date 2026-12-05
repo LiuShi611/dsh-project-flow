@@ -26,8 +26,18 @@ import {
 export const FAULT = {
   REPEAT: 'FAULT_HUMAN_INTERVENTION_REQUIRED',
   SILENT: 'FAULT_SILENT_HANG',
+  STALL: 'FAULT_TOOL_STALLED',
   BUDGET: 'FAULT_BUDGET_EXCEEDED',
 }
+
+/**
+ * 一个工具最多允许跑多久（毫秒）。超了才算卡住。
+ *
+ * 这个数是给「渲染、编译、跑测试」这类活留的：30 秒竖屏成片渲 5 条，
+ * ffmpeg 老老实实跑九分钟，中途一个字都不吐——它不是在挂死，它是在干活。
+ * 默认 30 分钟，够渲一部长片；真要跑更久的活，配置里调 busyCapMs。
+ */
+const DEFAULT_BUSY_CAP_MS = 1800000
 
 export class WatchdogFault extends Error {
   constructor(code, detail) {
@@ -160,17 +170,28 @@ export class RepeatBreaker {
 }
 
 /**
- * 活性巡检：三条信号，取较新的那条算「活着」。
+ * 活性巡检：四条信号，取较新的那条算「活着」。
  *
  *   文件写入 —— 扫工作区 mtime
  *   子会话输出 —— 流式收到一段就 touch 一次
  *   API 返回 —— 每阶结束 beat 一次
+ *   工具在跑 —— tool/call 与 tool/result 之间的那一段
  *
  * 第二条（touch）是补的一个洞：以前只有「每阶结束」才 beat，一阶跑一小时，
  * 中间那一个小时在探针眼里跟卡死没区别。实测踩过——实施子会话一直在吐 token、
  * 一直在写渲染图，累计 260k token / 114 步，却因为单阶超过 900 秒被判了
  * FAULT_SILENT_HANG 掐掉。真正的静默是「连一个 token 都不再吐」，
  * 只有接到了流上才分得出来。
+ *
+ * 第四条（busy）是再补的一个洞，而且比第二条更隐蔽：**光有心跳救不了长命令**。
+ * 子会话调 bash 跑 ffmpeg，发出 tool/call 之后就没有下一个事件了——命令跑多久，
+ * 事件流就断多久。2026-12-03 那个「五个 30 秒成片」的活就是这么被掐掉的：
+ * 五条 1080×1920 竖屏渲染花了九分钟，期间不吐 token、不写文件、没有 API 往返，
+ * 三条信号全断，探针判定静默挂死，而产物十二条要求逐条全对。
+ *
+ * 所以「有一个工具还没返回」本身就得算活着。但不能算免死金牌：一个命令卡住
+ * 三小时和真挂死没有区别，所以给了 busyCapMs 上限——超了照样判，只是判的
+ * 理由和控制码跟静默挂死分开（FAULT_TOOL_STALLED），重试策略也应当不同。
  *
  * 跳掉 .project-flow 是关键：那里面 run.log 一直在写，
  * 算进来等于心跳永远新鲜，这个熔断就废了。
@@ -184,11 +205,29 @@ export class LivenessProbe {
   #timer
   #onSilent
   #fired = false
+  /** 还没返回的工具个数。>0 表示子会话卡在一条命令里，不是在挂死。 */
+  #busy = 0
+  #busySince = 0
+  #busyCapMs
+  #busyLabel = ''
+  /**
+   * 子会话本体，用来问它忙不忙。
+   *
+   * 这是第二条「它在干活」的路，而且比事件可靠得多。事件通道会因各种原因
+   * 接不上——回调签名变了、activation 不是 local、归属过滤误杀——一断就
+   * 整条保护静默失效，而且看不出来。`agent.status` 是宿主自己的状态机，
+   * 读一个字段就行，不需要任何通道。
+   */
+  #agent
+  #agentSince = 0
+  #agentSeen = 0
+  #agentBusy = 0
 
-  constructor({ cwd, windowMs, onSilent }) {
+  constructor({ cwd, windowMs, onSilent, busyCapMs }) {
     this.#cwd = cwd
     this.#windowMs = windowMs
     this.#onSilent = onSilent
+    this.#busyCapMs = Number.isFinite(busyCapMs) && busyCapMs > 0 ? busyCapMs : DEFAULT_BUSY_CAP_MS
     // 间隔跟着窗口走：窗口小就查得勤，窗口大就不折腾。
     // 下限 200ms 是为了测试能验到判定本身，不是为了让线上跑这么快。
     const interval = Math.min(15000, Math.max(200, Math.floor(windowMs / 4)))
@@ -198,6 +237,10 @@ export class LivenessProbe {
 
   setWindow(ms) {
     if (typeof ms === 'number' && ms > 0) this.#windowMs = ms
+  }
+
+  setBusyCap(ms) {
+    if (typeof ms === 'number' && ms > 0) this.#busyCapMs = ms
   }
 
   beat() {
@@ -214,12 +257,121 @@ export class LivenessProbe {
     if (this.#fired === true) this.#fired = false
   }
 
+  /**
+   * 一个工具开始跑。
+   *
+   * 从这里到对应的 toolEnd 之间，探针当它活着——不管中间多久没别的动静。
+   * 只记个数不记 id：并行工具调用、报错不返回都会让配对错位，
+   * 与其猜得精细，不如按个数加总，再加两道兜底（busyCap 与 resetBusy）。
+   */
+  toolStart(label) {
+    if (this.#busy === 0) {
+      this.#busySince = Date.now()
+      this.#busyLabel = typeof label === 'string' ? label : ''
+    }
+    this.#busy += 1
+    this.#lastTouch = Date.now()
+  }
+
+  /** 一个工具返回了。计数减到 0 就把计时重置，别让上一段的时长记到下一段头上。 */
+  toolEnd() {
+    this.#busy = Math.max(0, this.#busy - 1)
+    this.#lastTouch = Date.now()
+    if (this.#busy === 0) {
+      this.#busySince = 0
+      this.#busyLabel = ''
+    }
+  }
+
+  /**
+   * 强制把「有工具在跑」清零。
+   *
+   * 子会话被取消时，正在跑的工具不会再有 tool/result——不同步的话计数会泄漏，
+   * 下一阶一上来就在 busy 状态里，静默熔断整个失效。所以每阶开始和结束各清一次。
+   */
+  resetBusy() {
+    this.#busy = 0
+    this.#busySince = 0
+    this.#busyLabel = ''
+  }
+
+  /**
+   * 盯住这个子会话，之后每次 tick 直接问它忙不忙。
+   *
+   * @param agent 带 `status` 字段的宿主 agent 对象；传 undefined 表示不知道
+   */
+  watchAgent(agent) {
+    this.#agent = agent
+    this.#agentSince = 0
+    // 统计在挂上新 agent 时清零：留着上一阶的数只会让人读错。
+    this.#agentSeen = 0
+    this.#agentBusy = 0
+  }
+
+  /** 松手。只清 agent 本身，统计留着给调用方读——那是诊断用的证据。 */
+  clearAgent() {
+    this.#agent = undefined
+    this.#agentSince = 0
+  }
+
+  /** 观测统计：问了几次、其中几次它不闲。用来判断这条路有没有真的接通。 */
+  get agentStats() {
+    return { seen: this.#agentSeen, busy: this.#agentBusy }
+  }
+
+  get busyCount() {
+    return this.#busy
+  }
+
   get idleMs() {
     return Date.now() - Math.max(this.#lastFileWrite, this.#lastBeat, this.#lastTouch)
   }
 
   async #tick() {
     if (this.#fired) return
+
+    // 先问子会话自己：它说没闲下来，就是在干活，不管有没有事件、有没有写文件。
+    //
+    // 这一条不依赖事件通道，是长命令保护的最后一道保险。事件那条路挂过——
+    // 真机跑出来 events=0，一个事件都没接到，整条保护静默失效，而代码看着全对。
+    // 读 status 不需要通道，也就没有「接不上」这回事。
+    if (this.#agent !== undefined) {
+      this.#agentSeen += 1
+      const status = this.#agent.status
+      if (typeof status === 'string' && status !== 'idle') {
+        this.#agentBusy += 1
+        this.#lastTouch = Date.now()
+        if (this.#agentSince === 0) this.#agentSince = Date.now()
+        const held = Date.now() - this.#agentSince
+        // 跟「有工具在跑」一样的上限：忙也不是免死金牌，忙过一个上限照样判。
+        if (held <= this.#busyCapMs) return
+        this.#fired = true
+        this.#onSilent(Math.max(1, Math.round(held / 1000)), {
+          stalledTool: true,
+          label: `agent.status=${status}`,
+          busyCount: 1,
+        })
+        return
+      }
+      this.#agentSince = 0
+    }
+
+    // 有工具在跑：它可能九分钟不吭声，那是正常的，不是挂死。
+    // 但不能无限等——超过上限一个都不返回，那就是真卡住了。
+    if (this.#busy > 0) {
+      const held = Date.now() - this.#busySince
+      if (held <= this.#busyCapMs) return
+      this.#fired = true
+      // 至少报 1 秒：配置调得很小时会算出 0，而「已经跑了 0 秒还没返回」
+      // 这句话读起来像 bug，不像诊断。
+      this.#onSilent(Math.max(1, Math.round(held / 1000)), {
+        stalledTool: true,
+        label: this.#busyLabel,
+        busyCount: this.#busy,
+      })
+      return
+    }
+
     const newest = await newestMtime(this.#cwd, 0)
     if (newest > this.#lastFileWrite) this.#lastFileWrite = newest
     if (this.idleMs > this.#windowMs) {
@@ -417,22 +569,54 @@ export class Watchdog {
   #controller = new AbortController()
   #fault
   #onTrip
+  #cwd
+  #busyCapMs
+
+  /**
+   * 探针报静默时的处理。
+   *
+   * 提成字段而不是写在构造里，是为了 pardon() 能重建探针——重建时必须把同一个
+   * 回调再递一次，否则恢复出来的探针永远不报警，比不恢复还糟。
+   */
+  #onSilent = (seconds, info) => {
+    // 两种「没动静」要分开报：一种是真挂死，一种是一条命令跑了太久。
+    // 它们的处置完全不同——挂死值得重试，卡住的命令重试只会再卡一次，
+    // 而且第二次可能带着副作用。控制码分开，调用方才分得清。
+    if (info?.stalledTool === true) {
+      const which = info.label === '' ? '' : `（${info.label}）`
+      this.#trip(
+        FAULT.STALL,
+        `一个工具${which}已经跑了 ${seconds} 秒还没返回，判定卡住。`
+        + '它在干活、只是太久了，所以静默窗口管不到它；上限是 busyCapMs。'
+        + '接着跑之前先确认那个命令是不是真该跑这么久。',
+      )
+      return
+    }
+    this.#trip(FAULT.SILENT, `连续 ${seconds} 秒既没写文件也没有 API 返回，判定静默挂死`)
+  }
 
   constructor({ cwd, logPath, settings, onTrip }) {
     this.#onTrip = onTrip
+    this.#cwd = cwd
+    this.#busyCapMs = settings.busyCapMs
     this.#repeat = new RepeatBreaker({
       logPath,
       limit: settings.maxRepeatErrors ?? 3,
     })
-    this.#liveness = new LivenessProbe({
-      cwd,
-      windowMs: settings.silentMsBuild ?? 900000,
-      onSilent: seconds => this.#trip(FAULT.SILENT, `连续 ${seconds} 秒既没写文件也没有 API 返回，判定静默挂死`),
-    })
+    this.#liveness = this.#makeProbe(settings.silentMsBuild ?? 900000)
     this.#budget = new BudgetBreaker({
       limitUsd: settings.budgetUsd ?? 10,
       priceTable: parsePriceTable(settings.priceTable),
       cnyRate: settings.cnyRate,
+    })
+  }
+
+  #makeProbe(windowMs) {
+    return new LivenessProbe({
+      cwd: this.#cwd,
+      windowMs,
+      busyCapMs: this.#busyCapMs,
+      onSilent: this.#onSilent,
     })
   }
 
@@ -466,6 +650,9 @@ export class Watchdog {
 
   /** 进某一阶时切静默窗口：规划短、实施和质检长。 */
   beginStage(stage, model) {
+    // 每阶开始先把「有工具在跑」清零：上一阶被取消时，正在跑的命令不会再有
+    // tool/result，计数不同步就会漏到这一阶，静默熔断整个失效。
+    this.#liveness.resetBusy()
     this.#liveness.beat()
     this.#currentStage = stage
     const settings = this.#windowByStage(stage)
@@ -480,6 +667,84 @@ export class Watchdog {
   touch() {
     if (this.#fault !== undefined) return
     this.#liveness.touch()
+  }
+
+  /**
+   * 子会话刚发出一个工具调用。从这里到 toolEnd 之间不算静默。
+   *
+   * 这一对是修「长命令被误判挂死」的落点：跑渲染、编译、跑测试的时候，
+   * 事件流是真的会断上十几分钟，光靠 touch 救不了。
+   */
+  toolStart(label) {
+    if (this.#fault !== undefined) return
+    this.#liveness.toolStart(label)
+  }
+
+  /** 工具返回了，或者这一阶结束了（收尾时统一清，别让计数泄漏）。 */
+  toolEnd() {
+    if (this.#fault !== undefined) return
+    this.#liveness.toolEnd()
+  }
+
+  /**
+   * 把「有工具在跑」全部作废。
+   *
+   * 用在一次尝试收尾的时候：被取消或被打断的命令永远不会有 tool/result，
+   * 计数留着的话，下一次尝试、甚至下一阶一开场就处于「在干活」状态，
+   * 那个阶段的静默熔断等于没有。
+   */
+  resetTools() {
+    if (this.#fault !== undefined) return
+    this.#liveness.resetBusy()
+  }
+
+  /** 当前有没有工具在跑。给状态栏和阶段超时用。 */
+  get busy() {
+    return this.#liveness.busyCount > 0
+  }
+
+  /**
+   * 把子会话本体交给探针，之后它每次 tick 都问一句「你还忙吗」。
+   *
+   * 这条路和 tool/call 事件是并行的两道保险：事件到得快但可能接不上，
+   * status 一定能读到但粒度粗（只能区分 idle 和非 idle）。两道都在，
+   * 才不会因为其中一道静默坏掉就整条保护失效。
+   */
+  watchAgent(agent) {
+    this.#liveness.watchAgent(agent)
+  }
+
+  /** 这一阶收工，松手。 */
+  clearAgent() {
+    this.#liveness.clearAgent()
+  }
+
+  /** 观测统计：问了几次、几次不闲。这是判断这条路通没通的唯一证据。 */
+  get agentStats() {
+    return this.#liveness.agentStats
+  }
+
+  /**
+   * 撤销这次熔断，把守护器恢复成能用的状态。
+   *
+   * 只在一种情况下调用：熔断之后复核发现产物其实全对（Requirement.md 里的 check
+   * 全过）。那时候熔断本身就是误判，留着它会让后面每一步 cancelled() 都抛，
+   * 复核等于白做；而且段 4 还要接着跑，没有静默保护的话质检卡死也没人管。
+   *
+   * 重建 controller 是必须的：原来那个已经 abort 过，abort 过的 signal 永远
+   * 是 aborted，复用等于让下一阶一进去就被取消。
+   *
+   * @returns 是否真的撤销了一次熔断
+   */
+  pardon() {
+    if (this.#fault === undefined) return false
+    this.#fault = undefined
+    this.#controller = new AbortController()
+    this.#liveness.dispose()
+    // 窗口先用「质检」那档：撤销之后通常就是往下走质检。
+    // 真进了别的阶段，beginStage 会按阶段再切一次。
+    this.#liveness = this.#makeProbe(this.#silentCheck)
+    return true
   }
 
   #windowByStage(stage) {
@@ -523,6 +788,9 @@ export class Watchdog {
     // 已经熔断过了就不再累加：探针 dispose 之后 beat() 没有意义，
     // 再往上抛错只会盖掉真正的熔断原因。
     if (this.#fault !== undefined) return
+    // 这一阶收工了，工具计数一律归零。泄漏的计数会让下一阶一开场就处于
+    // 「在干活」状态，那个阶段的静默熔断等于没有。
+    this.#liveness.resetBusy()
     this.#liveness.beat()
     this.#budget.countOutput(typeof outcome?.text === 'string' ? outcome.text.length : 0)
 
