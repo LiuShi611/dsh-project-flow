@@ -5,7 +5,7 @@ import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { readFileSync } from 'node:fs'
 import { mkdir, readFile } from 'node:fs/promises'
-import { writeFileAtomic } from '../shared/util.mjs'
+import { stripBom, writeFileAtomic } from '../shared/util.mjs'
 import { DEFAULT_SNAPSHOT_EXCLUDES, FLOAT_SETTINGS } from '../shared/constants.mjs'
 
 const pick = (value, fallback) => (value === undefined || value === '' ? fallback : value)
@@ -104,7 +104,7 @@ const readOverride = () => {
   const merged = {}
   for (const file of overridePaths().slice().reverse()) {
     try {
-      const parsed = JSON.parse(readFileSync(file, 'utf8'))
+      const parsed = JSON.parse(stripBom(readFileSync(file, 'utf8')))
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
         Object.assign(merged, parsed)
       }

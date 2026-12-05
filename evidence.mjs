@@ -17,6 +17,7 @@ import { execFile } from 'node:child_process'
 import { writeFile, readFile, readdir, stat, rename, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { stripBom } from './shared/util.mjs'
 
 export const EVIDENCE_FILE = 'Completion_Evidence.json'
 export const EVIDENCE_SCHEMA_VERSION = 1
@@ -97,7 +98,7 @@ async function detectIn(cwd) {
   // "echo \"Error: no test specified\"" 不算测试。
   if (await has('package.json')) {
     try {
-      const pkg = JSON.parse(await readFile(join(cwd, 'package.json'), 'utf8'))
+      const pkg = JSON.parse(stripBom(await readFile(join(cwd, 'package.json'), 'utf8')))
       const script = pkg?.scripts?.test
       if (typeof script === 'string' && script.trim() !== '' && !/no test specified/i.test(script)) {
         return { command: 'npm test', why: 'package.json 里有 scripts.test' }
@@ -499,7 +500,7 @@ export async function writeEvidence(artifacts, evidence) {
 /** 读回来。补丁里给 project_status 之类的只读工具用。 */
 export async function readEvidence(artifacts) {
   try {
-    return JSON.parse(await readFile(join(artifacts, EVIDENCE_FILE), 'utf8'))
+    return JSON.parse(stripBom(await readFile(join(artifacts, EVIDENCE_FILE), 'utf8')))
   } catch {
     return undefined
   }

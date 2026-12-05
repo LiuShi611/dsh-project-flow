@@ -4,7 +4,7 @@
 import { join, isAbsolute, relative } from 'node:path'
 import { mkdirSync, appendFileSync, readFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
-import { fileSha256, messageOf, nowIso, stateDir } from '../shared/util.mjs'
+import { fileSha256, messageOf, nowIso, stateDir, stripBom } from '../shared/util.mjs'
 import { snapshotCommand } from '../snapshot/repo.mjs'
 
 export function ledgerDir(cwd, project) {
@@ -35,7 +35,7 @@ export function readLedger(cwd, project) {
   const path = ledgerPath(cwd, project)
   let text
   try {
-    text = readFileSync(path, 'utf8')
+    text = stripBom(readFileSync(path, 'utf8'))
   } catch {
     return []
   }

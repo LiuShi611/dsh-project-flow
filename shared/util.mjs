@@ -126,9 +126,25 @@ export function parseJsonBlock(text, marker) {
 
 export const filled = value => typeof value === 'string' && value.trim() !== ''
 
+/**
+ * 去掉 UTF-8 BOM。
+ *
+ * Windows 上这东西到处都是：记事本另存、某些 PowerShell 写法、从别的机器拷过来
+ * 的文件，开头都可能带一个 0xFEFF。而 `JSON.parse` 见到它直接抛，报的是
+ * 「Unexpected token」，从错误信息里根本看不出是 BOM 惹的。
+ *
+ * `state.json` 尤其容易中招——它不是插件自己写的，用户编辑过、脚本生成过、
+ * 老版本留下过，都可能带。以前 `splitFrontMatter` 里单独处理过一次（Markdown
+ * 那条路），JSON 这条路没管：于是带 BOM 的 state.json 读出来是 undefined，
+ * 面板上那个项目直接消失，一声不响。
+ */
+export function stripBom(text) {
+  return typeof text === 'string' && text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text
+}
+
 export function splitFrontMatter(text) {
   if (typeof text !== 'string') return { front: '', body: '' }
-  const trimmed = text.replace(/^\uFEFF/u, '')
+  const trimmed = stripBom(text)
   if (!trimmed.startsWith('---')) return { front: '', body: trimmed }
   const firstBreak = trimmed.indexOf('\n')
   if (firstBreak === -1) return { front: '', body: trimmed }

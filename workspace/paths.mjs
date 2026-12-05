@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, readFile } from 'node:fs/promises'
 import { tmpdir, homedir } from 'node:os'
 import { FLOW_DIR_NAME, FLOW_GATE_MODES, INTENT_CONFIDENCE_FLOOR, LAST_ROOT_FILE } from '../shared/constants.mjs'
-import { dirExists, messageOf, writeFileAtomic } from '../shared/util.mjs'
+import { dirExists, messageOf, stripBom, writeFileAtomic } from '../shared/util.mjs'
 import { pfState } from '../state/registry.mjs'
 
 export function cwdOf(ctx, agent) {
@@ -332,7 +332,7 @@ export async function cwdFromSessionStore(sid) {
   if (sid.includes('/') || sid.includes('\\') || sid.includes('..')) return undefined
   const file = join(stateHome(), 'storages', 'session_projcache', 'sessions', `${sid}.json`)
   try {
-    const parsed = JSON.parse(await readFile(file, 'utf8'))
+    const parsed = JSON.parse(stripBom(await readFile(file, 'utf8')))
     const cwd = parsed?.record?.identity?.cwd
     return typeof cwd === 'string' && cwd !== '' && isAbsolute(cwd) ? cwd : undefined
   } catch {

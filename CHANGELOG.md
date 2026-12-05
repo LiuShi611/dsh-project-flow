@@ -14,6 +14,26 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
 ---
 
+## [0.10.3] - 2026-12-05
+
+### 带 BOM 的 state.json 让项目从面板上消失
+
+真机上 9 个项目只显示 8 个。少的是 `opc-deck-v4`：它的 `state.json` 开头带 `EF BB BF`（UTF-8 BOM），`JSON.parse` 见到直接抛，`readState` 返回 `undefined`，面板那边 `if (state === undefined) continue` 就把它跳过了——一声不响。
+
+Windows 上这玩意儿到处都是：记事本另存、某些 PowerShell 写法、从别的机器拷文件，都会带。以前只有 `splitFrontMatter`（Markdown 那条路）处理过 BOM，JSON 这条路没管。
+
+现在 `shared/util.mjs` 加了 `stripBom`，用在所有 JSON 读取点：`readState`、`writeState`、`readContract`、`readRememberedContext`、`readOverride`、`readLedger`、锁文件、`readEvidence`、以及从会话存储里取 cwd 那一处。
+
+### writeState 里藏着同一个坑
+
+`writeState` 读旧 state 失败时 `previous = {}`，然后 `{ ...{}, ...patch }` 写回去——`stage`、`requirements`、`attempts`、`cost` 全没了，只剩这一次的 patch。带 BOM 的 state.json 正好会走到这条路上。
+
+这和 0.10.1 修的 `writeOverride` 是同一个病。那边丢的是配置，这边丢的是运行时状态，更难发现——文件还在、还能解析，只是内容变成了刚写的那几个键。
+
+### 测试
+
+`tests/panel-report.test.mjs` 从 9 条加到 10 条：手工拼一个带 BOM 的 `state.json` 丢给 `panelSnapshot`，断言那个项目还在、阶段读得出来。
+
 ## [0.10.2] - 2026-12-05
 
 修「工作模式开起来了，状态栏却什么都没变」。三条独立的原因，叠在一起。

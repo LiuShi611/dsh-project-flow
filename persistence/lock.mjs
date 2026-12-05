@@ -3,7 +3,7 @@
  */
 import { join } from 'node:path'
 import { readFile, mkdir, rename, writeFile, rm } from 'node:fs/promises'
-import { isAlive, nowIso, stateDir, writeFileAtomic } from '../shared/util.mjs'
+import { isAlive, nowIso, stateDir, stripBom, writeFileAtomic } from '../shared/util.mjs'
 
 export function lockFile(cwd, project) {
   return join(stateDir(cwd, project), 'run.lock')
@@ -11,7 +11,7 @@ export function lockFile(cwd, project) {
 
 export async function readLock(cwd, project) {
   try {
-    const parsed = JSON.parse(await readFile(lockFile(cwd, project), 'utf8'))
+    const parsed = JSON.parse(stripBom(await readFile(lockFile(cwd, project), 'utf8')))
     return parsed !== null && typeof parsed === 'object' ? parsed : undefined
   } catch {
     return undefined

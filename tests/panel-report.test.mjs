@@ -10,7 +10,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import { readFile } from 'node:fs/promises'
+import { readFile, mkdir, writeFile, rm, mkdtemp } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { LIVE_DIR, sourceText } from './paths.mjs'
 
@@ -126,4 +127,36 @@ test('挂掉的命令单独拎出来，带退出码', () => {
   const window = source.slice(at, at + 2200)
   assert.ok(window.includes("item.status === 'fail'"), 'fail 要进 failed')
   assert.ok(window.includes('exit: Number.isInteger(item.exit)'), '退出码要带上')
+})
+
+test('★ 带 BOM 的 state.json 也读得出来，项目不会从面板上消失', async () => {
+  // 真机踩到过：opc-deck-v4 的 state.json 开头带 0xEF 0xBB 0xBF（记事本另存、
+  // PowerShell 写法、从别的机器拷，都会带）。JSON.parse 见到 BOM 直接抛，
+  // readState 返回 undefined，面板就把它跳过了——9 个项目只显示 8 个，
+  // 而且一声不响。
+  const home = await mkdtemp(join(tmpdir(), 'pf-bom-'))
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const root = join(home, '工作流')
+    const dir = join(root, '.project-flow', 'bomproj')
+    await mkdir(dir, { recursive: true })
+    const body = JSON.stringify({ stage: 4, status: 'passed', rework: 1 }, null, 2)
+    // 手工拼 BOM：0xEF 0xBB 0xBF
+    await writeFile(join(dir, 'state.json'), Buffer.concat([
+      Buffer.from([0xEF, 0xBB, 0xBF]),
+      Buffer.from(body + '\n', 'utf8'),
+    ]))
+    const settings = { flowGate: 'strict', flowRoot: '', maxRework: 2, maxConcurrentProjects: 2,
+      provider: 'spawn', intentModel: '', planModel: '', buildModel: '', checkModel: '',
+      planProvider: '', buildProvider: '', checkProvider: '', domain: 'auto', autoCreateFlowDir: true }
+    const snap = await mod.panelSnapshot(root, settings)
+    assert.equal(snap.projects.length, 1, '带 BOM 的项目必须还在')
+    assert.equal(snap.projects[0].project, 'bomproj')
+    assert.equal(snap.projects[0].stage, 4)
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    await rm(home, { recursive: true, force: true }).catch(() => {})
+  }
 })

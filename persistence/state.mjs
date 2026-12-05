@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { BUILTIN_FLOW, loadFlow } from '../flow.schema.mjs'
 import { parseRequirementChecks, requirementFingerprint } from '../checks/requirement.mjs'
 import { ARTIFACT, CONTEXT_FILE, CONTRACT_FILE, CONTRACT_MAX_CHARS } from '../shared/constants.mjs'
-import { filled, nowIso, stateDir, writeFileAtomic } from '../shared/util.mjs'
+import { filled, nowIso, stateDir, stripBom, writeFileAtomic } from '../shared/util.mjs'
 
 export async function writeState(cwd, project, patch) {
   const dir = stateDir(cwd, project)
@@ -15,7 +15,11 @@ export async function writeState(cwd, project, patch) {
   const file = join(dir, 'state.json')
   let previous = {}
   try {
-    previous = JSON.parse(await readFile(file, 'utf8'))
+    // 必须 stripBom：带 BOM 的 state.json 会让 JSON.parse 抛，然后 previous 被当成
+    // {} ——这一轮的 patch 覆盖上去，stage / requirements / attempts / cost 全没了。
+    // 这跟 writeOverride 里那个「读失败静默降级成空对象」是同一个坑，只是这边
+    // 丢的是运行时状态，比配置更难发现。
+    previous = JSON.parse(stripBom(await readFile(file, 'utf8')))
   } catch {
     previous = {}
   }
@@ -26,7 +30,7 @@ export async function writeState(cwd, project, patch) {
 
 export async function readState(cwd, project) {
   try {
-    return JSON.parse(await readFile(join(stateDir(cwd, project), 'state.json'), 'utf8'))
+    return JSON.parse(stripBom(await readFile(join(stateDir(cwd, project), 'state.json'), 'utf8')))
   } catch {
     return undefined
   }
@@ -71,7 +75,7 @@ export function contractSha(contract) {
 
 export async function readContract(cwd, project) {
   try {
-    const parsed = JSON.parse(await readFile(join(stateDir(cwd, project), CONTRACT_FILE), 'utf8'))
+    const parsed = JSON.parse(stripBom(await readFile(join(stateDir(cwd, project), CONTRACT_FILE), 'utf8')))
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
     return parsed
   } catch {
@@ -163,7 +167,7 @@ export function phaseReadKeys(phase) {
 
 export async function readRememberedContext(cwd) {
   try {
-    const parsed = JSON.parse(await readFile(join(cwd, '.project-flow', CONTEXT_FILE), 'utf8'))
+    const parsed = JSON.parse(stripBom(await readFile(join(cwd, '.project-flow', CONTEXT_FILE), 'utf8')))
     if (parsed === null || typeof parsed !== 'object') return undefined
     return parsed
   } catch {
