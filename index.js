@@ -25,7 +25,7 @@ import { join, isAbsolute, dirname, resolve, relative, basename, sep } from 'nod
 import { fileURLToPath } from 'node:url'
 import { homedir, tmpdir } from 'node:os'
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import z from '@deepseek-ai/schemastery'
 import { loadFlow, describeFlowProblems, BUILTIN_FLOW } from './flow.schema.mjs'
 import {
@@ -837,6 +837,72 @@ export function cwdOf(ctx, agent) {
   // 两个来源打架时，优先选那个真在「工作流」里的——那是明确的意图信号。
   const inFlow = valid.find(item => item.split(/[\\/]+/u).includes(FLOW_DIR_NAME))
   return inFlow ?? valid[0] ?? process.cwd()
+}
+
+/**
+ * 把一段指令真正交到模型手里。
+ *
+ * 宿主契约（@deepseek-ai/dsh-commands 的 README「Model Experience」）写得很清楚：
+ * 命令的 `CommandResult.text` 只进 `command/done` 生命周期事件，由界面渲染，
+ * **不会**提交成用户消息。所以 handler 里 `return { kind, text }` 只能让界面
+ * 看起来执行了，模型一个字节都收不到。
+ *
+ * 命令要模型做事，就得自己往接收方 agent 的收件箱里塞一条 user 消息——
+ * dsh-plan-mode 的 `/plan` 就是这么做的。这里照同一条路走：
+ *
+ *   1. 有 `agent.steer` 且能拿到宿主的 `createUserMessage`：用官方构造器；
+ *   2. 有 `agent.steer` 但拿不到那个包：手搓同形状的消息（id / role / content / source
+ *      四个字段就是会话校验的全部要求），不引入硬依赖；
+ *   3. 老宿主两样都没有：返回 false，调用方退回纯文本，至少不崩。
+ *
+ * @param agent 接收这条指令的 agent（命令的 invocation.agent）。
+ * @param text 要交给模型的完整指令。
+ * @returns 是否真的交出去了。
+ */
+export async function steerInstruction(agent, text) {
+  if (agent === undefined || typeof agent.steer !== 'function') return false
+  if (typeof text !== 'string' || text.trim() === '') return false
+  const message = await buildUserMessage(text)
+  try {
+    agent.steer(message)
+    return true
+  } catch {
+    // 宿主在别的地方炸了（比如收件箱已关闭）也算没交出去，让调用方兜底。
+    return false
+  }
+}
+
+/**
+ * 造一条 user 消息。优先用宿主自己的构造器，拿不到就按同样的形状手搓。
+ *
+ * 动态 import 是故意的：`@deepseek-ai/dsh-llm` 是宿主的包，不写在
+ * package.json 的 dependencies 里——装了插件却解析不到它的时候，
+ * 静态 import 会让整个插件起不来。动态取失败就降级，不影响加载。
+ *
+ * 结果缓存一次：解析失败会抛错，每次敲命令都白试一遍没必要。
+ */
+let creatorPromise
+function buildUserMessage(text) {
+  creatorPromise ??= (async () => {
+    try {
+      const llm = await import('@deepseek-ai/dsh-llm')
+      return typeof llm.createUserMessage === 'function' ? llm.createUserMessage : null
+    } catch {
+      // 没装、路径变了、导出改了——都走手搓那份
+      return null
+    }
+  })()
+  return creatorPromise.then(createUserMessage => (createUserMessage === null
+    ? {
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text }],
+      source: { kind: 'user' },
+    }
+    : createUserMessage({
+      content: [{ type: 'text', text }],
+      source: { kind: 'user' },
+    })))
 }
 
 /**
@@ -7809,22 +7875,26 @@ async function decorateCost(result, settings, requirements, cwd) {
           const ask = text === ''
             ? '我要开工作模式跑一个任务，但我还没说是什么。请先问我一个问题，问出我要做什么。'
             : `我要开工作模式跑这个任务：${text}`
-          return {
-            kind: 'success',
-            text: [
-              ask,
-              '',
-              '从现在起按工作模式执行。第 1 段是硬门槛，不是走过场：',
-              `· 用 ask_user_question 一次只问一个问题，问到你对我的真实意图有 ${INTENT_CONFIDENCE_FLOOR} 分把握为止；`,
-              '· 每答一次重新评估，够了就停，别凑问题；',
-              '· 我问过几个问题、你最后的把握是多少、哪些地方是你自己定的默认值，都要在调 project_run 时交上来，',
-              `  低于 ${INTENT_CONFIDENCE_FLOOR} 分或一个问题都没问过，工具会直接报错、不开跑；`,
-              '· 如果我说「就按这个做、别再问了」，传 override: true 并把我这句话写进 overrideReason。',
-              ...(created === true
-                ? [`· 调 project_run 时带上 cwd: "${gateCwd}"——工作目录已经建在这里，别再用会话默认目录。`]
-                : []),
-            ].join('\n'),
+          const instruction = [
+            ask,
+            '',
+            '从现在起按工作模式执行。第 1 段是硬门槛，不是走过场：',
+            `· 用 ask_user_question 一次只问一个问题，问到你对我的真实意图有 ${INTENT_CONFIDENCE_FLOOR} 分把握为止；`,
+            '· 每答一次重新评估，够了就停，别凑问题；',
+            '· 我问过几个问题、你最后的把握是多少、哪些地方是你自己定的默认值，都要在调 project_run 时交上来，',
+            `  低于 ${INTENT_CONFIDENCE_FLOOR} 分或一个问题都没问过，工具会直接报错、不开跑；`,
+            '· 如果我说「就按这个做、别再问了」，传 override: true 并把我这句话写进 overrideReason。',
+            ...(created === true
+              ? [`· 调 project_run 时带上 cwd: "${gateCwd}"——工作目录已经建在这里，别再用会话默认目录。`]
+              : []),
+          ].join('\n')
+          // 把指令真的交给模型。交不出去（老宿主）才退回原来的纯文本，
+          // 让界面至少有内容，别静默什么都不发生。
+          if (await steerInstruction(invocation.agent, instruction)) {
+            return { kind: 'success', text: '已开工作模式，任务已交给模型。' }
           }
+          // 交不出去的那个老宿主：原样把指令显示在界面上，内容和 steer 出去的完全一致。
+          return { kind: 'success', text: instruction }
         },
       })
       const offStatusCmd = commands.register({
@@ -7899,16 +7969,20 @@ async function decorateCost(result, settings, requirements, cwd) {
             }
           }
           const state = await readState(cwd, project)
-          return {
-            kind: 'success',
-            text: [
-              state === undefined
-                ? `没找到项目「${project}」的 state.json。先跑 /flow-doctor 看看 .project-flow 里剩下什么。`
-                : `项目「${project}」现在：${statusLine(state)}`,
-              '',
-              `接下来调 project_resume，project="${project}"。它会把遗留锁、损坏的 state 处理掉，从中断的那一段接着跑，已经通过的段不重做。`,
-            ].join('\n'),
+          // 这段的每一句都是要模型去做的动作，所以整段走 steer；只留一句回执给界面。
+          const instruction = [
+            state === undefined
+              ? `没找到项目「${project}」的 state.json。先调 project_doctor 看看 .project-flow 里剩下什么，别凭猜重建状态。`
+              : `项目「${project}」现在：${statusLine(state)}`,
+            '',
+            state === undefined
+              ? `体检结果出来后，再决定要不要调 project_resume，project="${project}"。`
+              : `接下来调 project_resume，project="${project}"。它会把遗留锁、损坏的 state 处理掉，从中断的那一段接着跑，已经通过的段不重做。`,
+          ].join('\n')
+          if (await steerInstruction(invocation.agent, instruction)) {
+            return { kind: 'success', text: `已让模型接续「${project}」。` }
           }
+          return { kind: 'success', text: instruction }
         },
       })
       const offDoctorCmd = commands.register({

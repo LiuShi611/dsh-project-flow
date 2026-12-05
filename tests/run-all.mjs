@@ -25,6 +25,7 @@ const SUITES = [
   ['守护器心跳回归', '_heartbeat-regression.test.mjs'],
   ['token 计数单测', 'watchdog-tokens.test.mjs'],
   ['停止与继续', 'stop-resume.test.mjs'],
+  ['命令把话送到模型', 'steer-command.test.mjs'],
   ['工作流目录门控', 'flow-gate.test.mjs'],
   ['状态栏看哪个目录', 'watch-root.test.mjs'],
   ['质检读预览图的路径', 'preview-path.test.mjs'],

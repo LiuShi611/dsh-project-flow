@@ -9,6 +9,7 @@
  */
 import { existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 export const HERE = dirname(fileURLToPath(import.meta.url))
@@ -30,8 +31,13 @@ export const LIVE_DIR = (() => {
   return 'C:/Users/ASUS/.dsh/profiles/desktop/node_modules/dsh-project-flow'
 })()
 
-/** 临时产物目录。放跑测试时的中间文件，不放被验的对象。 */
-export const TRIAL = join(HERE, '_trial')
+/**
+ * 临时产物目录。放跑测试时的中间文件，不放被验的对象。
+ *
+ * 以前是 join(HERE, '_trial')——建在 tests/ 里，而 tests/ 随包发布，
+ * 跑一次测试就在包目录里留下 _trial/。改成系统临时目录。
+ */
+export const TRIAL = join(tmpdir(), 'pf-trial')
 
 /** 被验的 index.js 绝对路径。 */
 export function targetIndex() {

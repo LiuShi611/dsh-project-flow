@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url'
 import assert from 'node:assert/strict'
 import { mkdir, writeFile, rm, utimes } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 const {
   fingerprint,
@@ -25,7 +26,10 @@ if (_gateWatchdog !== _liveWatchdog) {
 }
 
 const here = dirname(fileURLToPath(import.meta.url))
-const sandbox = join(here, '_wd_sandbox')
+// 沙箱必须建在系统临时目录：这里以前是 join(here, '_wd_sandbox')，
+// 而 tests/ 会随包发布——跑一次测试就把 .project-flow/demo/run.log 这类
+// 运行时产物留在包里，下次 npm publish 一起发出去。
+const sandbox = join(tmpdir(), 'pf-wd-sandbox')
 
 // ── 指纹 ────────────────────────────────────────────
 

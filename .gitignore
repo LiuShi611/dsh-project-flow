@@ -43,3 +43,6 @@ docs/moments-cards/output-*/
 
 # 本地发布辅助脚本（含 token 用法，不进库也不进包）
 _publish.ps1
+
+# 重构测绘脚手架（本地分析用，不进包也不进仓库）
+_tools/

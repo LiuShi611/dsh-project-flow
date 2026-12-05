@@ -166,6 +166,8 @@ project_rollback { project: "my-app", to: "1", mode: "full", dryRun: false }
 
 `/flow` 只是把「开工作模式」这个意图告诉模型，真正的四阶执行还是由模型调 `project_run` 完成。这样做的好处是不依赖界面面板，插件不会因为 UI 崩溃而用不了。
 
+「告诉模型」是把指令作为一条用户消息提交进会话（`agent.steer`），不是只画在界面上。这条区别很重要：宿主 `@deepseek-ai/dsh-commands` 的契约规定命令返回的 `CommandResult.text` 只进 `command/done` 事件、由界面渲染，**不进模型上下文**。只 `return text` 的命令看起来执行了，模型却什么都没收到——0.8.3 到 0.9.2 的 `/flow` 和 `/flow-resume` 就是这个问题，0.9.3 改掉了。
+
 ### 改模型：不用改配置文件，不用重启
 
 ```
