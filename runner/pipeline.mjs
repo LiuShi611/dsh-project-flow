@@ -60,10 +60,20 @@ export function createPipeline(ctx) {
     }
     const healedNote = healed.length === 0 ? '' : `自愈记录：${healed.join('；')}`
     let snapshotNote = ''
+    /**
+     * 断言汇总。给外部入口（bin/flow.mjs）用：那边要打印「判据 5/5 过」，
+     * 而 gate / assertions 都是第 4 阶的局部变量。
+     *
+     * 放在这一层由 craft 兜一下，所有返回点都带得上，不用一个个调用点去传。
+     * 没跑到第 4 阶就停的时候保持 null——那是「还没验」，不是「零条验过」，
+     * 两者在报告里必须长得不一样。
+     */
+    let assertionSummary = null
     const craft = patch => ({
       project,
       artifacts,
       issues: [],
+      assertions: assertionSummary,
       ...patch,
       note: [patch.note, healedNote, snapshotNote, ...routeNotes]
         .filter(part => typeof part === 'string' && part !== '')
@@ -920,6 +930,26 @@ export function createPipeline(ctx) {
         tailChars: settings.checkStdoutTailChars,
       })
       const gate = gateAssertions(assertions)
+      // 一条要求可能挂好几条 check，全过才算这条过；判不了的（unverified）
+      // 和根本没有 check 的（uncovered）都不算过。给外部入口一个能直接印
+      // 「要求 3/3」的数字，别让它拿 check 数冒充要求数。
+      const failedReqs = new Set()
+      for (const item of gate.failed) failedReqs.add(item.req)
+      for (const item of gate.unverified) failedReqs.add(item.req)
+      for (const req of gate.uncovered) failedReqs.add(req)
+      const passedReqs = new Set()
+      for (const item of gate.passed) if (!failedReqs.has(item.req)) passedReqs.add(item.req)
+      assertionSummary = {
+        verdict: gate.verdict,
+        inPlay: criteriaInPlay(assertions),
+        requirements: { total: gate.total, passed: passedReqs.size },
+        checks: {
+          total: gate.checked,
+          passed: gate.passed.length,
+          failed: gate.failed.length,
+          unverified: gate.unverified.length + gate.uncovered.length,
+        },
+      }
       if (Array.isArray(assertions) && assertions.length > 0) {
         await logLine(cwd, project, criteriaInPlay(assertions)
           ? `断言：${gate.verdict}｜过 ${gate.passed.length} / 未过 ${gate.failed.length} / 判不了 ${gate.unverified.length + gate.uncovered.length}`

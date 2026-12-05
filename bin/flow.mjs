@@ -4,11 +4,13 @@
  *
  * 用法
  * ────
- *   node bin/flow.mjs run --spec task.json [--cwd <目录>] [--project <名字>]
- *                         [--model <模型>] [--sandbox read-only|workspace-write|danger-full-access]
- *                         [--mode safe|quick] [--max-rework 2] [--dry-run]
+ *   flow doctor [--cwd <目录>]
+ *   flow init   [--out task.json] [--force]
+ *   flow run    [--spec task.json] [--cwd <目录>] [--project <名字>]
+ *               [--model <模型>] [--sandbox read-only|workspace-write|danger-full-access]
+ *               [--mode safe|quick] [--max-rework 2] [--dry-run]
  *
- * task.json 长这样：
+ * task.json 长这样（`flow init` 会写一份）：
  *
  *   {
  *     "intent": "把日志级别从 info 改成 debug",
@@ -22,29 +24,56 @@
  * 「怎么起一个子会话」这一件事。把那一件事换成 `codex exec`，其余的全都白拿。
  *
  * 这条入口存在的意义是证明那件事真的成立——而不是为了再维护一套产品。
+ *
+ * 它跑的是 Codex CLI，不是 ChatGPT 网页端
+ * ────────────────────────────────────
+ * 这里调的是本机装的 `codex` 可执行文件（`codex exec --json`）。ChatGPT 网页
+ * 对话框、ChatGPT 的插件/连接器、MCP 客户端都走不到这条路上：那边没有本地
+ * 文件系统权限，也跑不了你的判据命令。不要把它理解成「插件接进了 ChatGPT」。
  */
 
-import { readFileSync, existsSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
-import { delimiter } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { configure, settingsOf } from '../config/settings.mjs'
 import { createPipeline } from '../runner/pipeline.mjs'
 import { createCodexCtx, findCodexBinary } from '../host/codex.mjs'
 import { Watchdog } from '../watchdog.mjs'
 import { stateDir, stripBom } from '../shared/util.mjs'
 
+const SANDBOX_MODES = ['read-only', 'workspace-write', 'danger-full-access']
+
+/** 数改动文件时不算进去的目录：产物和临时状态不是「改了项目」。 */
+const NOT_PROJECT_CHANGES = ['.project-flow/', '.flow-home/', 'node_modules/']
+
+const TEMPLATE = `${JSON.stringify({
+  intent: '给这个项目加一个健康检查接口',
+  requirements: [
+    '访问 /health 返回 JSON，里面 status 是 ok',
+    '现有测试全部还能跑过',
+  ],
+  checks: [
+    { req: 1, check: 'node -e "process.exit(0)"', checkExit: 0 },
+    { req: 2, check: 'npm test', checkExit: 0 },
+  ],
+  constraints: '只改实现和测试，CI 配置和依赖锁文件不要动',
+  forbidden: ['.env', 'secrets/'],
+}, null, 2)}\n`
+
 function usage(code = 0) {
-  const text = `flow —— 在 DSH 之外跑同一套四阶流水
+  const text = `flow —— 在 DSH 之外跑同一套四阶流水（宿主是 Codex CLI）
 
-  node bin/flow.mjs run --spec <task.json> [选项]
+  flow doctor                     检查环境：node / codex / 依赖 / 目录 / 配置
+  flow init                       写一份能直接跑的任务书模板
+  flow run [选项]                  跑一次
 
-选项
-  --spec <文件>      任务书 JSON（必填）。字段：intent / requirements / checks
-                     可选：constraints / forbidden / mode
+run 的选项
+  --spec <文件>      任务书 JSON。不给就在工作目录里找 task.json
   --cwd <目录>       工作目录，默认当前目录
   --project <名字>   项目名，默认取工作目录名
   --model <模型>     传给 codex 的模型，留空用 codex 自己的配置
-  --sandbox <模式>   read-only / workspace-write / danger-full-access
+  --sandbox <模式>   ${SANDBOX_MODES.join(' / ')}
                      默认 workspace-write（能写工作区，碰不到外面）
   --mode <模式>      safe（默认，四阶）或 quick（跳过规划和质检子会话）
   --max-rework <n>   最多返工几次，默认 2
@@ -66,7 +95,7 @@ function parseArgs(argv) {
       continue
     }
     const key = token.slice(2)
-    if (key === 'dry-run' || key === 'help') {
+    if (key === 'dry-run' || key === 'help' || key === 'force') {
       out[key] = true
       continue
     }
@@ -92,7 +121,7 @@ function readSpec(path) {
     throw new Error(`任务书不是合法 JSON：${error.message}`)
   }
   if (typeof spec?.intent !== 'string' || spec.intent.trim() === '') {
-    throw new Error('任务书缺 intent')
+    throw new Error('任务书缺 intent：一句话说明这次要做什么，没有它后面全是猜')
   }
   const requirements = Array.isArray(spec.requirements)
     ? spec.requirements.filter(line => typeof line === 'string' && line.trim() !== '')
@@ -110,54 +139,323 @@ function readSpec(path) {
   }
 }
 
-/** 把 pipeline 返回的东西压成给人看的一段。 */
-function report(result) {
+// ── 数改动文件 ─────────────────────────────────────────────
+
+function gitOutput(cwd, args) {
+  const result = spawnSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 30000,
+  })
+  if (result.error !== undefined || result.status !== 0) return undefined
+  return result.stdout
+}
+
+/**
+ * 这次改了项目里几个文件。
+ *
+ * 走 git status 而不是自己记账：记账那份在这个进程里拿不到（它是子会话写的
+ * 文件），而 git 是现成的事实源。不是 git 仓库就返回 undefined——报告里写
+ * 「数不出来」，不要印一个 0 假装没改动。
+ */
+function filesChangedOf(cwd) {
+  const text = gitOutput(cwd, ['status', '--porcelain'])
+  if (text === undefined) return undefined
+  const paths = new Set()
+  for (const line of text.split(/\r?\n/u)) {
+    if (line.trim() === '') continue
+    // porcelain v1：两个状态位 + 空格 + 路径；重命名是「旧 -> 新」
+    let path = line.slice(3).trim()
+    const arrow = path.indexOf(' -> ')
+    if (arrow !== -1) path = path.slice(arrow + 4)
+    path = path.replace(/^"|"$/gu, '')
+    if (NOT_PROJECT_CHANGES.some(prefix => path.startsWith(prefix))) continue
+    paths.add(path)
+  }
+  return paths.size
+}
+
+/** 回滚还管不管用：快照仓在、而且里面有东西。 */
+function rollbackOf(cwd, project) {
+  const gitDir = join(stateDir(cwd, project), 'snap.git')
+  if (!existsSync(gitDir)) {
+    return { ok: false, detail: '没有快照（这个目录不是 git 仓库，或者快照关了）' }
+  }
+  const result = spawnSync('git', [`--git-dir=${gitDir}`, 'rev-list', '--count', 'HEAD'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 30000,
+  })
+  if (result.error !== undefined || result.status !== 0) return { ok: true, detail: `快照仓在 ${gitDir}` }
+  const count = String(result.stdout).trim()
+  return { ok: true, detail: `可用，${count} 张快照` }
+}
+
+// ── 报告 ──────────────────────────────────────────────────
+
+/** 三阶就停 vs 四阶判完才停，下一步完全不同，报告里要分开说。 */
+function nextStepOf(outcome) {
+  if (outcome === 'passed') return '可以收工了。不满意的地方改要求重跑，别手改产物。'
+  if (outcome === 'stopped') return '停在这儿是因为再跑也不会变好：要么自己动手，要么把要求放宽再跑。'
+  return '看上面那几条断言，先改代码再跑一次；「继续」只重跑没过的部分。'
+}
+
+/**
+ * 把 pipeline 返回的东西压成给人看的一段。
+ *
+ * 用户最后想知道的就七件事：过没过、要求几条过了、判据几条过了、改了几个
+ * 文件、返工几次、证据在哪、能不能回滚。别把这些埋在日志里让他自己找。
+ */
+function report(result, extras = {}) {
   const lines = []
-  const badge = result.outcome === 'passed' ? 'PASS' : String(result.outcome ?? '?').toUpperCase()
+  const outcome = String(result.outcome ?? '?')
+  const badge = outcome === 'passed' ? 'PASS' : outcome.toUpperCase()
   lines.push('')
-  lines.push(`结论：${badge}（停在第 ${result.stage ?? '?'} 阶）`)
-  if (typeof result.verdict === 'string' && result.verdict !== '') lines.push(`判词：${result.verdict}`)
+  lines.push(`${badge}｜停在第 ${result.stage ?? '?'} 阶`)
+
+  const assertions = result.assertions ?? {}
+  const req = assertions.requirements ?? {}
+  const checks = assertions.checks ?? {}
+  const dash = '还没验'
+  lines.push(`  要求：${req.passed ?? dash}${req.total === undefined ? '' : `/${req.total}`} 条过`)
+  lines.push(`  判据：${checks.passed ?? dash}${checks.total === undefined ? '' : `/${checks.total}`} 条过`
+    + (checks.failed === undefined ? '' : `（未过 ${checks.failed}，判不了 ${checks.unverified ?? 0}）`))
+  lines.push(`  改动文件：${extras.files === undefined ? '数不出来（工作目录不是 git 仓库）' : `${extras.files} 个`}`)
+  lines.push(`  返工：${result.rework ?? 0} 次`)
+  lines.push(`  证据：${result.evidence === '' || result.evidence === undefined ? '（这一轮没生成）' : result.evidence}`)
+  lines.push(`  回滚：${extras.rollback?.detail ?? '不知道'}`)
+
+  if (typeof result.verdict === 'string' && result.verdict !== '') {
+    lines.push('')
+    lines.push(`判词：${result.verdict}`)
+  }
   // 这些是质检给出的观察，不是「没闭环的问题」——只有返工那轮才算闭环与否。
   // 一次就过的时候把它们叫成「没闭环」，读起来像这活还有毛病没修。
   if (Array.isArray(result.issues) && result.issues.length > 0) {
-    lines.push(result.outcome === 'passed' ? '质检记下的几点：' : '还没解决的几条：')
+    lines.push('')
+    lines.push(outcome === 'passed' ? '质检记下的几点：' : '还没解决的几条：')
     for (const issue of result.issues.slice(0, 10)) lines.push(`  - ${issue}`)
   }
   if (typeof result.note === 'string' && result.note.trim() !== '') {
     lines.push('')
     lines.push(result.note.trim())
   }
+  lines.push('')
+  lines.push(`下一步：${nextStepOf(outcome)}`)
   return lines.join('\n')
 }
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2))
-  if (args.help === true || args._[0] === 'help') usage(0)
-  if (args._[0] !== 'run') {
-    process.stderr.write(`不认识的子命令：${args._[0] ?? '（空）'}\n`)
-    usage(2)
+/**
+ * 出错了给人话说一句。
+ *
+ * 堆栈对写插件的人有用，对用插件的人就是噪音。这里把它翻成「哪一类、下一步
+ * 干嘛」，堆栈仍然打，但放在最后。
+ */
+function classifyError(error) {
+  const text = `${error?.code ?? ''} ${error?.message ?? error}`
+  if (/ENOENT|not recognized|not found|找不到/iu.test(text)) {
+    return { kind: '缺东西', next: '跑 flow doctor，它会把 node / codex / 依赖逐项报出来。' }
   }
-  if (typeof args.spec !== 'string') {
-    process.stderr.write('缺 --spec <task.json>\n')
-    usage(2)
+  if (/EACCES|EPERM|access is denied|permission|权限|拒绝访问/iu.test(text)) {
+    return { kind: '权限不足', next: '换个能写的目录，或者把 --sandbox 调成 danger-full-access。' }
+  }
+  if (/ERR_MODULE_NOT_FOUND/iu.test(text)) {
+    return { kind: '依赖没装', next: '在包目录里跑一次 npm i（@deepseek-ai/schemastery 是 peer 依赖）。' }
+  }
+  if (/不是合法 JSON|Unexpected token/iu.test(text)) {
+    return { kind: '任务书读不了', next: 'flow init --force 重新生成一份，别用会加 BOM 的编辑器另存。' }
+  }
+  if (/exit code|退出码/iu.test(text)) {
+    return { kind: '命令跑挂了', next: '看那条命令自己的输出，先把命令单独跑通再说。' }
+  }
+  return { kind: '没归类', next: '把下面这段堆栈贴到 issues 里，标一下系统。' }
+}
+
+// ── doctor ────────────────────────────────────────────────
+
+const MARK = { ok: '✓', bad: '✗', warn: '!' }
+
+function row(mark, label, detail) {
+  return `  ${MARK[mark]} ${label}：${detail}`
+}
+
+function codexVersionOf(bin) {
+  const result = spawnSync(bin, ['--version'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15000,
+    // .cmd 包装脚本不带 shell 起不来；.exe 加了反而会把参数再解释一遍。
+    shell: process.platform === 'win32' && /\.(cmd|bat)$/iu.test(bin),
+  })
+  if (result.error !== undefined) return { ok: false, detail: String(result.error.message ?? result.error) }
+  if (result.status !== 0) return { ok: false, detail: `跑 --version 退出码 ${result.status}` }
+  const first = String(result.stdout ?? '').trim().split(/\r?\n/u)[0]
+  return { ok: true, detail: first === '' ? '能跑，但没报版本号' : first }
+}
+
+async function dependencyOk() {
+  try {
+    await import('@deepseek-ai/schemastery')
+    return { ok: true, detail: '能加载 @deepseek-ai/schemastery' }
+  } catch (error) {
+    if (error?.code === 'ERR_MODULE_NOT_FOUND') {
+      return { ok: false, detail: '没装（peer 依赖，跑一行 npm i 就好）' }
+    }
+    return { ok: false, detail: String(error?.message ?? error) }
+  }
+}
+
+function writableOk(dir) {
+  const probe = join(dir, `.flow-doctor-${process.pid}.tmp`)
+  try {
+    writeFileSync(probe, 'ok')
+    rmSync(probe, { force: true })
+    return { ok: true, detail: dir }
+  } catch (error) {
+    return { ok: false, detail: `${dir}（${error?.code ?? error?.message ?? error}）` }
+  }
+}
+
+function dshConfigOk() {
+  const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== ''
+    ? process.env.DSH_HOME
+    : join(homedir(), '.dsh')
+  const path = join(home, 'project-flow.json')
+  if (!existsSync(path)) return { ok: true, skipped: true, detail: `没有 ${path}，全用包里的默认值` }
+  try {
+    const parsed = JSON.parse(stripBom(readFileSync(path, 'utf8')))
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, detail: `${path} 不是一个 JSON 对象` }
+    }
+    return { ok: true, detail: `${path}（${Object.keys(parsed).length} 个键，能解析）` }
+  } catch (error) {
+    return { ok: false, detail: `${path} 解析不了：${error?.message ?? error}` }
+  }
+}
+
+async function cmdDoctor(args) {
+  const cwd = resolve(typeof args.cwd === 'string' ? args.cwd : process.cwd())
+  const blockers = []
+  const lines = ['flow doctor —— 能不能跑，逐项看', '']
+
+  // ① Node
+  const major = Number(String(process.versions.node).split('.')[0])
+  if (major >= 20) {
+    lines.push(row('ok', 'Node', `${process.versions.node}`))
+  } else {
+    lines.push(row('bad', 'Node', `${process.versions.node} —— 需要 20 或更新`))
+    blockers.push('Node 太旧：升级到 20 以上再来。')
   }
 
+  // ② codex
+  const bin = findCodexBinary()
+  if (bin === '') {
+    lines.push(row('bad', 'codex', '没找到（查过 CODEX_CLI_PATH、PATH、AppData\\Local\\OpenAI\\Codex\\bin）'))
+    blockers.push('装 Codex CLI，或者用环境变量 CODEX_CLI_PATH 指到 codex 可执行文件。')
+  } else {
+    const version = codexVersionOf(bin)
+    lines.push(row(version.ok ? 'ok' : 'bad', 'codex', `${bin}｜${version.detail}`))
+    if (!version.ok) blockers.push('codex 找到了但跑不动：重装一次 Codex CLI。')
+  }
+
+  // ③ 依赖
+  const dep = await dependencyOk()
+  lines.push(row(dep.ok ? 'ok' : 'bad', '依赖', dep.detail))
+  if (!dep.ok) blockers.push('在包目录里跑 npm i。')
+
+  // ④ 工作目录
+  if (!existsSync(cwd)) {
+    lines.push(row('bad', '工作目录', `${cwd} 不存在`))
+    blockers.push('--cwd 指错了，或者先建这个目录。')
+  } else {
+    const writable = writableOk(cwd)
+    lines.push(row(writable.ok ? 'ok' : 'bad', '工作目录可写', writable.detail))
+    if (!writable.ok) blockers.push('换一个能写的目录，或者把 sandbox 调到 danger-full-access（仍然要目录本身可写）。')
+  }
+
+  // ⑤ 沙箱
+  lines.push(row('ok', 'sandbox 可选值', SANDBOX_MODES.join(' / ')))
+  lines.push(row('warn', 'sandbox 现状', '能不能写只有真跑一次才知道；默认 workspace-write，写不进去就换 danger-full-access'))
+
+  // ⑥ DSH 配置
+  const config = dshConfigOk()
+  lines.push(row(config.ok ? (config.skipped ? 'warn' : 'ok') : 'bad', 'DSH 配置', config.detail))
+  if (!config.ok) blockers.push('把 ~/.dsh/project-flow.json 修好或者直接删掉（删掉就全用默认值）。')
+
+  // ⑦ git
+  if (gitOutput(cwd, ['rev-parse', '--is-inside-work-tree']) === undefined) {
+    lines.push(row('warn', 'git', '这个目录不是 git 仓库：流水照跑，但没有快照、也不能回滚'))
+  } else {
+    lines.push(row('ok', 'git', '是 git 仓库，快照和回滚都可用'))
+  }
+
+  lines.push('')
+  if (blockers.length === 0) {
+    lines.push('结论：能跑。下一步 —— flow init 写任务书，然后 flow run --dry-run 确认一遍再真跑。')
+  } else {
+    lines.push(`结论：还有 ${blockers.length} 件要处理：`)
+    for (const item of blockers) lines.push(`  - ${item}`)
+  }
+  process.stdout.write(`${lines.join('\n')}\n`)
+  process.exit(blockers.length === 0 ? 0 : 1)
+}
+
+function cmdInit(args) {
+  const cwd = resolve(typeof args.cwd === 'string' ? args.cwd : process.cwd())
+  const out = resolve(cwd, typeof args.out === 'string' ? args.out : 'task.json')
+  if (existsSync(out) && args.force !== true) {
+    process.stderr.write(`${out} 已经在了。要覆盖就加 --force，不然就换个 --out。\n`)
+    process.exit(2)
+  }
+  try {
+    writeFileSync(out, TEMPLATE, 'utf8')
+  } catch (error) {
+    const { kind, next } = classifyError(error)
+    process.stderr.write(`写不了 ${out}（${kind}）：${error?.message ?? error}\n下一步：${next}\n`)
+    process.exit(2)
+  }
+  process.stdout.write(`${out} 写好了。\n\n`
+    + '接下来：\n'
+    + '  1. 把 intent 改成要做的事，requirements 一条一行写成人能判对错的样子\n'
+    + '  2. checks 里第几条对应第几条要求，命令退出码 0 就算过\n'
+    + '  3. flow run --dry-run 看环境，再 flow run\n')
+  process.exit(0)
+}
+
+// ── run ───────────────────────────────────────────────────
+
+async function cmdRun(args) {
   const cwd = resolve(typeof args.cwd === 'string' ? args.cwd : process.cwd())
   if (!existsSync(cwd)) {
     process.stderr.write(`工作目录不存在：${cwd}\n`)
     process.exit(2)
   }
+
+  // 不给 --spec 就在工作目录里找 task.json：`flow init` 写完直接 `flow run`
+  // 是新手最自然的顺序，不该因为他没记住那个参数就报错。
+  const specPath = typeof args.spec === 'string' ? resolve(cwd, args.spec) : join(cwd, 'task.json')
+  if (!existsSync(specPath)) {
+    process.stderr.write(
+      `找不到任务书：${specPath}\n`
+      + '先跑 flow init 生成一份，或者用 --spec 指到你的文件。\n',
+    )
+    process.exit(2)
+  }
+
   const project = typeof args.project === 'string' && args.project !== ''
     ? args.project
     : basename(cwd)
 
-  const spec = readSpec(resolve(args.spec))
+  const spec = readSpec(specPath)
   const bin = findCodexBinary()
   if (bin === '') {
     process.stderr.write(
       '找不到 codex 可执行文件。\n'
-      + '查过这两个位置：环境变量 CODEX_CLI_PATH、%USERPROFILE%\\AppData\\Local\\OpenAI\\Codex\\bin\\<build>\\codex.exe\n'
-      + '装了 Codex 桌面版的话，CLI 二进制一般就在上面那个目录里。\n',
+      + '查过这三个位置：环境变量 CODEX_CLI_PATH、PATH 上的 codex、'
+      + '%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\<build>\\codex.exe\n'
+      + '装了 Codex 桌面版的话，CLI 二进制一般就在上面那个目录里；'
+      + '用 npm 装的话先看 npm bin 在不在 PATH 上。\n'
+      + '跑 flow doctor 可以逐项看到底卡在哪。\n',
     )
     process.exit(2)
   }
@@ -179,6 +477,11 @@ async function main() {
   process.stdout.write(`要求 ${spec.requirements.length} 条，判据 ${spec.checks.length} 条\n`)
 
   if (args['dry-run'] === true) {
+    const dep = await dependencyOk()
+    if (!dep.ok) {
+      process.stderr.write(`\n依赖没装好：${dep.detail}\n`)
+      process.exit(2)
+    }
     process.stdout.write('\n环境没问题（--dry-run：没起子会话，没花钱）\n')
     return
   }
@@ -212,7 +515,16 @@ async function main() {
     sandbox: typeof args.sandbox === 'string' ? args.sandbox : 'workspace-write',
     watchdog,
     onRun: info => {
-      process.stdout.write(`  起子会话：${info.label}（prompt ${info.promptChars} 字）\n`)
+      const images = info.images === undefined || info.images === 0 ? '' : `，图片 ${info.images} 张`
+      process.stdout.write(`  起子会话：${info.label}（prompt ${info.promptChars} 字${images}）\n`)
+    },
+    onImage: info => {
+      if (info.skipped === 0) return
+      process.stderr.write(
+        `\n有 ${info.skipped} 张图片没能传给 codex（这个内容块里找不到 base64 数据）。\n`
+        + 'codex 能收图，但得是真实文件；认不出的块只能跳过。'
+        + '如果这阶的活依赖看图，先把图存成文件再在 prompt 里给路径。\n\n',
+      )
     },
   })
 
@@ -243,7 +555,10 @@ async function main() {
     watchdog.dispose()
   }
 
-  process.stdout.write(report(result))
+  process.stdout.write(report(result, {
+    files: filesChangedOf(cwd),
+    rollback: rollbackOf(cwd, project),
+  }))
 
   // 两个花费数分开摆：插件的预算是按字符估的（它拿不到 token 数），
   // codex 自己报的是真账。把估算值单独标出来，别让人以为那就是账单。
@@ -260,7 +575,21 @@ async function main() {
   process.exit(result?.outcome === 'passed' ? 0 : 1)
 }
 
+async function main() {
+  const args = parseArgs(process.argv.slice(2))
+  if (args.help === true) usage(0)
+  const command = args._[0]
+  if (command === undefined) usage(2)
+  if (command === 'doctor') return cmdDoctor(args)
+  if (command === 'init') return cmdInit(args)
+  if (command === 'run') return cmdRun(args)
+  process.stderr.write(`不认识的子命令：${command}\n\n可用的：doctor、init、run\n`)
+  usage(2)
+}
+
 main().catch(error => {
-  process.stderr.write(`\n出错了：${error?.stack ?? error}\n`)
+  const { kind, next } = classifyError(error)
+  process.stderr.write(`\n出错了（${kind}）：${error?.message ?? error}\n下一步：${next}\n`)
+  if (process.env.FLOW_DEBUG === '1') process.stderr.write(`\n${error?.stack ?? ''}\n`)
   process.exit(1)
 })

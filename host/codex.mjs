@@ -37,27 +37,110 @@
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { delimiter, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 
 /** 缺省沙箱：能写工作区，但碰不到外面。 */
 const DEFAULT_SANDBOX = 'workspace-write'
 
+/** mediaType → 落盘扩展名。codex 的 `-i` 只吃真实文件，扩展名不对它不认。 */
+const IMAGE_EXT = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+}
+
 /**
- * 把内容块数组压成一段文本。
+ * 把一个 image 内容块抠成 `{ mediaType, base64 }`，认三种写法。
  *
- * runStage 传进来的 prompt 是 `[{type:'text',text},{type:'image',…}]` 这种形状。
- * 图片块先跳过——codex 支持 `-i`，但需要真实文件路径，而 DSH 的图片块里
- * 是 base64。要接的话得先落盘，那是下一步的事，不在这里假装支持。
+ * DSH 那边给过的形状不止一种，而且中间改过。与其约定「必须是 source.type
+ * === 'base64'」然后对旧形状静默丢图，不如三种都认一遍——丢图是安静的，
+ * 用户只会看到「模型说没看到图片」，查半天。
+ *
+ * 抠不出来返回 undefined，由调用方计数并明说「这张没传过去」。
  */
+function decodeImageBlock(block) {
+  // ① { image: 'data:image/png;base64,xxxx' }
+  const inline = block.image
+  if (typeof inline === 'string' && inline.startsWith('data:')) {
+    const matched = /^data:([^;,]+);base64,(.+)$/su.exec(inline)
+    if (matched !== null) return { mediaType: matched[1].toLowerCase(), base64: matched[2] }
+  }
+  // ② { source: { type: 'base64', mediaType, data } } —— DSH 的正式形状
+  const source = block.source
+  if (source !== null && typeof source === 'object' && typeof source.data === 'string') {
+    const mediaType = typeof source.mediaType === 'string' ? source.mediaType : 'image/png'
+    return { mediaType: mediaType.toLowerCase(), base64: source.data }
+  }
+  // ③ { data, mediaType }
+  if (typeof block.data === 'string') {
+    const mediaType = typeof block.mediaType === 'string' ? block.mediaType : 'image/png'
+    return { mediaType: mediaType.toLowerCase(), base64: block.data }
+  }
+  return undefined
+}
+
+/**
+ * 把内容块数组拆成文字和图片。
+ *
+ * 早先这里只取文字，图片块直接丢掉——文本任务看不出毛病，一到「看截图说
+ * 哪里错位了」这种活就整段能力消失，而且没有任何提示。现在图片会落盘、
+ * 用 `-i` 传给 codex；实在抠不出来的才跳过，并且由调用方喊一声。
+ *
+ * @returns {{ text: string, images: Array<{mediaType: string, base64: string}>, skipped: number }}
+ */
+export function promptPartsOf(content) {
+  if (typeof content === 'string') return { text: content, images: [], skipped: 0 }
+  if (!Array.isArray(content)) return { text: '', images: [], skipped: 0 }
+
+  const texts = []
+  const images = []
+  let skipped = 0
+
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    if (block.type === 'text') {
+      if (typeof block.text === 'string') texts.push(block.text)
+      continue
+    }
+    if (block.type === 'image') {
+      const decoded = decodeImageBlock(block)
+      if (decoded === undefined) skipped += 1
+      else images.push(decoded)
+    }
+  }
+
+  return { text: texts.join('\n\n'), images, skipped }
+}
+
+/** 只要文字时用这个（日志、长度统计都按文字算）。 */
 function promptTextOf(content) {
-  if (typeof content === 'string') return content
-  if (!Array.isArray(content)) return ''
-  return content
-    .filter(block => block !== null && typeof block === 'object' && block.type === 'text')
-    .map(block => (typeof block.text === 'string' ? block.text : ''))
-    .join('\n\n')
+  return promptPartsOf(content).text
+}
+
+/**
+ * 图片落盘，返回文件路径。
+ *
+ * codex 的 `-i/--image` 只吃真实文件路径，没有 base64 入口，所以必须写一次
+ * 临时文件。目录单开一个 `mkdtemp`，跑完在 finish 里整棵删掉——不删的话
+ * 每次带图的任务都会在 %TEMP% 里留几张图，攒久了很脏。
+ */
+function spillImages(images) {
+  if (images.length === 0) return { files: [], dir: '' }
+  const dir = mkdtempSync(join(tmpdir(), 'pf-codex-img-'))
+  const files = []
+  for (let index = 0; index < images.length; index += 1) {
+    const image = images[index]
+    const ext = IMAGE_EXT[image.mediaType] ?? 'png'
+    const path = join(dir, `img-${index + 1}.${ext}`)
+    writeFileSync(path, Buffer.from(image.base64, 'base64'))
+    files.push(path)
+  }
+  return { files, dir }
 }
 
 /** 把一条命令压成一行，给熔断日志用。 */
@@ -76,6 +159,7 @@ function briefCommand(command) {
  * @param watchdog  守护器。事件直接喂给它——它天然对应「当前在跑的那一阶」，
  *                  不需要再做一次路由。
  * @param onRun     可选：每次起子进程时回调，用来打印进度
+ * @param onImage   可选：图片处理结果回调（传了几张、丢了几张）
  */
 export function createCodexCtx(options = {}) {
   const {
@@ -89,6 +173,7 @@ export function createCodexCtx(options = {}) {
     extraArgs = [],
     watchdog,
     onRun,
+    onImage,
   } = options
 
   if (typeof bin !== 'string' || bin === '') {
@@ -119,20 +204,34 @@ export function createCodexCtx(options = {}) {
        */
       async startActivation(spec = {}) {
         const workdir = typeof spec.cwd === 'string' && spec.cwd !== '' ? spec.cwd : cwd
-        const prompt = promptTextOf(spec.prompt)
-        if (prompt === '') {
+        const parts = promptPartsOf(spec.prompt)
+        const prompt = parts.text
+        if (prompt === '' && parts.images.length === 0) {
           return failedActivation('这一阶的 prompt 是空的：没有内容投给 codex，不能起空会话')
         }
 
         const label = typeof spec.label === 'string' ? spec.label : 'codex'
+        const spilled = spillImages(parts.images)
+        if (parts.skipped > 0) {
+          // 静默丢图是最坏的一种错：模型只会说「我没看到图」，人会以为是模型不行。
+          onImage?.({ sent: spilled.files.length, skipped: parts.skipped })
+        }
+
         const args = [...binArgs, 'exec', '--json', '--skip-git-repo-check', '-C', workdir]
         if (typeof model === 'string' && model !== '') args.push('-m', model)
         if (typeof sandbox === 'string' && sandbox !== '') args.push('-s', sandbox)
+        for (const file of spilled.files) args.push('-i', file)
         args.push(...extraArgs)
         // 用 `-` 让 codex 从 stdin 读 prompt：中文、换行、引号全不用转义。
         args.push('-')
 
-        onRun?.({ label, workdir, promptChars: prompt.length })
+        onRun?.({
+          label,
+          workdir,
+          promptChars: prompt.length,
+          images: spilled.files.length,
+          skippedImages: parts.skipped,
+        })
 
         const controller = new AbortController()
         const forwardAbort = () => {
@@ -148,8 +247,13 @@ export function createCodexCtx(options = {}) {
             stdio: ['pipe', 'pipe', 'pipe'],
             signal: controller.signal,
             windowsHide: true,
+            // PATH 里找到的 codex 在 Windows 上通常是 .cmd 包装脚本，
+            // 不带 shell 直接 spawn 会 ENOENT/EINVAL。只在需要时开 shell，
+            // 别给 .exe 也套一层——那会把参数里的引号再解释一遍。
+            shell: needsShell(bin),
           })
         } catch (error) {
+          cleanup(spilled.dir)
           return failedActivation(`codex 起不来：${error?.message ?? error}`)
         }
 
@@ -227,6 +331,7 @@ export function createCodexCtx(options = {}) {
             for (const _ of openTools) watchdog?.toolEnd()
             openTools.clear()
             try { rl.close() } catch { /* 已经关了 */ }
+            cleanup(spilled.dir)
             resolve({
               stopReason,
               diagnostic,
@@ -276,18 +381,200 @@ export function createCodexCtx(options = {}) {
           dispose: async () => {
             spec.signal?.removeEventListener?.('abort', forwardAbort)
             const alive = () => child.exitCode === null && child.signalCode === null
-            if (!alive()) return
+            if (!alive()) {
+              cleanup(spilled.dir)
+              return
+            }
             try { child.kill() } catch { /* 已经退了 */ }
             // Windows 上 SIGTERM 不一定立刻生效，尤其对方是个不肯退的 node 进程。
             // 等一小会儿还没死就硬杀——留在后台的 codex 会继续烧钱，那不是小事。
             await new Promise(resolve => setTimeout(resolve, 150))
-            if (!alive()) return
+            if (!alive()) {
+              cleanup(spilled.dir)
+              return
+            }
             try { child.kill('SIGKILL') } catch { /* 系统不支持就直接算了 */ }
+            cleanup(spilled.dir)
           },
         }
       },
     },
   }
+}
+
+/** 删临时目录，失败当没事。 */
+function cleanup(dir) {
+  if (typeof dir !== 'string' || dir === '') return
+  try { rmSync(dir, { recursive: true, force: true }) } catch { /* 删不掉留给系统清 */ }
+}
+
+/**
+ * 这个路径要不要用 shell 起。
+ *
+ * Windows 上 `codex.cmd` / `codex.bat` 是批处理包装，`spawn` 不带 shell 会
+ * EINVAL。但 `.exe` 千万不能加——加了之后参数里那些引号会被 cmd 再解释一遍，
+ * 中文路径和判据命令都会碎。
+ */
+function needsShell(bin) {
+  return process.platform === 'win32' && /\.(cmd|bat)$/iu.test(bin)
+}
+
+function statOf(path) {
+  try { return statSync(path) } catch { return undefined }
+}
+
+function isFile(path) {
+  const stat = statOf(path)
+  return stat !== undefined && stat.isFile()
+}
+
+/** 目录名里抠 semver；抠不出返回 undefined（Codex 的 build 目录名是 hash）。 */
+function versionOf(name) {
+  const matched = /(\d+)\.(\d+)\.(\d+)/u.exec(name)
+  if (matched === null) return undefined
+  return [Number(matched[1]), Number(matched[2]), Number(matched[3])]
+}
+
+function compareVersion(left, right) {
+  for (let index = 0; index < 3; index += 1) {
+    if (left[index] !== right[index]) return left[index] - right[index]
+  }
+  return 0
+}
+
+/**
+ * 从候选里挑最新的。
+ *
+ * 早先是 `found[found.length - 1]`——目录枚举顺序当版本顺序用。Windows 上
+ * `readdirSync` 的顺序既不是字母序也不是时间序，升级一次可能挑到旧的那个，
+ * 而且症状是「新功能没生效」，最难查的一种。
+ *
+ * 排序键三层，逐层比：
+ *   1. 目录名里能解析出版本号的优先（那是明确的版本，不是猜的）
+ *   2. 有版本号的之间按版本号降序
+ *   3. 都没有版本号时按 mtime 降序——Codex 的 `<build>` 是 hash，升级会换
+ *      一个新目录，新的那份 mtime 一定更新
+ *
+ * @param candidates [{ path, name, mtimeMs }]
+ */
+export function newestCandidate(candidates) {
+  if (candidates.length === 0) return ''
+  const scored = candidates.map(item => ({ ...item, version: versionOf(item.name) }))
+  scored.sort((left, right) => {
+    if ((left.version !== undefined) !== (right.version !== undefined)) {
+      return left.version !== undefined ? -1 : 1
+    }
+    if (left.version !== undefined && right.version !== undefined) {
+      const byVersion = compareVersion(right.version, left.version)
+      if (byVersion !== 0) return byVersion
+    }
+    return (right.mtimeMs ?? 0) - (left.mtimeMs ?? 0)
+  })
+  return scored[0].path
+}
+
+/** 在 PATH 里找。Windows 上要连同 PATHEXT 一起试。 */
+function findOnPath(env, names) {
+  const raw = env.PATH ?? env.Path ?? env.path ?? ''
+  if (typeof raw !== 'string' || raw === '') return ''
+  for (const dir of raw.split(delimiter)) {
+    if (dir.trim() === '') continue
+    for (const name of names) {
+      const candidate = join(dir.trim(), name)
+      if (isFile(candidate)) return candidate
+    }
+  }
+  return ''
+}
+
+/** 各平台常见的安装位置。找不到 PATH 上那个时按这个兜底。 */
+function knownDirs(env, home) {
+  if (process.platform === 'win32') {
+    const local = env.LOCALAPPDATA ?? (home === '' ? '' : join(home, 'AppData', 'Local'))
+    return local === '' ? [] : [join(local, 'OpenAI', 'Codex', 'bin')]
+  }
+  return [
+    home === '' ? '' : join(home, '.codex', 'bin'),
+    home === '' ? '' : join(home, '.local', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+  ].filter(dir => dir !== '')
+}
+
+function binaryNames() {
+  return process.platform === 'win32'
+    ? ['codex.exe', 'codex.cmd', 'codex.bat']
+    : ['codex']
+}
+
+/**
+ * 找本机的 codex 可执行文件。
+ *
+ * 顺序（前一个命中就返回，不再往下猜）：
+ *
+ *   1. `CODEX_CLI_PATH` —— 人明确指的那个，不猜
+ *   2. `PATH` 上的 `codex` —— 用户多半是用 `npm i -g` 或官方安装脚本装的，
+ *      这种装法本来就该能用，之前漏了它
+ *   3. `%LOCALAPPDATA%\OpenAI\Codex\bin\<build>\codex.exe` —— Codex 桌面版
+ *      自带的 CLI。`<build>` 是 hash，升级会换目录，所以按 mtime 取最新
+ *   4. macOS / Linux 的常见位置（`~/.codex/bin`、`~/.local/bin`、
+ *      `/opt/homebrew/bin`、`/usr/local/bin`）
+ *
+ * 不去碰 `Program Files\WindowsApps\...`：那是桌面应用自带的副本，路径带
+ * 版本号还有 ACL 限制，拿来当 CLI 用是会踩坑的。
+ *
+ * @returns 找到的绝对路径；找不到返回空串，由调用方决定怎么报
+ */
+export function findCodexBinary(env = process.env) {
+  const home = env.USERPROFILE ?? env.HOME ?? ''
+
+  // ① 显式指定。相对路径按 HOME 展开，省得用户填一个只有自己 shell 认得的写法。
+  if (typeof env.CODEX_CLI_PATH === 'string' && env.CODEX_CLI_PATH !== '') {
+    const explicit = env.CODEX_CLI_PATH
+    const resolved = isAbsolute(explicit) || home === '' ? explicit : join(home, explicit)
+    const stat = statOf(resolved)
+    if (stat !== undefined && stat.isFile()) return resolved
+  }
+
+  // ② PATH。这是最该优先的一条：从 npm / brew 装的 codex 就在这儿。
+  const fromPath = findOnPath(env, binaryNames())
+  if (fromPath !== '') return fromPath
+
+  // ③④ 已知安装目录。同一层目录下可能有多个 build，挑最新的。
+  const names = binaryNames()
+  const candidates = []
+  for (const dir of knownDirs(env, home)) {
+    let entries
+    try {
+      if (!existsSync(dir)) continue
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      // 目录读不动就当没装
+      continue
+    }
+    for (const entry of entries) {
+      // 两种布局：<dir>/codex.exe（直接装）和 <dir>/<build>/codex.exe（桌面版）
+      if (entry.isFile()) {
+        if (names.includes(entry.name)) {
+          const path = join(dir, entry.name)
+          const stat = statOf(path)
+          if (stat !== undefined) candidates.push({ path, name: entry.name, mtimeMs: stat.mtimeMs })
+        }
+        continue
+      }
+      if (!entry.isDirectory()) continue
+      for (const name of names) {
+        const path = join(dir, entry.name, name)
+        const stat = statOf(path)
+        if (stat !== undefined && stat.isFile()) {
+          candidates.push({ path, name: entry.name, mtimeMs: stat.mtimeMs })
+          break
+        }
+      }
+    }
+  }
+
+  return newestCandidate(candidates)
 }
 
 /** 一起手就失败（比如 prompt 空）时用的占位 activation。 */
@@ -297,42 +584,4 @@ function failedActivation(message) {
     result: Promise.resolve({ stopReason: 'error', diagnostic: message, output: [] }),
     dispose: async () => {},
   }
-}
-
-/**
- * 找本机的 codex 可执行文件。
- *
- * 顺序是有讲究的：
- *
- *   1. `CODEX_CLI_PATH` —— 用户或桌面应用明确指的那个，不猜
- *   2. `AppData\Local\OpenAI\Codex\bin\<build>\codex.exe` —— 真正的 CLI 二进制。
- *      `<build>` 是版本号目录（比如 45e749ac65b97f3a），升级就会换一个，
- *      所以得扫目录、取最新那个，不能写死。
- *
- * 不去碰 `Program Files\WindowsApps\...`：那是桌面应用自带的副本，路径带版本号
- * 还有 ACL 限制，拿来当 CLI 用是会踩坑的。
- *
- * @returns 找到的绝对路径；找不到返回空串，由调用方决定怎么报
- */
-export function findCodexBinary(env = process.env) {
-  const home = env.USERPROFILE ?? env.HOME ?? ''
-
-  if (typeof env.CODEX_CLI_PATH === 'string' && env.CODEX_CLI_PATH !== '') {
-    try {
-      if (existsSync(env.CODEX_CLI_PATH)) return env.CODEX_CLI_PATH
-    } catch { /* 路径里有权限问题就当没配 */ }
-  }
-
-  if (home === '') return ''
-  const base = join(home, 'AppData', 'Local', 'OpenAI', 'Codex', 'bin')
-  try {
-    if (!existsSync(base)) return ''
-    const found = readdirSync(base)
-      .map(name => join(base, name, 'codex.exe'))
-      .filter(candidate => existsSync(candidate))
-    if (found.length > 0) return found[found.length - 1]
-  } catch {
-    // 目录读不动就当没装
-  }
-  return ''
 }

@@ -8,8 +8,9 @@
  * 想验别的副本仍然可以用 PF_LIVE_DIR 点名。
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { join, dirname } from 'node:path'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 export const HERE = dirname(fileURLToPath(import.meta.url))
@@ -28,7 +29,10 @@ export const LIVE_DIR = (() => {
   const parent = dirname(HERE)
   // 包根里应该有 index.js；有就认它
   if (existsSync(join(parent, 'index.js'))) return parent
-  return 'C:/Users/ASUS/.dsh/profiles/desktop/node_modules/dsh-project-flow'
+  // 兜底：本机 DSH profile 里装的那份。用 homedir() 拼，不要写死用户名——
+  // 别人 fork 下来跑测试时那个路径一定不存在，而报错会指向一个莫名其妙的
+  // 文件夹，看不出是「没指 PF_LIVE_DIR」。
+  return join(homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', 'dsh-project-flow')
 })()
 
 /**
@@ -141,29 +145,35 @@ export function requireTarget() {
  *
  * 解压一个 tgz 不等于装好了：`index.js` 会 import `@deepseek-ai/schemastery`，
  * 那是 peer 依赖，由宿主（DSH）或 `npm i` 提供。直接解压后跑测试会得到
- * 九套 ERR_MODULE_NOT_FOUND，报错长得像代码坏了——实际只是没装。
+ * 一堆 ERR_MODULE_NOT_FOUND，报错长得像代码坏了——实际只是没装。
  *
- * 这里提前检查，给一句能照着做的话。
+ * 早先这里是看 `node_modules/@deepseek-ai` 目录在不在。那是个近似：
+ * 父目录里有别的包、或者 pnpm 的软链拓扑不一样，都会被误判成「装了」，
+ * 然后真正的报错还是在二十套测试里各炸一次。现在直接按 Node 的解析规则
+ * 试着 resolve 一次——能解析出来才算装了。
  */
+export function dependencyPath() {
+  try {
+    const require = createRequire(join(LIVE_DIR, 'index.js'))
+    return require.resolve('@deepseek-ai/schemastery')
+  } catch {
+    return ''
+  }
+}
+
 export function checkDependencies() {
-  const markers = [
-    join(LIVE_DIR, 'node_modules', '@deepseek-ai'),
-    join(dirname(LIVE_DIR), '@deepseek-ai'),
-    // pnpm 的布局：.pnpm 下面放着真实包
-    join(dirname(LIVE_DIR), '.pnpm'),
-  ]
-  if (markers.some(marker => existsSync(marker))) return true
+  if (dependencyPath() !== '') return true
 
   console.error(''
-    + '跑测试前缺依赖：这个目录里找不到 @deepseek-ai/schemastery。\n'
+    + '跑测试前缺依赖：从被验目录解析不到 @deepseek-ai/schemastery。\n'
     + `被验目录：${LIVE_DIR}\n`
     + '\n'
     + '三种办法，挑一种：\n'
-    + '  1. 装进 DSH 的 profile，然后指过去验：\n'
-    + '       PF_LIVE_DIR=<profile>/node_modules/dsh-project-flow node tests/run-all.mjs\n'
-    + '  2. 就地装依赖：\n'
+    + '  1. 就地装依赖（在包根，也就是 package.json 所在那一层）：\n'
     + '       npm i\n'
-    + '  3. 只想确认包完整、不想装东西：\n'
-    + '       node -e "require(\'fs\').readdirSync(\'.\').length"  # 或者直接看文件在不在\n')
+    + '  2. 已经装进 DSH 的 profile 了，就指过去验：\n'
+    + '       PF_LIVE_DIR=<profile>/node_modules/dsh-project-flow node tests/run-all.mjs\n'
+    + '  3. 只想确认包没缺文件，不想装东西：\n'
+    + '       node -e "console.log(require(\'fs\').readdirSync(\'.\').join(\' \'))"\n')
   return false
 }

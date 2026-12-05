@@ -15,7 +15,7 @@ import { LIVE_DIR } from './paths.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const LIVE = join(LIVE_DIR, 'index.js')
-// 测试不读用户自己的运行时配置（C:\Users\ASUS\.dsh\project-flow.json）：
+// 测试不读用户自己的运行时配置（~/.dsh/project-flow.json）：
 // 他在界面上设了哪三个模型是他的事，不该让这里的断言红得莫名其妙。
 process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'pf-e2e-home-'))
 const mod = await import(pathToFileURL(LIVE).href + `?t=${Date.now()}`)

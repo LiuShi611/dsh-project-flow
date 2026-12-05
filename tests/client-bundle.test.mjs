@@ -456,12 +456,12 @@ check('不在工作流目录时，浮层说清工作流到底在哪', () => {
     ranBefore: false,
     projects: [],
     routes: undefined,
-    cwd: 'C:\\Users\\ASUS\\OneDrive\\ドキュメント\\deepseek-harness\\default-workspace',
-    wherePath: 'D:\\新建文件夹 (4)\\工作流',
+    cwd: 'C:\\Users\\someone\\OneDrive\\docs\\default-workspace',
+    wherePath: 'D:\\某个盘\\工作流',
   }, true)))
   return {
     ok: text.includes('不在工作流目录')
-      && text.includes('工作流在：D:\\新建文件夹 (4)\\工作流')
+      && text.includes('工作流在：D:\\某个盘\\工作流')
       && !text.includes('当前工作区：')
       && !text.includes('停止第'),
     detail: text,

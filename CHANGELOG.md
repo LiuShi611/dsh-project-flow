@@ -2,6 +2,8 @@
 
 dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
+测试套数以每节末尾那个数字为准，那是当时的实测值：0.10.0 是 28 套，之后逐级加到 0.13.0 的 39 套，0.13.1 是 41 套。老章节里的数字不改——那是当时的实话，改了就成了编历史。要看现在有多少，往下翻到最新一节，或者 `npm test` 自己数。
+
 ## 关于 0.3.0 到 0.8.0 之间的记录
 
 这段时间的版本号确实存在过，但**没有按版本留下发布记录**，原因是过程性的：
@@ -11,6 +13,116 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 - 每次打包只是把 `package.json` 的 `version` 改个数字，没有同步写文档。
 
 所以下面这份历史是**从实物还原的**：每一段都指得出依据的文件（补丁、基线、文档、包），不是凭印象补的。凡是有实物能对上的，写清楚；对不上的，标明。
+
+---
+
+## [0.13.1] - 2026-12-05
+
+这一版没有新能力，全是「别人拿过去用的时候会卡住」的地方。0.13.0 把宿主换成了 Codex，换过去之后五处立刻露馅：文档里的测试数字是老的、干净目录下装不上依赖、自动找 codex 可能挑到旧的、图片被悄悄丢掉、`codex` 被当成 `ChatGPT`。
+
+### 文档里四套测试数字同时在跑
+
+`README` 写着「28 套」，同一页又写「包内 28 套和开发仓库的 35 套有区别」，`CHANGELOG` 写 38 变 39。实际只有一份 `tests/run-all.mjs`，跑出来是 39 套——README 描述的那个「第二份入口」和那 5 套补丁脚手架早就删了，描述留在了原处。
+
+现在统一成 **41 套**（39 + 这次新增的 2 套），并删掉那段不存在的「两份 run-all」说明。
+
+### 干净目录里装不上，而且不是「缺个依赖」那么简单
+
+两个毛病叠在一起。
+
+**一、`npm i` 会去装一个装不上的包。** `package.json` 把 `@deepseek-ai/dsh-client-ui-conversation` 声明成了 peer。那是 DSH 内部的客户端 UI 包，它自己的 peer 里挂着一长串 `dsh-compact`、`dsh-agent`、`dsh-tools`、`cordis`、`react`——那些只存在于 DSH 的私有 registry 里。pnpm 默认 `auto-install-peers=true`，于是 `pnpm install` 直接 404：
+
+```
+[ERR_PNPM_FETCH_404] GET https://registry.npmjs.org/@deepseek-ai%2Fdsh-compact: Not Found
+```
+
+npm 因为这条标了 `optional` 会跳过，所以只在 pnpm 上炸——两种工具、两种坏法，都会让人以为包本身坏了。
+
+查了一遍 DSH 运行时：它不读 `peerDependencies`（整个安装目录里没有消费点），认的是 `dsh.client.inject` 那个字段。所以这条 peer 声明是冗余的，删掉。删完 `pnpm install` 不带任何 flag 就过。
+
+**二、缺 `@deepseek-ai/schemastery` 的时候提示不到位。** `index.js` 从仓库里 import 它，解压一个 tgz 直接 `node tests/run-all.mjs` 会得到一堆 `ERR_MODULE_NOT_FOUND`——报错长得像代码坏了，实际只是没装。而 `checkDependencies` 只看 `node_modules/@deepseek-ai` 目录在不在，父目录里有个别的包就误判成「装了」，然后真正的报错在二十几套里各炸一次。
+
+现在：`checkDependencies` 按 Node 的解析规则真解析一次（`createRequire(...).resolve()`），解析得出来才算装了；README 把 `npm i` 写成第一步。
+
+验证方式是把源码树复制到一个空目录（不带 `node_modules`、不带锁文件），`pnpm install` 不带 flag，41 套全过。
+
+### 新增 `flow doctor`
+
+```
+$ flow doctor
+  ✓ Node：24.21.0
+  ✓ codex：C:\...\codex.exe｜codex-cli 0.173.0-alpha.4.1
+  ✓ 依赖：能加载 @deepseek-ai/schemastery
+  ✓ 工作目录可写：D:\某项目
+  ✓ sandbox 可选值：read-only / workspace-write / danger-full-access
+  ! sandbox 现状：能不能写只有真跑一次才知道
+  ✓ DSH 配置：C:\Users\...\.dsh\project-flow.json（15 个键，能解析）
+  ✓ git：是 git 仓库，快照和回滚都可用
+
+结论：能跑。下一步 —— flow init 写任务书，然后 flow run --dry-run 确认一遍再真跑。
+```
+
+七项逐个报，有阻断项就列出来并给下一步，不是把堆栈丢给用户。
+
+### 新增 `flow init`
+
+写一份能直接跑的 `task.json`。另外 `flow run` 不给 `--spec` 时会自己找 `task.json`——`init` 完接着 `run` 是最自然的顺序，不该因为少记一个参数就报错。
+
+### codex 自动发现：重排优先级，修版本排序
+
+`findCodexBinary` 原来是 `found[found.length - 1]`，把目录枚举顺序当版本顺序用。Windows 上那个顺序既不是字母序也不是时间序——升级一次可能挑到旧 build，症状是「新功能没生效」，最难查的一种。
+
+现在四层，前一层命中就不往下猜：
+
+1. `CODEX_CLI_PATH`（人明确指的）
+2. `PATH` 上的 `codex`——npm / brew 装的都在这儿，之前漏了
+3. `%LOCALAPPDATA%\OpenAI\Codex\bin\<build>\codex.exe`
+4. macOS / Linux 的常见位置（`~/.codex/bin`、`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin`）
+
+同一层有多个 build 时按「有版本号的优先 → 版本号降序 → mtime 降序」排。build 目录名是 hash，读不出版本，那就看时间——升级一定换新目录，新的 mtime 一定更近。
+
+顺带一条：`PATH` 上找到的 `.cmd` / `.bat` 用 `shell: true` 起，`.exe` 不加——加了之后参数里的引号会被 cmd 再解释一遍，中文路径和判据命令都会碎。
+
+### 图片不再被悄悄丢掉
+
+早先 `promptTextOf` 只取 `type: 'text'` 的块，图片块直接丢。文本任务看不出毛病，一到「看截图说哪里错位了」就整段能力消失，而且**没有任何提示**——模型只会说「我没看到图」，人会以为是模型不行。
+
+现在图片落盘成临时文件、用 `-i` 交给 codex（它只吃真实路径，没有 base64 入口），跑完整棵删掉。三种块形状都认：data URL 字符串、`source.type === 'base64'`、`data` + `mediaType`。实在抠不出来的计入 `skipped`，stderr 明说有几张没传过去。
+
+### `codex` 和 `ChatGPT` 不是一回事
+
+`bin/flow.mjs` 的文件头和 README 的章节都写明了：调的是本机 `codex` 可执行文件（`codex exec --json`）。ChatGPT 网页对话、连接器、MCP 客户端都走不到这条路上——那些没有本地文件系统权限，也跑不了判据命令。
+
+### 报告改成七行账单
+
+用户最后就想知道七件事：过没过、要求几条过、判据几条过、改了几个文件、返工几次、证据在哪、能不能回滚。以前这些散在日志里。
+
+```
+PASS｜停在第 4 阶
+  要求：2/2 条过
+  判据：2/2 条过（未过 0，判不了 0）
+  改动文件：3 个
+  返工：1 次
+  证据：…/Completion_Evidence.json
+  回滚：可用，4 张快照
+```
+
+为了这个，`runPipeline` 的返回多了一个 `assertions`。要求数按「有 check 且全过」算，不拿 check 数冒充要求数；没跑到第 4 阶时是 `null`，报告里写「还没验」——跟「零条验过」必须长得不一样。
+
+### 错误翻成人话
+
+`classifyError` 分五类：缺东西、权限不足、依赖没装、任务书读不了、命令跑挂了。每类给一句下一步。堆栈默认不打印，`FLOW_DEBUG=1` 才打。
+
+### 测试
+
+新增 2 套 21 条：
+
+- `tests/codex-discovery.test.mjs`（10 条）：已知目录多 build 取最新、版本号按数字比（`1.10.0` > `1.9.0`，字符串比和时间比都会输）、`CODEX_CLI_PATH` 压过一切、指到不存在的文件当没配、`PATH` 优先、都没有给空串、`newestCandidate` 三条排序规则。
+- `tests/flow-cli.test.mjs`（11 条）：无子命令报用法、不认识的子命令、`init` 生成的模板能直接喂 `run`、`init` 不覆盖除非 `--force`、缺任务书、坏 JSON、缺 `intent`、空 `requirements`、`--dry-run` 不花钱、`doctor` 七项都在、`doctor` 给下一步。
+
+顺手清了几处硬编码的本机路径：`paths.mjs` 的兜底改成用 `homedir()` 拼（别人 fork 下来跑测试时，写死 `C:/Users/ASUS/...` 会指向一个不存在的地方，报错看不出是「没指 `PF_LIVE_DIR`」）；`client-bundle` 里状态栏文案的 fixture 从 `D:\新建文件夹 (4)\工作流`（早就改名的旧目录）换成中性路径；`flow-gate` / `flow-create` / `e2e` 里的真实用户名一并换掉。
+
+全套 39 套变 41 套。
 
 ---
 

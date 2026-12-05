@@ -50,13 +50,19 @@ dsh plugin --profile <你的 profile> add dsh-project-flow
 
 需要 Node 20+、DSH 0.2.0+。装完重启 dsh。本机开发用 `file:` 装的要注意：pnpm 落地时是**复制**不是软链，改完源码得同步到 `node_modules` 副本再重载插件。
 
-## 在 DSH 之外跑（Codex）
+## 在 DSH 之外跑（Codex CLI）
 
 四阶、快照、台账、判据、证据包跟「跑在哪个宿主上」没关系，绑定的是**怎么起一个子会话**这一件事。这件事现在可以换成 `codex exec`：
 
 ```sh
-flow run --spec task.json --cwd ./某项目
+flow doctor     # 先看环境：node / codex / 依赖 / 目录 / 配置，逐项报
+flow init       # 写一份能直接跑的任务书
+flow run        # 就跑它
 ```
+
+从 npm 装的话 `flow` 直接可用（`npm i -g dsh-project-flow`）；从仓库里跑用 `node bin/flow.mjs` 代替。
+
+**这里是 Codex CLI，不是 ChatGPT。** 调的是本机那个 `codex` 可执行文件（`codex exec --json`）。ChatGPT 网页对话、ChatGPT 的连接器、MCP 客户端都走不到这条路上——那些没有本地文件系统权限，也跑不了你的判据命令。把它理解成「插件接进了 ChatGPT」是错的。
 
 `task.json`：
 
@@ -68,9 +74,23 @@ flow run --spec task.json --cwd ./某项目
 }
 ```
 
+`flow init` 生成的那份可以直接改成自己的。跑完是这样一张账单：
+
+```
+PASS｜停在第 4 阶
+  要求：2/2 条过
+  判据：2/2 条过（未过 0，判不了 0）
+  改动文件：3 个
+  返工：1 次
+  证据：<工作目录>/.project-flow/某项目/Completion_Evidence.json
+  回滚：可用，4 张快照
+```
+
 常用参数：`--model`（留空用 codex 自己的配置）、`--sandbox read-only|workspace-write|danger-full-access`（默认 workspace-write）、`--mode safe|quick`、`--max-rework`。
 
 `--dry-run` 只检查环境，不起子会话、不花钱。
+
+图片能传：prompt 里的 image 块会落盘成临时文件、用 `-i` 交给 codex。认不出来的块（比如只有 mime 没有数据）会被跳过，并在 stderr 明说「有几张没传过去」——不会安静地丢。
 
 退出码：0 = 验收通过，1 = 没过或出错，2 = 用法错误。
 
@@ -237,15 +257,18 @@ phases:
 
 ## 自己验一遍
 
-测试随包发布，解压后直接跑，不用先装到别处：
+测试随包发布，解压后两步：
 
 ```sh
-node tests/run-all.mjs     # 28 套，一条命令跑完
-npm test                   # 同上
-npm run bench              # 9 份回归语料
+npm i        # 装 peer 依赖 @deepseek-ai/schemastery（公共 registry 有，约 1 MB）
+npm test     # 41 套，一条命令跑完
 ```
 
-跑之前先确认依赖在：`index.js` 需要 `@deepseek-ai/schemastery`（宿主自带的）。已装进 profile 的话不用管，指过去验就行；单独解压一份出来验要先 `npm i`。
+`npm i` 不能省。`index.js` 要从仓库里 import schemastery，缺它会有二十几套报 `ERR_MODULE_NOT_FOUND`——那个报错长得像代码坏了，实际只是没装。`tests/run-all.mjs` 开头会先按 Node 的解析规则试着解析一次，缺就直接告诉你下一步，不用等二十套各报一遍。
+
+只想看某一处：`node tests/watchdog-busy.test.mjs`。不 import `index.js` 的那几套，没装依赖也能单跑。
+
+`npm run bench` 是 9 份回归语料，验的是判定逻辑有没有漂。
 
 测试验的是「这个包本身」——`tests/paths.mjs` 默认把被验对象指向包根。想验别处的副本用 `PF_LIVE_DIR` 点名：
 
@@ -253,7 +276,7 @@ npm run bench              # 9 份回归语料
 PF_LIVE_DIR=D:\path\to\installed\dsh-project-flow node tests/run-all.mjs
 ```
 
-包内 28 套和开发工作区里的 35 套有区别：少了 5 套依赖补丁链和 `_trial/` 那套 scaffolding 的（`verify-patched`、`rebuild-check`、`verify-deploy`、`integration-check`、`verify-v4` 一类）。那几套验的是「补丁脚本产物是否和基线一致」，只在开发仓库里有意义——用户拿到的包本来就是产物，没有基线可比。
+**41 套只有一个来源。** 早先包内一份、开发仓库根又一份（多几套验补丁链一致性的），那套补丁脚手架已经删了，现在只有 `tests/run-all.mjs` 这个入口——包里和仓库里跑出来的是同一份。
 
 ## 改代码时怎么验
 
@@ -279,8 +302,6 @@ ui/           注入给模型的系统提示
 ```
 
 分层规则：下层不 import 上层。`shared` 谁都能用，`ui` / `http` / `commands` 在最上面。
-
-开发仓库里另有一份 `run-all.mjs`（35 套），多出来的就是上面那 5 套。它在仓库根，不进包。
 
 改判定逻辑之后 `npm run bench` 应该告诉你哪条语料变了——那是这套东西存在的理由。
 

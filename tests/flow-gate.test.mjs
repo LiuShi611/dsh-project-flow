@@ -139,7 +139,7 @@ check('配了绝对 flowRoot 时按配置建，不看名字', async () => {
 
 // ── 配了绝对路径：只在 strict 下认子树 ──────────────────
 
-const ROOT = 'C:\\Users\\ASUS\\流向'
+const ROOT = 'C:\\Users\\someone\\流向'
 check('strict + flowRoot 绝对路径：根可以开', () =>
   insideFlow(ROOT, { flowRoot: ROOT, flowGate: 'strict' }) === true)
 check('strict + flowRoot 绝对路径：子目录可以开', () =>

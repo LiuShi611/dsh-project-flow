@@ -142,7 +142,7 @@ test('cwd 在系统盘上时，根挪到别的盘', () => {
   if (process.platform !== 'win32') return
   const data = pickDataDrive()
   if (data === undefined) return // 单盘机器，没得挪，跳过
-  const root = flowRootOf('C:\\Users\\ASUS\\default-workspace', settingsOf())
+  const root = flowRootOf('C:\\Users\\someone\\default-workspace', settingsOf())
   assert.equal(onSystemDrive(root), false, `根不该落在系统盘上，实际 ${root}`)
   assert.ok(root.startsWith(data), `应该挪到 ${data}，实际 ${root}`)
 })
