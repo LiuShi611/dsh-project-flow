@@ -261,7 +261,7 @@ phases:
 
 ```sh
 npm i        # 装 peer 依赖 @deepseek-ai/schemastery（公共 registry 有，约 1 MB）
-npm test     # 41 套，一条命令跑完
+npm test     # 42 套，一条命令跑完
 ```
 
 `npm i` 不能省。`index.js` 要从仓库里 import schemastery，缺它会有二十几套报 `ERR_MODULE_NOT_FOUND`——那个报错长得像代码坏了，实际只是没装。`tests/run-all.mjs` 开头会先按 Node 的解析规则试着解析一次，缺就直接告诉你下一步，不用等二十套各报一遍。
@@ -276,7 +276,7 @@ npm test     # 41 套，一条命令跑完
 PF_LIVE_DIR=D:\path\to\installed\dsh-project-flow node tests/run-all.mjs
 ```
 
-**41 套只有一个来源。** 早先包内一份、开发仓库根又一份（多几套验补丁链一致性的），那套补丁脚手架已经删了，现在只有 `tests/run-all.mjs` 这个入口——包里和仓库里跑出来的是同一份。
+**42 套只有一个来源。** 早先包内一份、开发仓库根又一份（多几套验补丁链一致性的），那套补丁脚手架已经删了，现在只有 `tests/run-all.mjs` 这个入口——包里和仓库里跑出来的是同一份。
 
 ## 改代码时怎么验
 

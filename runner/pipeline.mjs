@@ -38,6 +38,17 @@ export function createPipeline(ctx) {
       confirmation, maxRework, parent, signal, seed, settings,
       healed = [], mode, watchdog,
     } = options
+    /**
+     * 返工上限。
+     *
+     * 必须在这一层补默认值。DSH 那边从 settings 传进来，而 CLI 那条路
+     * （bin/flow.mjs）以前压根不传——`options.maxRework` 是 undefined，
+     * 判断就成了 `rework > undefined`，永远 false。后果是判据不过就一直返工，
+     * 没有上限，一路烧钱，而用户看着 `--max-rework 0` 完全想不通为什么不生效。
+     */
+    const reworkLimit = Number.isInteger(maxRework)
+      ? maxRework
+      : Number.isInteger(settings?.maxRework) ? settings.maxRework : 2
     const artifacts = stateDir(cwd, project)
 
     /**
@@ -239,7 +250,7 @@ export function createPipeline(ctx) {
             // 别在这儿写数字进去，会把这个数组覆盖掉。
             rollbacks: Array.isArray(state?.rollbacks) ? state.rollbacks.length : 0,
             // 返工次数真用完了才算 reached；一次没返工过不算
-            maxReworkReached: maxRework > 0 && rework >= maxRework,
+            maxReworkReached: reworkLimit > 0 && rework >= reworkLimit,
           },
           files,
           qa: {
@@ -310,7 +321,7 @@ export function createPipeline(ctx) {
       status: 'running',
       intent,
       requirements,
-      maxRework,
+      maxRework: reworkLimit,
       startedAt: state0StartedAt,
       interruptedAt: undefined,
       lastError: undefined,
@@ -1354,9 +1365,9 @@ export function createPipeline(ctx) {
         })
       }
       rework += 1
-      if (rework > maxRework) {
+      if (rework > reworkLimit) {
         await writeState(cwd, project, { stage: 4, status: 'stopped-after-rework-limit', rework: rework - 1 })
-        await logLine(cwd, project, `返工上限 ${maxRework} 次用完，停机；未闭环 ${ledger.openCount} 条`)
+        await logLine(cwd, project, `返工上限 ${reworkLimit} 次用完，停机；未闭环 ${ledger.openCount} 条`)
         return craft({
           outcome: 'stopped',
           stage: 4,
@@ -1368,7 +1379,7 @@ export function createPipeline(ctx) {
           note: await writeNextStep(cwd, project, explainStop({
             stage: 4,
             verdict: `返工 ${rework - 1} 次仍有 ${ledger.openCount} 条没闭环`,
-            reason: `返工上限 ${maxRework} 次用完了，还卡在这几条：${ledger.open.slice(0, 3).map(item => `${item.id} ${item.claim}`).join('；')}`,
+            reason: `返工上限 ${reworkLimit} 次用完了，还卡在这几条：${ledger.open.slice(0, 3).map(item => `${item.id} ${item.claim}`).join('；')}`,
             resumable: true,
             next: '三条路：你自己动手改；把要求放宽（改 Requirement.md）再「继续」；或者放弃这个项目。继续循环下去只会空烧钱，所以故意停在这里。',
           })),

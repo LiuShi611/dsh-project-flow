@@ -546,6 +546,9 @@ async function cmdRun(args) {
       checks: spec.checks,
       constraints: spec.constraints,
       forbidden: spec.forbidden,
+      // 显式递进去。pipeline 里也从 settings 兜底了，但 `--max-rework` 是用户
+      // 看得见的那个旋钮，就该明着传，别靠两边各自兜底对得上。
+      maxRework: args['max-rework'] !== undefined ? Number(args['max-rework']) : 2,
       settings,
       watchdog,
       signal: interrupt.signal,
