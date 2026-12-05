@@ -33,6 +33,7 @@ const SUITES = [
   ['命令把话送到模型', 'steer-command.test.mjs'],
   ['工作流目录门控', 'flow-gate.test.mjs'],
   ['交付模式', 'delivery-mode.test.mjs'],
+  ['Codex 适配器', 'codex-adapter.test.mjs'],
   ['状态栏看哪个目录', 'watch-root.test.mjs'],
   ['质检读预览图的路径', 'preview-path.test.mjs'],
   ['diff / 停机说明 / 盲区记忆', 'feedback.test.mjs'],

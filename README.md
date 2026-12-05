@@ -50,6 +50,32 @@ dsh plugin --profile <你的 profile> add dsh-project-flow
 
 需要 Node 20+、DSH 0.2.0+。装完重启 dsh。本机开发用 `file:` 装的要注意：pnpm 落地时是**复制**不是软链，改完源码得同步到 `node_modules` 副本再重载插件。
 
+## 在 DSH 之外跑（Codex）
+
+四阶、快照、台账、判据、证据包跟「跑在哪个宿主上」没关系，绑定的是**怎么起一个子会话**这一件事。这件事现在可以换成 `codex exec`：
+
+```sh
+flow run --spec task.json --cwd ./某项目
+```
+
+`task.json`：
+
+```json
+{
+  "intent": "把日志级别从 info 改成 debug",
+  "requirements": ["config.json 里的 log.level 是 debug"],
+  "checks": [{ "req": 1, "check": "node -e \"…\"", "checkExit": 0 }]
+}
+```
+
+常用参数：`--model`（留空用 codex 自己的配置）、`--sandbox read-only|workspace-write|danger-full-access`（默认 workspace-write）、`--mode safe|quick`、`--max-rework`。
+
+`--dry-run` 只检查环境，不起子会话、不花钱。
+
+退出码：0 = 验收通过，1 = 没过或出错，2 = 用法错误。
+
+codex 自己会报真实 token 用量，跟插件的字符估算一起打印出来——两个数分开看，估算值不是账单。
+
 ## 用法
 
 ### 工具

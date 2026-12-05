@@ -30,7 +30,14 @@ import { hitsForbidden, stageModelOf } from '../workspace/paths.mjs'
 export function createPipeline(ctx) {
 
   const runPipeline = async options => {
-    const { cwd, project, intent, requirements, checks, constraints, confirmation, maxRework, parent, signal, seed, settings, healed, mode, watchdog } = options
+    // 这些字段本来由 DSH 那边的调用方给。CLI 入口（bin/flow.mjs）不经过那一层，
+// 少传一个就炸在 `healed.length` 上——外部入口不该被这种默认值问题挡住，
+// 所以能给默认值的都给上。
+    const {
+      cwd, project, intent, requirements = [], checks = [], constraints,
+      confirmation, maxRework, parent, signal, seed, settings,
+      healed = [], mode, watchdog,
+    } = options
     const artifacts = stateDir(cwd, project)
 
     /**

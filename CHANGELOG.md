@@ -14,6 +14,87 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
 ---
 
+## [0.13.0] - 2026-12-05
+
+### 换宿主不需要重写流水，只需要换一处
+
+一直以为跨宿主是「把核心拆出来、写一堆适配器」的大工程。动手查了一遍才发现不是：
+
+```js
+// pipeline.mjs 里 ctx 的全部用法
+export function createPipeline(ctx) { … }
+const collected = await runStage(ctx, stageOptions({ … }))
+const planned   = await runStage(ctx, stageOptions({ … }))
+const built     = await runStage(ctx, stageOptions({ … }))
+const extra     = await runStage(ctx, stageOptions({ … }))
+const checked   = await runStage(ctx, stageOptions({ … }))
+```
+
+**ctx 只是路过的。** 真正用它的是 `runStage` 里那一句 `subagentsOf(ctx).startActivation(…)`。
+
+所以只要造一个假 ctx，实现 `startActivation` 的返回契约，整条四阶流水一行都不用改——快照、补丁台账、判据、问题闭环、返工、证据包全都白拿。
+
+分叉出第二套流水是这里最该避免的事：两边各有各的 bug，修一边漏一边，三个月后没人说得清哪个才是真的。
+
+### Codex 能拿来当子会话
+
+`codex exec --json` 的输出比 DSH 的外部后端强一截：
+
+```
+{"type":"item.started","item":{"id":"item_2","type":"command_execution",…,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution",…,"exit_code":0}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"…"}}
+{"type":"turn.completed","usage":{"input_tokens":24504,…}}
+```
+
+`item.started` 和 `item.completed` 成对出现、带 id，工具边界是**明确的观测**，不是猜。DSH 的外部后端连 agent 对象都没有，只能靠工作区文件 mtime 兜底——这一条正好补上那个洞。
+
+新增 `host/codex.mjs`：`createCodexCtx()` 把 `codex exec` 包成假 ctx。要点三个：
+
+- **prompt 走 stdin**（`-`）。中文、换行、引号全不用转义，命令行长度也不用管。
+- **output 必须是内容块数组** `[{type:'text',text}]`。`shared/util` 的 `textOf` 只认这个形状，给字符串会静默返回空串，**而且不报错**——这是个安静的错误。
+- **abort 走的是 `error` 事件不是 `close`**（消息是 "The operation was aborted"）。不单独认一次的话，用户按了停止却看到「codex 进程出错」。收尾还要等一小会儿再补一刀 `SIGKILL`：留在后台的 codex 会继续烧钱。
+
+### CLI 入口
+
+新增 `bin/flow.mjs`，在 DSH 之外跑同一套流水：
+
+```sh
+flow run --spec task.json --cwd ./某项目 --mode quick
+```
+
+`task.json` 里放 `intent` / `requirements` / `checks`，跟 `project_run` 的入参一样。
+
+两件小事但是真会挡路：
+
+- **把 node 目录顶到 PATH 最前面**。判据里写 `node -e "…"` 是常态，但很多机器 PATH 上没有 node（本机就是，node 是 DSH 自带的）。
+- **任务书读进来先剥 BOM**。记事本、PowerShell 的 `Set-Content -Encoding UTF8` 都会加 BOM，而 `JSON.parse` 见到它直接报「Unexpected token」，用户看到的是「我的 JSON 明明是对的」。
+
+另外 `runPipeline` 的入参给几个字段补了默认值（`requirements = []`、`healed = []`）。这些在 DSH 那边一定有，CLI 不经过那一层，少传一个就炸在 `healed.length` 上——外部入口不该被默认值问题挡住。
+
+### 真机验证
+
+在 `D:\flow-codex-test` 上跑了一个「创建 hello.txt 写 ok」的任务：
+
+```
+起子会话：hello-demo 规划（prompt 701 字）
+起子会话：hello-demo 实施（prompt 959 字）
+起子会话：hello-demo 质检（prompt 2537 字）
+
+结论：PASS（停在第 4 阶）
+完成证据包：…/Completion_Evidence.json
+```
+
+三个 codex 子会话、四阶走完、证据包生成、退出码 0。pipeline 一行没改。
+
+### 测试
+
+新增 `tests/codex-adapter.test.mjs`（8 条），配 `tests/fixtures/fake-codex.mjs` 假 codex，不花钱不联网：正常一轮拿文本和 usage、命令执行的前后报成工具开始/结束、没跑到 `turn.completed` 判失败、退出码非零带出 stderr、取消能收掉子进程、空 prompt 不起会话、`findCodexBinary` 找不到给空串、缺 bin 当场报错。
+
+全套 38 套变 39 套。
+
+---
+
 ## [0.12.0] - 2026-12-05
 
 ### 一件小事也走完整四阶，用户会觉得不如直接跟 agent 说话

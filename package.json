@@ -1,6 +1,6 @@
 {
   "name": "dsh-project-flow",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "private": false,
   "description": "Delivery control for AI coding agents: every requirement gets a runnable check whose exit code decides the verdict, every write goes into a patch ledger so rollback can restore exactly that file, every round leaves a snapshot diff and a machine-readable completion evidence pack, and spend is capped before each call. Two paces: quick (one subagent) for small edits, safe (four gated stages) for long jobs.",
   "type": "module",
@@ -87,7 +87,10 @@
     "assets/*.png",
     "README.md",
     "CHANGELOG.md",
-    "LICENSE"
+    "LICENSE",
+    "bin/",
+    "host/",
+    "tests/fixtures/"
   ],
   "dsh": {
     "bundle": {
@@ -108,5 +111,8 @@
     "@deepseek-ai/dsh-client-ui-conversation": {
       "optional": true
     }
+  },
+  "bin": {
+    "flow": "./bin/flow.mjs"
   }
 }
