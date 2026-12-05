@@ -4,7 +4,7 @@
 import { createExecuteRun } from './execute-run.mjs'
 import { ARTIFACT, FLOW_DIR_NAME } from '../../shared/constants.mjs'
 import { buildResumePlan } from '../../workspace/resume.mjs'
-import { cwdOf, ensureFlowRoot, flowGateMessage, flowModeOf, flowRootConfigured, insideFlow, rememberRoot } from '../../workspace/paths.mjs'
+import { cwdOf, ensureFlowRoot, flowGateMessage, flowModeOf, flowRootConfigured, flowRootTargetOf, insideFlow, rememberRoot } from '../../workspace/paths.mjs'
 import { defineTool } from '../../shared/tool.mjs'
 import { isAbsolute } from 'node:path'
 import { pfState } from '../../state/registry.mjs'
@@ -60,7 +60,14 @@ const resumeTool = defineTool({
     const settings = settingsOf()
     let cwd = args.cwd !== undefined && isAbsolute(args.cwd) ? args.cwd : cwdOf(ctx, parent)
     const project = args.project
-    // 续跑同一个道理：配了绝对 flowRoot 就不挪，让调用方按门控拒绝并说清该去哪。
+    // 配了绝对 flowRoot：这次就干在那儿，不拒绝。
+    //
+    // 以前这里是「配了就不挪，让门控拒绝并说清该去哪」。真机器上的结果是
+    // 656 个会话没一个 cwd 落在工作流目录里，续跑一次也起不来。用户配
+    // flowRoot 说的是「工作流固定在这儿」，不是「我只在这棵子树里开会话」。
+    if (flowRootConfigured(settings) && !insideFlow(cwd, settings)) {
+      cwd = flowRootTargetOf(cwd, settings)
+    }
     if (!flowRootConfigured(settings)
       && settings.autoCreateFlowDir === true
       && flowModeOf(settings) === 'strict'

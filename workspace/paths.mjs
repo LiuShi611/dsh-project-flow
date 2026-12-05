@@ -241,6 +241,13 @@ export function flowRootConfigured(settings) {
 
 export function flowRootTargetOf(cwd, settings) {
   const root = flowRootOf(cwd, settings)
+  // 配了绝对 flowRoot 就原样用它，不再往下探一层。
+  //
+  // 以前不管配没配都去试 `<root>/工作流/.project-flow`：用户把根配成
+  // D:\新建文件夹 (4)，数据其实在它下面的「工作流」子目录，于是配置写外层、
+  // 项目落内层，两边对不上。用户说的是「工作流就在 D:\工作流」这种直白意思，
+  // 配置写哪儿就该是哪儿——再探一层等于替他改主意。
+  if (flowRootConfigured(settings)) return root
   try {
     const nested = join(root, FLOW_DIR_NAME)
     if (existsSync(join(nested, '.project-flow'))) return nested

@@ -18,6 +18,7 @@ import { FLOW_DIR_NAME } from '../shared/constants.mjs'
 import {
   insideFlow,
   flowRootOf,
+  flowRootTargetOf,
   flowGateMessage,
   flowModeOf,
   ensureFlowRoot,
@@ -179,6 +180,52 @@ check('被拦住时给出该去的目录，并说明目录会自动建', () => {
 check('配了 flowRoot 时提示语指向配置的位置', () => {
   const text = flowGateMessage('C:\\work', { flowRoot: ROOT, flowGate: 'strict' })
   return { ok: text.includes(ROOT), detail: text.slice(0, 160) }
+})
+
+// ── 配了绝对 flowRoot：切过去，不是拒之门外 ──────────────────
+//
+// 这条是用户报的真故障。他的机器上 656 个会话，cwd 分布是：
+//   434 个 C 盘 default-workspace、140 个盘符根、83 个 Aurabot —— 没有一个
+//   落在工作流目录里。而当时的规则是「配了绝对 flowRoot 就不许挪，直接拒」，
+//   于是工作模式一次也开不起来，看起来像插件坏了。
+//
+// 用户配 flowRoot 说的是「工作流固定在这儿」，不是「我会自觉把会话切过去」。
+
+check('★ 配了绝对 flowRoot：任何目录都算出同一个目标', () => {
+  const settings = { flowRoot: ROOT, flowGate: 'strict' }
+  const cases = [
+    'C:\\Users\\someone\\default-workspace',
+    'D:\\',
+    'D:\\随便一个目录',
+    ROOT,
+  ]
+  for (const dir of cases) {
+    const target = insideFlow(dir, settings) ? dir : flowRootTargetOf(dir, settings)
+    if (target !== ROOT) return { ok: false, detail: `${dir} → ${target}，应为 ${ROOT}` }
+  }
+  return true
+})
+
+check('★ 配了绝对 flowRoot 就不再往下探「工作流」子目录', () => {
+  // 以前不管配没配都去试 `<root>/工作流/.project-flow`，于是用户把根配成外层，
+  // 数据落进子目录，配置和实际对不上。配了就是配了，别再替他改主意。
+  const settings = { flowRoot: ROOT, flowGate: 'strict' }
+  const target = flowRootTargetOf('C:\\anywhere', settings)
+  return {
+    ok: target === ROOT && !target.endsWith(`\\${FLOW_DIR_NAME}`),
+    detail: `得到 ${target}`,
+  }
+})
+
+check('没配 flowRoot 时仍然往下探那层「工作流」', () => {
+  // 这条别被上面那条顺手改坏了：没配置的时候，工作区根下面的「工作流」
+  // 子目录还是默认落点。
+  const settings = { flowRoot: '', flowGate: 'strict' }
+  const root = flowRootOf('D:\\somewhere', settings)
+  return {
+    ok: root.endsWith(FLOW_DIR_NAME),
+    detail: `flowRootOf 得到 ${root}`,
+  }
 })
 
 await runChecks()

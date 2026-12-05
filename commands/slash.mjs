@@ -18,7 +18,7 @@ import { StopRequested } from '../runner/stage.mjs'
 import { ARTIFACT, COPYRIGHT, FLOW_GATE_MODES, INTENT_CONFIDENCE_FLOOR, LICENSE_NOTICE, STAGE_LABEL } from '../shared/constants.mjs'
 import { messageOf } from '../shared/util.mjs'
 import { listProjectLines, statusLine, writePanelFile } from '../workspace/panel.mjs'
-import { cwdOf, ensureFlowRoot, flowGateMessage, flowModeOf, flowRootConfigured, insideFlow, watchRootOf } from '../workspace/paths.mjs'
+import { cwdOf, ensureFlowRoot, flowGateMessage, flowModeOf, flowRootConfigured, flowRootTargetOf, insideFlow, watchRootOf } from '../workspace/paths.mjs'
 import { buildResumePlan, pickResumable } from '../workspace/resume.mjs'
 import { pfState } from '../state/registry.mjs'
 
@@ -41,10 +41,15 @@ ctx.inject(['commands'], commandsCtx => {
         // 不在工作流目录里就先替他建出来，然后把这次的工作目录指过去。
         // 之后调 project_run 时会显式带上 cwd，所以这里改的值要一路传下去。
         //
-        // 但配了绝对 flowRoot 就不挪：那代表用户明确说了「只在那儿用」。
-        // 擅自换地方等于把他带到一个错的目录里开工，底下会另起一个
-        // .project-flow，项目就散了。
+        // 配了绝对 flowRoot 时，直接干在配置的那个目录里，不拒绝。
+        // 以前这里是「配了绝对路径就不挪，让人自己切过去」——真机器上 656 个
+        // 会话没一个 cwd 落在工作流目录里，于是 /flow 一次也没开起来过。
+        // 配置写 flowRoot 的意思是「工作流固定在这儿」，不是「我会自觉切过去」。
         let created = false
+        if (flowRootConfigured(gateSettings) && !insideFlow(gateCwd, gateSettings)) {
+          gateCwd = flowRootTargetOf(gateCwd, gateSettings)
+          created = true
+        }
         if (!flowRootConfigured(gateSettings)
           && gateSettings.autoCreateFlowDir === true
           && flowModeOf(gateSettings) === 'strict'

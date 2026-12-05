@@ -3,7 +3,7 @@
  */
 import { createExecuteRun } from './execute-run.mjs'
 import { FLOW_DIR_NAME, INTENT_CONFIDENCE_FLOOR } from '../../shared/constants.mjs'
-import { assertIntentConverged, cwdOf, ensureFlowRoot, flowGateMessage, flowModeOf, flowRootConfigured, insideFlow, rememberReadiness, rememberRoot } from '../../workspace/paths.mjs'
+import { assertIntentConverged, cwdOf, ensureFlowRoot, flowGateMessage, flowModeOf, flowRootConfigured, flowRootTargetOf, insideFlow, rememberReadiness, rememberRoot } from '../../workspace/paths.mjs'
 import { buildResumePlan } from '../../workspace/resume.mjs'
 import { defineTool } from '../../shared/tool.mjs'
 import { isAbsolute } from 'node:path'
@@ -176,13 +176,18 @@ const runTool = defineTool({
       throw new Error(`同时只能跑 ${settings.maxConcurrentProjects} 个项目，先等一个跑完`)
     }
     let cwd = args.cwd !== undefined && isAbsolute(args.cwd) ? args.cwd : cwdOf(ctx, parent)
+    // 配了绝对 flowRoot：这次就干在那儿，不拒绝。
+    //
+    // 以前这里是「配了就不挪，让门控拒绝并说清该去哪」。真机器上的结果是
+    // 656 个会话没一个 cwd 落在工作流目录里（434 个在默认工作区、140 个在
+    // 盘符根、83 个在别处），于是工作模式一次也开不起来——用户报的正是这个。
+    // 用户配 flowRoot 说的是「工作流固定在这儿」，不是「我只在这棵子树里开会话」。
+    if (flowRootConfigured(settings) && !insideFlow(cwd, settings)) {
+      cwd = flowRootTargetOf(cwd, settings)
+    }
     // 这道门是给人的，不是给模型的。但「建目录」这一步不该也压给人：
     // 不在工作流目录里就先替他建出来，然后把这次的工作目录指过去。
     // 边界没松——活还是在「工作流」里干——只是不用他自己去 mkdir 再切工作区。
-    //
-    // 但**配了绝对 flowRoot 就不许挪**：那代表用户明确表态「只在那儿用」。
-    // 擅自把活挪过去，会在用户工程目录旁边另起一个 .project-flow，
-    // 项目就散了——用户的原话是「默认工作区里不可以跑工作流」。
     let createError
     let createAttempt
     if (!flowRootConfigured(settings)
