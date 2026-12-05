@@ -24,6 +24,6 @@
 
 ## 门禁细节
 
-- 白名单在 `index.js` 的 `STAGE_IO` 里，四行。
+- 白名单在 `shared/constants.mjs` 的 `STAGE_IO` 里，四行。
 - 有 `flow.yaml` 时改由 `phases[].reads` 决定，见 [flow-声明式.md] 那一篇。
 - `Execution_Log.md` 喂给下游时会截断到最后 8000 字符：返工几轮它会越来越长，全喂进去等于每多一轮就多烧一截 token，而质检看的是代码，日志只是线索。

@@ -24,6 +24,7 @@ const SUITES = [
   ['守护器单测', 'watchdog.test.mjs'],
   ['守护器心跳回归', '_heartbeat-regression.test.mjs'],
   ['token 计数单测', 'watchdog-tokens.test.mjs'],
+  ['装配冒烟：apply 到底挂上了什么', 'apply-wiring.test.mjs'],
   ['停止与继续', 'stop-resume.test.mjs'],
   ['命令把话送到模型', 'steer-command.test.mjs'],
   ['工作流目录门控', 'flow-gate.test.mjs'],
@@ -40,6 +41,10 @@ const SUITES = [
   ['问题闭环', 'issue-loop.test.mjs'],
   ['问题闭环端到端', 'issues-e2e.mjs'],
   ['补丁台账', 'patch-ledger.test.mjs'],
+  ['原子写', 'atomic-write.test.mjs'],
+  ['命令白名单', 'command-whitelist.test.mjs'],
+  // 快照核心要真起 git、打十几张快照，比别的单测慢，放在单测段末尾
+  ['快照核心', 'snapshot-core.test.mjs'],
   ['声明式流程', 'flow-schema.test.mjs'],
   ['中间阶段', 'extra-phase.test.mjs'],
   ['阶段级模型', 'stage-model.test.mjs'],

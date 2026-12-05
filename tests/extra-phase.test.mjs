@@ -13,12 +13,12 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
-import { LIVE_DIR } from './paths.mjs'
+import { LIVE_DIR, sourceText } from './paths.mjs'
 
 const mod = await import(pathToFileURL(join(LIVE_DIR, 'flow.schema.mjs')).href + `?t=${Date.now()}`)
 const { loadFlow, BUILTIN_FLOW, describeFlowProblems } = mod
 
-const source = await readFile(join(LIVE_DIR, 'index.js'), 'utf8')
+const source = sourceText()
 
 const WITH_SECURITY = `process: { name: with-security, version: 1 }
 phases:

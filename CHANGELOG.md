@@ -14,6 +14,195 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
 ---
 
+## [0.10.1] - 2026-12-05
+
+修 0.10.0 留下的几处真故障。都是「看起来在工作、实际没生效」那一类，所以每条都补了能单独跑的测试，不再只靠 30 套里的端到端用例兜。
+
+### 快照 diff 看不见未跟踪文件
+
+`snapshotDiff` 只跑 `git diff --name-status <commit> --`，比较的是提交和索引。实施段新建、又没被 `git add` 过的文件两边都没有，于是它不进 diff、回滚时也不会被删——用户看到的是「回滚了，新文件还在」。现在补一条 `git ls-files --others --exclude-standard`，未跟踪文件统一记作「新增」，同一路径去重。失败语义分开写：`ls-files` 那半截失败时仍保留 `git diff` 的结果（老 git、`index.lock` 不该让整份 diff 变空）；反过来 `git diff` 那半截失败时仍按老行为返回空表，不拿半份清单硬猜。两条命令都加 `-c core.quotepath=false`，中文路径输出字面而不是 `\346\226\207`；`ensureSnapshotRepo` 里也把这条件写进仓库配置，`log` / `checkout` 这些不经过 diff 的调用同样受益。
+
+一个根、五处下游一起改：`pipeline.mjs` 的台账改走新抽出的 `attemptFiles`（模型没写 `files` 也记全）、`rollback.mjs` 的 precise 分支改走 `restorePrecise`、`restoreAll` 删新增文件、回滚前那段「无差异」提前返回不再误判、回滚后复查如实报告剩余差异。
+
+### 回滚留下空目录
+
+删掉新增文件之后，它带出来的目录成了空壳。`restoreAll` 现在会把这些因此变空的目录一路收上去（到工作区根为止，`.git` / `.project-flow` / 非空目录都不碰）。
+
+### 原子写把成功的写入报成失败
+
+`writeFileAtomic` 在 rename 失败后退回直接覆盖，覆盖成功却又把 rename 的错误抛出去——文件已经是新内容，调用方却以为没写成。现在只有覆盖也失败才抛，且抛的是覆盖那个错。
+
+### 配置落盘没有回读
+
+`writeOverride` 改用 `writeFileAtomic`，写完读回来 `JSON.parse` 一次并与手里的对象比对；对不上就报「写后回读校验失败」。以前落盘是半截 JSON 也会当成功，下一次 `settingsOf()` 悄悄退回默认值，没人知道配置没生效。
+
+### 读不动配置时把别的设置删了
+
+上面那件事的真身比「半截 JSON」更常见。`writeOverride` 老写法是 `try { JSON.parse(readFile()) } catch { previous = {} }`，两种完全不同的失败被并成一条：JSON 真坏了（SyntaxError，没有 `code`），和文件这一刻读不到（EACCES / EPERM / EBUSY，带 `code`）。后者时代码把 `{}` 当底再 `{ ...{}, ...patch }` 写回去，等于把用户别的设置整份清空，只留刚写的这一项，而且不留痕迹。
+
+这不是推演。这一轮改插件的过程中它就发作了一次：一份 12 个键的配置被写回成 3 个键，`stageTimeoutMs`、`maxRework`、`flowRoot`、`flowGate` 全没了——从备份里捞回来的。
+
+现在两者分开处理：`code` 是 `ENOENT` 或压根没有 `code`（JSON 坏）才降级重建，其余一律抛「配置文件读不动，拒绝覆盖」。`io.readFile` 可注入，用来验这条路径。
+
+### 白名单只看名字
+
+`checkDenial` 按命令名放行，而 `D:\evil\node.exe` 的名字也叫 `node`。现在命令里带路径分隔符时，要把路径解析成真实路径再判：落在 PATH 目录或 `process.execPath` 所在目录内才放行，解析不到（不存在、没权限）直接拒，不退化成按名字放行。
+
+### .bat 参数被吃掉
+
+临时批处理用 `"${arg.replace(/"/g, '""')}"` 拼参数，那是给 cmd 内建命令的写法：`100%` 变成 `100`，`%PATH%` 展开成整条路径，双引号交给程序解析时也是坏的。现在先做 `%` → `%%`，再按 `CommandLineToArgvW` 的规则处理反斜杠与双引号，批处理里加 `setlocal DisableDelayedExpansion` 让 `!` 保持字面。中文路径仍走 UTF-8 + `chcp 65001`。
+
+### 测试
+
+新增三套，`node tests/run-all.mjs` 现在是 33 套：
+
+- `tests/snapshot-core.test.mjs`——未跟踪文件进 diff、full / precise 回滚删新增、模型不写 `files` 台账仍记录、用户手建与模型改动可区分、`snapshotExcludes` 排除的文件不被误删、`pruneSnapshots` 截断数量、`snapshotKeep` 生效。
+- `tests/atomic-write.test.mjs`——半截 JSON 能被整体覆盖、rename 失败不误报、写完回读校验、读不动时拒绝覆盖且一个字不动、`ENOENT` 仍按首次写入处理。
+- `tests/command-whitelist.test.mjs`——带路径命令被拒、PATH 内真实路径放行、`%` / `!` / 双引号 / 中文路径四类参数真起 `.cmd` 逐字回读。
+
+另外修掉 `tests/apply-wiring.test.mjs` 的一条环境泄漏：那条「配置写进去之后 settingsOf 读得到」会读到本机 `~/.dsh/project-flow.json` 里的 `maxRework`，现在把 `DSH_HOME` 指到临时目录再跑。
+
+### 文档
+
+CHANGELOG 里混进了两个控制字符（一个 0x0B、一个 0x08），把它们吃掉的字母补回去了，并加了零控制字符的自检。
+
+## [0.10.0] - 2026-12-05
+
+拆包。`index.js` 从 8654 行降到 210 行，其余按职责分进 15 个目录、28 个模块。
+
+### 为什么要拆
+
+不是为了好看。0.9.3 的 `index.js` 一个文件里同时住着：工具注册、状态机、回滚、
+快照、配置、HTTP 路由、价格统计、审美、领域、状态栏、恢复逻辑。后果是改一处
+必须读完整个文件才知道有没有碰到别的——改回滚很容易碰坏状态栏，改状态栏也可能
+碰坏执行器。这类改动每次都得靠 30 套测试兜底，而测试是事后才知道。
+
+### 拆成什么样
+
+```
+shared/       常量、小工具、工具定义装配（没有业务含义）
+state/        跨模块共享的活对象与服务句柄
+config/       配置解析（patch 值 + JSON 覆盖文件）
+persistence/  state.json、四份产物、日志、锁、自愈
+snapshot/     快照仓（独立 git 树）
+rollback/     补丁台账与按台账回滚
+checks/       判据执行、断言判定
+issues/       问题闭环
+runner/       单阶执行、三段流水、十个工具
+prompts/      三个子会话看到的提示词
+workspace/    路径门控、状态栏数据、续跑、模型目录
+pricing/      估价
+http/         给状态栏的只读路由
+commands/     斜杠命令、把指令送到模型
+ui/           注入给模型的系统提示
+```
+
+分层规则：下层不 import 上层。`shared` 谁都能用，`ui` / `http` / `commands` 在最上面。
+`index.js` 现在只剩装配和再导出，改哪个方向的东西就去哪个目录，不用再通读全文。
+
+### 搬家的纪律
+
+**函数体一个字节都没改。** 所有代码按 AST 算出的精确行区间整段搬进模块，只做三件事：
+
+1. 需要跨模块共享的加 `export`；
+2. 共享的活对象改成读 `pfState.xxx`；
+3. 相对路径按新位置重算。
+
+没有顺手重排、没有改名、没有「既然搬了就顺便优化一下」。搬家是搬家，不是重新装修。
+
+### 两个必须绕开的坑
+
+**`pfState` 不叫 `state`。** 原文里大量函数参数就叫 `state`（`function statusLine(state)`、
+`const state = await readState()`）。共享状态对象如果也叫 `state`，函数体里读到的
+永远是被参数遮蔽的局部那份——那种 bug 不报错，只表现为「按钮点了没反应」。
+
+**活对象只能有一份。** `running` / `panelStops` / `detectedModelIds` 是 Map 和数组，
+复制一份出去就各写各的：面板看不见运行、停止按钮停不掉。所以它们住在
+`state/registry.mjs` 里一个对象的属性上，各模块 import 那个对象本身。
+
+顺带修掉一个老问题：`export let x` 在被导入方赋值、导入方读到的还是旧值（ES 模块的
+导入绑定是单向快照）。`llm` / `agents` / `clientModules` 这种异步挂上的句柄如果写成
+`export let`，别的模块永远读到 undefined。放进对象属性就只有一处可写。
+
+### 对外接口一个字都没变
+
+原来 `index.js` 导出 59 个名字，现在 74 个（多出来的是原本内部使用、现在需要跨模块
+共享的）。**没有任何一个名字消失**，测试和外部调用方一行代码都不用改。
+
+### 测试
+
+30 套全过（原 29 套 + 新增 1 套）。
+
+新增 `tests/apply-wiring.test.mjs`：用假 ctx 把 `apply` 真跑一遍，验十个工具、
+四条路由、十二条斜杠命令、一个系统提示段有没有真的挂上去。这条补的是原来没有的
+一层——29 套单元测试验的都是各模块的函数，没有一条从 `apply` 进、看组装结果。
+拆模块之后「每个模块都对，但组装起来漏了一半」是最可能的失败形态，而它不报错。
+
+同时修掉三类被这次拆分暴露出来的测试依赖：
+
+- `flow-gate.test.mjs` 以前用正则从 `index.js` 里切函数文本出来跑，拆开后切不到了。
+  改成直接从 `workspace/paths.mjs` import 真身——这才是拆分后该走的路，比切文本更稳。
+- 六个套件（`e2e` / `issues-e2e` / `assertions-e2e` / `feedback` / `preview-path` /
+  `watch-root`）把安装路径写死成 `C:/Users/ASUS/.dsh/profiles/desktop/node_modules/...`。
+  别人下载这个包，或在开发目录里跑，都会悄悄验到「已经装好的旧副本」——看起来全过，
+  其实验的不是手上这份代码。现在统一走 `paths.mjs` 的 `LIVE_DIR`。
+- 三个套件（`aesthetic` / `domains` / `contract`）扫 `index.js` 文本做「这行代码在不在」
+  的断言。拆开后这些行分散到了各模块，改扫全树（`sourceText()`）；其中「A 在 B 之前」
+  这类顺序断言改成按文件分组判断（`orderHolds()`）——把所有文件拼成一段之后，
+  文件之间的先后就成了拼接顺序，测到的是拼接器怎么写，不是代码怎么写。
+
+### 同步脚本
+
+`sync.ps1` 加上了 15 个模块目录，并且验文件数：漏同步一个目录，插件会在 import
+那一行直接起不来，报「找不到模块」，看着像装坏了，其实是没拷过去。
+
+### 追加：工具层再拆一层（同一版本内）
+
+上面那段发出去之后又拆了一轮，runner/tools.mjs 从 1346 行降到 92 行：
+
+`
+runner/tools/         十二个文件，每个工具一个
+  execute-run.mjs     唯一被多个工具共用的执行体（run 和 resume 都调它）
+  run.mjs  resume.mjs  doctor.mjs  snapshots.mjs  rollback.mjs
+  estimate.mjs  context.mjs  status.mjs  models.mjs  set.mjs
+  decorate-cost.mjs   估价与花费那段收尾装饰
+`
+
+能这么切是因为依赖是纯单向的：十个工具之间零互相引用，executeRun 也不反向
+引用任何工具。脚本先验过这个前提才动的手。
+
+同一轮还删掉了 index.js 里四行编出来的 void：
+
+`js
+void pfState          // 注释写的是「先绑住免得被当成死代码」
+void sweep            // 那句注释是错的——代码里没有这种机制
+void buildResumePlan
+void pickResumable
+`
+
+这四样东西和 index.js 一点关系都没有，它们分别在 	ools.mjs、slash.mjs、
+resume.mjs 里各用各的。当时为了压住「导入了却没用」的警告硬写进去的，
+理由还是编的。连 import 一起删了。
+
+### 没做的那两件
+
+**client.js（1265 行）没拆。** 宿主对每个插件只给一个 client.js 入口，
+启动时快照一次、注册一个工厂（window.__ModuleLoader__.load({...})）。要拆成
+多文件就得加构建步骤或套一层模块注册，而这一步做错是**静默**的：状态栏直接
+不出现，控制台也不一定报。这个文件开头的注释就是上一轮踩坑之后写的：
+「多写一个名字写错，整个插件不激活，连渲染都没有、错误还看不见」。
+
+代价是明摆着的：改浮层还是要滚完 1265 行。但取舍是「读起来累」对「用户看不见
+状态栏」——后者不可接受。要拆得先有构建链和浏览器里的实机验证，那是独立一件事。
+
+**runner/pipeline.mjs（1190 行）没拆。** runPipeline 是一个 1100 行的连续
+函数体，里面 20 多个闭包（snap / craft / stageOptions / recordCost /
+emitEvidence / bumpAttempt …）互相引用同一个作用域。要拆只能把这些闭包
+提成参数传进去——那不是搬家，是重写。重写的风险远高于它现在带来的阅读负担。
+
+
+---
+
 ## [0.9.3] - 2026-12-05
 
 修 `/flow` 与 `/flow-resume` 的「界面看起来执行了，模型什么都没收到」。感谢 @LinLL 的报告（issue #1）——
@@ -85,12 +274,12 @@ CHANGELOG 里 0.9.1 那段混进过控制字符（`\t` `\b` 这类被当成字�
 ### 任务书第二轮修的问题
 
 - **ledger 回滚从来没真正生效过**。三处叠在一起：dryRun 在 ledger 分支根本没被读（默认值 true，进来就真回滚）；state 在后面才声明，走这条路一律 ReferenceError，还被外层 catch 吞成「台账回滚失败」；最关键的是台账只记 `beforeSha`（而且是写入后才算的，值等于 afterSha），拿着一个哈希没法 checkout——于是"还原"永远只报「已一致」或「已被手改」。现在台账记 `beforeCommit`（实施前那张快照），回滚走 git checkout <commit> -- <path>，真的还原内容。`rollbackByLedger` 默认 dryRun，干跑只算 plan 不碰磁盘。
-- **Windows 上 npm/pnpm 判据误报「命令不存在」**。execFile('pnpm') 在 Windows 上 ENOENT（真实文件是 pnpm.cmd，Node 不做 PATHEXT 扩展）。加了 resolveWindowsCommand：按 PATHEXT 找到 .cmd，写一个临时 bat（chcp 65001 切 UTF-8），经 cmd.exe 执行，跑完删掉。试过直接 cmd /c "路径" "参数"，中文路径会被引号剥离规则拆坏——这条路实测不通，所以走临时文件。
+- **Windows 上 npm/pnpm 判据误报「命令不存在」**。execFile('pnpm') 在 Windows 上 ENOENT（真实文件是 pnpm.cmd，Node 不做 PATHEXT 扩展）。加了 resolveWindowsCommand：按 PATHEXT 找到 .cmd，写一个临时 bat（chcp 65001 切 UTF-8），经 cmd.exe 执行，跑完删掉。试过直接 cmd /c "路径" "参数"，中文路径会被引号剥离规则拆坏——这条路实测不通，所以走临时文件。
 - **flow.yaml 的能力以前比文档说的少**。writes 不会自动存模型输出；gate.kind 的四个值只有 `artifact_present` 真接进了执行器；on_success / on_gate_fail 从头到尾没被读过。现在把 schema 缩到真实支持的范围：不认识的键、没实现的 gate.kind、跳转字段一律报错并说清该去哪配。顺带修了 BUILTIN_FLOW 自己过不了自己校验的问题（它写着 intent/verdict/assertions_exit_zero）。
 - **产物写入不再裸奔**。saveArtifact 和 writeEvidence 改成临时文件 + rename。Execution_Log.md 是追加写，被中途杀掉时最后一行可能不完整——读取侧容忍，文档里"断电不会留下要人修的东西"改成明确的边界说明。
 - **flow.yaml 语义错误带真实行号**。以前一律 line: 0，文档承诺的"报错带行号"只对语法错成立。解析时用 Symbol 把行号挂在节点上（不进 JSON、不影响深比较），校验时读出来。
 - **测试随包发布**。`tests/` 进 `files`，
-pm test 就能跑 28 套。paths.mjs 默认把被验对象指向包根，用户解压后可直接验证自己手上这份。开发仓库的 run-all.mjs 另有 35 套（多 7 套补丁链一致性，只在有基线的仓库里有意义）。
+npm test 就能跑 28 套。paths.mjs 默认把被验对象指向包根，用户解压后可直接验证自己手上这份。开发仓库的 run-all.mjs 另有 35 套（多 7 套补丁链一致性，只在有基线的仓库里有意义）。
 ### 门控：一份实现，真正接上
 
 - **删掉重复实现**：gate.mjs 里那四个导出（evaluateReadiness / guardToolCall / extractReadiness / `buttonState`）在 index.js 里只被 import、从没调用过，真正跑的是另抄的一份 `assertNoEmptyBlindspots`。现在五维判定收进 gate.blindspotGaps，两边都调它；SCORE_FLOOR 和维度名也只有一份定义。
@@ -120,12 +309,12 @@ node -e "require('assert')..."），一刀切等于把正常用法砍了。要�
 ### flow.yaml 解析
 
 - 支持块标量 | 和 >（含 |- / |+ 变体）。以前 instructions: | 会被读成一个字面量 "|" 再报缩进错——README 自己举的多行指令例子读不了。
-- 支持 eads: 下面 - a.md 这种纯标量列表项。以前会变成 [{}, {}] 加一句「看不懂」。
+- 支持 `reads:` 下面 - a.md 这种纯标量列表项。以前会变成 [{}, {}] 加一句「看不懂」。
 
 ### 文档
 
 - 「五段」统一成「四阶」（当前行为描述改完；CHANGELOG 和 RELEASE-0.3.0 里的历史记录保留原文，「五段补丁脚本」指的是脚本数量也不动）。
-- 测试套数统一成 run-all.mjs 实际跑的数字；_heartbeat-regression.test.mjs 以前谁的 runner 都不跑，现在进了 SUITES。
+- 测试套数统一成 run-all.mjs 实际跑的数字；_heartbeat-regression.test.mjs 以前谁的 runner 都不跑，现在进了 SUITES。
 - locale/*.json 补齐：10 个工具、14 个命令都有文案（原来只有 7 个工具、6 个命令）。
 - 清掉已装副本里三个 .bak（228KB + 14KB + 51KB），.gitignore 补上 *.mjs.bak-*；顺手去掉 domains.mjs 的 BOM。
 
@@ -163,7 +352,7 @@ node -e "require('assert')..."），一刀切等于把正常用法砍了。要�
 - `on_fail` / `on_success` 只能指向前面出现过的环节。指向后面会成环，`max_rework` 管的是同一个环节返工几次，管不了跨环节来回跳。
 - **中间阶段能插了**：`flow.yaml` 里实施和质检之间的环节会被逐个跑起来，每个起一个通用子会话，读它声明的文件、按 `instructions` 干活，产物缺失就停机。任务书举的安全评审就属于这一类。
 - 顺序按位置认：前三个是需求/规划/实施，最后一个是质检，中间的都是额外阶段。少于四个环节直接拒。
-- 没有 `flow.yaml` 时走内置四阶，`slice(3, -1)` 切出空数组，一个额外阶段都不跑——行为和 0.8.x 逐条一致，由 `rrun-all.mjs` 那 28 套守着。
+- 没有 `flow.yaml` 时走内置四阶，`slice(3, -1)` 切出空数组，一个额外阶段都不跑——行为和 0.8.x 逐条一致，由 `run-all.mjs` 那 28 套守着。
 - 额外环节没写 `instructions` 会给一条提醒，跑起来则跳过并记日志，不拿空 prompt 硬起子会话。
 
 ### T6 · 阶段级模型路由
@@ -214,7 +403,7 @@ node -e "require('assert')..."），一刀切等于把正常用法砍了。要�
 
 - `bench/corpus/` 9 份语料，**文件名就是断言**：`qa-pass.md`、`qa-fail-3-issues.md`、`qa-reverify-partial.md`、`qa-fail-missing-detect.md`、`reverify-table-not-defects.md`、`requirement-with-check.md`、`requirement-no-check.md`、`qa-fail-assertion.md`、`qa-unverified-only.md`。
 - `bench/run.mjs` 跑一遍给 `{case, expected, actual, pass}`，任何一条不过就非零退出。可以带参数只跑一类：`node bench/run.mjs qa-`。
-- `npm run bench` 一条命令。也接进了 `rrun-all.mjs`（`bench-check.mjs` 包一层），改判定逻辑会当场发现哪条语料变了。
+- `npm run bench` 一条命令。也接进了 `run-all.mjs`（`bench-check.mjs` 包一层），改判定逻辑会当场发现哪条语料变了。
 - `reverify-table-not-defects.md` 是防回归的关键一条：一张复验对照表，**必须判成「没有问题」**——表格不是缺陷清单。
 
 ### T9 · 文档制度
@@ -232,7 +421,7 @@ node -e "require('assert')..."），一刀切等于把正常用法砍了。要�
 
 ### 测试
 
-`rrun-all.mjs` 从 21 套涨到 **34 套**，全部通过；其中回归语料 9/9。`client-bundle.test.mjs` 从 52 项涨到 **59 项**，新增七条渲染检查（四列表格、表头、版本号、两个折叠块、无 report 不崩、空 report 不画、耗时算不出来就不显示）。
+`run-all.mjs` 从 21 套涨到 **34 套**，全部通过；其中回归语料 9/9。`client-bundle.test.mjs` 从 52 项涨到 **59 项**，新增七条渲染检查（四列表格、表头、版本号、两个折叠块、无 report 不崩、空 report 不画、耗时算不出来就不显示）。
 
 ---
 
@@ -479,6 +668,6 @@ PUT /-/package/dsh-project-flow/dist-tags/latest  →  204
 
 ## 从这一版起的规矩
 
-0.8.0 起，每个版本必须在 `CHANGELOG.md` 里有条目，且 `package.json` 的 `version` 与条目对应。发版前跑一遍测试套件（`project-flow-gate/rrun-all.mjs`）。
+0.8.0 起，每个版本必须在 `CHANGELOG.md` 里有条目，且 `package.json` 的 `version` 与条目对应。发版前跑一遍测试套件（`project-flow-gate/run-all.mjs`）。
 
 仓库那边建议同时打 tag，这样历史是自带的、不靠人记。要我现在把当前状态提交并打 `v0.8.0` 吗？

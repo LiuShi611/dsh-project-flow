@@ -13,9 +13,10 @@ import { existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { LIVE_DIR } from './paths.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const LIVE = 'C:/Users/ASUS/.dsh/profiles/desktop/node_modules/dsh-project-flow/index.js'
+const LIVE = join(LIVE_DIR, 'index.js')
 // 不吃用户自己的 project-flow.json：他界面里设了哪个模型是另一回事。
 process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'pf-assert-home-'))
 const mod = await import(pathToFileURL(LIVE).href + `?t=${Date.now()}`)

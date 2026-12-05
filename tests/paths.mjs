@@ -7,7 +7,7 @@
  * 所以默认值不是硬编码的安装路径，而是「上一级目录」——即包根。
  * 想验别的副本仍然可以用 PF_LIVE_DIR 点名。
  */
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -30,6 +30,75 @@ export const LIVE_DIR = (() => {
   if (existsSync(join(parent, 'index.js'))) return parent
   return 'C:/Users/ASUS/.dsh/profiles/desktop/node_modules/dsh-project-flow'
 })()
+
+/**
+ * 插件源码的全部分子，拼成一段。
+ *
+ * 有几种测试验的不是「函数怎么算」，而是「代码里确实写了这行」——
+ * 比如「project_run 要收 forbidden 参数」「实施段要贴契约」。
+ * 以前这些断言直接扫 index.js。
+ *
+ * 拆分之后这些代码分散到 runner/tools.mjs、runner/pipeline.mjs 等文件里，
+ * 只扫 index.js 必然找不到。所以改成扫整棵树：断言想验的是「这件事在代码里
+ * 做了」，至于做在哪个文件里，不该是断言的一部分。
+ *
+ * 只收 .mjs / .js，排除 tests、_tools、node_modules、bench——那些不是产品代码。
+ */
+export function sourceText() {
+  return Object.values(sourceFiles()).join('\n')
+}
+
+/**
+ * 按文件分开的源码：文件名 → 内容。
+ *
+ * 有些断言验的是「A 出现在 B 之前」——比如「审美判定在函数级、写在那个
+ * if 分支之前」。这种顺序在同一个文件里是有意义的；把所有文件拼成一段
+ * 之后，文件之间的先后就成了拼接顺序，断言测到的是拼接器怎么写，
+ * 不是代码怎么写。
+ *
+ * 所以位置类断言要按文件分组跑：在哪个文件里成立就算成立。
+ */
+export function sourceFiles() {
+  const skip = new Set(['tests', '_tools', 'node_modules', 'bench', 'docs', 'assets', 'locale', '_trial'])
+  const out = {}
+  const walk = dir => {
+    let items
+    try {
+      items = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const item of items) {
+      if (item.name.startsWith('.')) continue
+      const full = join(dir, item.name)
+      if (item.isDirectory()) {
+        if (skip.has(item.name)) continue
+        walk(full)
+        continue
+      }
+      if (!/\.(mjs|js)$/u.test(item.name)) continue
+      // client.js 是浏览器半边，和 Host 逻辑不是一回事
+      if (item.name === 'client.js') continue
+      out[full.slice(LIVE_DIR.length + 1).replace(/\\/gu, '/')] = readFileSync(full, 'utf8')
+    }
+  }
+  walk(LIVE_DIR)
+  return out
+}
+
+/**
+ * 位置类断言：在某个文件里「a 在 b 之前」就算成立。
+ *
+ * 三个都不存在也返回 false——那说明这行代码没了，不是顺序问题。
+ */
+export function orderHolds(files, before, after) {
+  for (const text of Object.values(files)) {
+    const a = text.indexOf(before)
+    const b = text.indexOf(after)
+    if (a !== -1 && b !== -1 && a < b) return true
+  }
+  return false
+}
 
 /**
  * 临时产物目录。放跑测试时的中间文件，不放被验的对象。

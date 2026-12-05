@@ -11,9 +11,10 @@ import { existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { LIVE_DIR } from './paths.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const LIVE = 'C:/Users/ASUS/.dsh/profiles/desktop/node_modules/dsh-project-flow/index.js'
+const LIVE = join(LIVE_DIR, 'index.js')
 // 测试不读用户自己的运行时配置（C:\Users\ASUS\.dsh\project-flow.json）：
 // 他在界面上设了哪三个模型是他的事，不该让这里的断言红得莫名其妙。
 process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'pf-e2e-home-'))

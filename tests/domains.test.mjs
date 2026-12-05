@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url'
 import { sibling } from './paths.mjs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { LIVE_DIR } from './paths.mjs'
+import { LIVE_DIR, sourceText, sourceFiles, orderHolds } from './paths.mjs'
 const {
   BUILTIN_DOMAINS,
   DOMAIN_IDS,
@@ -167,7 +167,8 @@ check('没配目录时安静返回空，不报错', async () => {
 
 // ── 接进插件了没有 ──────────────────────────────────────
 
-const host = await readFile(join(LIVE_DIR, 'index.js'), 'utf8').catch(() => '')
+const host = sourceText()
+const files = sourceFiles()
 const pkg = JSON.parse(await readFile(join(LIVE_DIR, 'package.json'), 'utf8').catch(() => '{}'))
 
 check('三阶 prompt 都接上了领域', () => ({
@@ -176,11 +177,13 @@ check('三阶 prompt 都接上了领域', () => ({
 }))
 
 check('领域在函数级，三阶都够得着', () => {
-  // 这个坑在 aesthetic 那轮踩过：写进 if (fromStage <= 2) 里就抛 ReferenceError
-  const declared = host.indexOf('const domain = picked.domain')
-  const branch = host.indexOf('  if (fromStage <= 2) {')
-  const used = host.indexOf('domainQaChecks(domain)')
-  return { ok: declared !== -1 && branch !== -1 && declared < branch && used > declared, detail: `${declared}/${branch}/${used}` }
+  // 这个坑在 aesthetic 那轮踩过：写进 if (fromStage <= 2) 里就抛 ReferenceError。
+  // 拆分后这段在 runner/pipeline.mjs，顺序关系仍要在同一个文件里成立。
+  return {
+    ok: orderHolds(files, 'const domain = picked.domain', 'if (fromStage <= 2) {')
+      && orderHolds(files, 'const domain = picked.domain', 'domainQaChecks(domain)'),
+    detail: '声明要早于分支与使用',
+  }
 })
 
 check('行当记进了 state 与日志', () => ({

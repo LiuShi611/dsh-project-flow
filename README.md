@@ -59,6 +59,8 @@ dsh plugin --profile <你的 profile> add dsh-project-flow
 
 默认 `off`：在哪个目录都能开工作模式，装完就能用，不用先建目录再切工作区。
 
+`flowGate` 和 `intentGate` 默认都是 `off`，这是**低门槛优先**的取舍：装完就能用，不拿门控挡路。它们管的是「会不会在你不想动的目录、没问清的意图上动手」，**不是安全隔离**——不做身份校验，也不当权限边界，白名单和 `.project-flow` 下的产物都不是。想硬一点就往 `strict` / `enforce` 调，但那仍然只是多一道确认；真正的安全边界要靠宿主自己的权限设置。
+
 想让目录边界硬一点就设 `flowGate: strict`——那时只认「工作流」目录，不在那儿会拒绝并告诉你去哪。也可以用 `flowRoot` 填绝对路径把工作流固定到一个地方；`flowRoot` 只影响「该去哪」，不拦别处。
 
 | `flowGate` | 行为 |
@@ -202,6 +204,29 @@ PF_LIVE_DIR=D:\path\to\installed\dsh-project-flow node tests/run-all.mjs
 包内 28 套和开发工作区里的 35 套有区别：少了 5 套依赖补丁链和 `_trial/` 那套 scaffolding 的（`verify-patched`、`rebuild-check`、`verify-deploy`、`integration-check`、`verify-v4` 一类）。那几套验的是「补丁脚本产物是否和基线一致」，只在开发仓库里有意义——用户拿到的包本来就是产物，没有基线可比。
 
 ## 改代码时怎么验
+
+源码是分模块的，`index.js` 只剩装配（210 行）；工具、流水、快照、回滚各在
+自己的目录里，改动落在哪个目录就去验那个目录。
+
+```
+shared/       常量、小工具、工具定义装配
+state/        跨模块共享的活对象与服务句柄
+config/       配置解析（patch 值 + JSON 覆盖文件）
+persistence/  state.json、四份产物、日志、锁、自愈
+snapshot/     快照仓（独立 git 树）
+rollback/     补丁台账与按台账回滚
+checks/       判据执行、断言判定
+issues/       问题闭环
+runner/       单阶执行、三段流水；runner/tools/ 下每个工具一个文件
+prompts/      三个子会话看到的提示词
+workspace/    路径门控、状态栏数据、续跑、模型目录
+pricing/      估价
+http/         给状态栏的只读路由
+commands/     斜杠命令、把指令送到模型
+ui/           注入给模型的系统提示
+```
+
+分层规则：下层不 import 上层。`shared` 谁都能用，`ui` / `http` / `commands` 在最上面。
 
 开发仓库里另有一份 `run-all.mjs`（35 套），多出来的就是上面那 5 套。它在仓库根，不进包。
 

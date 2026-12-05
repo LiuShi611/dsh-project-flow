@@ -12,9 +12,10 @@ import { existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { LIVE_DIR } from './paths.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const LIVE = 'C:/Users/ASUS/.dsh/profiles/desktop/node_modules/dsh-project-flow/index.js'
+const LIVE = join(LIVE_DIR, 'index.js')
 const mod = await import(pathToFileURL(LIVE).href + `?t=${Date.now()}`)
 
 const results = []

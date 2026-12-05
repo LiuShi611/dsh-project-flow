@@ -8,7 +8,7 @@ import { readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { sibling } from './paths.mjs'
 import { join } from 'node:path'
-import { LIVE_DIR } from './paths.mjs'
+import { LIVE_DIR, sourceText } from './paths.mjs'
 const {
   DESKTOP_TOOL_HINTS,
   shouldUseDesktop,
@@ -93,7 +93,7 @@ check('明确禁止用桌面工具碰产物以外的东西', () => ({
 
 // ── 接进流水了没有 ──────────────────────────────────────
 
-const host = await readFile(join(LIVE_DIR, 'index.js'), 'utf8').catch(() => '')
+const host = sourceText()
 const pkg = JSON.parse(await readFile(join(LIVE_DIR, 'package.json'), 'utf8').catch(() => '{}'))
 
 check('两阶 prompt 都按 useDesktop 开关注入', () => ({

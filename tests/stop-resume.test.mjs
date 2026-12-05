@@ -12,9 +12,14 @@ import { existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { LIVE_DIR } from './paths.mjs'
 
-const here = dirname(fileURLToPath(import.meta.url))
-const LIVE = 'C:/Users/ASUS/.dsh/profiles/desktop/node_modules/dsh-project-flow/index.js'
+void dirname
+void fileURLToPath
+// 以前这里把安装路径写死了。别人下载这个包、或在开发目录里跑，都会
+// 悄悄验到「已经装好的旧副本」——看起来全过，其实验的不是手上这份代码。
+// 走 paths.mjs 就跟着 PF_LIVE_DIR / 包根走。
+const LIVE = join(LIVE_DIR, 'index.js')
 const mod = await import(pathToFileURL(LIVE).href + `?t=${Date.now()}`)
 
 const results = []

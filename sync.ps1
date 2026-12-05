@@ -37,9 +37,35 @@ foreach ($dir in @('locale', 'docs')) {
   }
 }
 
+# 拆成模块之后的目录。漏同步哪一个，插件会在 import 那一行直接起不来——
+# 而且报的是「找不到模块」，看着像装坏了，其实是没拷过去。
+$moduleDirs = @(
+  'shared', 'state', 'config', 'persistence', 'snapshot', 'rollback',
+  'checks', 'issues', 'runner', 'prompts', 'workspace', 'pricing',
+  'http', 'commands', 'ui'
+)
+foreach ($dir in $moduleDirs) {
+  $from = Join-Path $Source $dir
+  if (-not (Test-Path $from)) { continue }
+  $to = Join-Path $target $dir
+  if (Test-Path $to) { Remove-Item $to -Recurse -Force }
+  Copy-Item $from $to -Recurse -Force
+}
+
 $same = (Get-FileHash (Join-Path $Source 'index.js')).Hash -eq (Get-FileHash (Join-Path $target 'index.js')).Hash
 if (-not $same) { throw 'index.js 校验和不一致，同步没成功。' }
 
+# 模块目录也验一遍：文件数对上，才算真的拷全了
+$missing = @()
+foreach ($dir in $moduleDirs) {
+  $from = Join-Path $Source $dir
+  if (-not (Test-Path $from)) { continue }
+  $srcCount = (Get-ChildItem $from -Recurse -File).Count
+  $dstCount = (Get-ChildItem (Join-Path $target $dir) -Recurse -File -ErrorAction SilentlyContinue).Count
+  if ($srcCount -ne $dstCount) { $missing += "$dir（源 $srcCount / 目标 $dstCount）" }
+}
+if ($missing.Count -gt 0) { throw "这些模块目录没拷全：`n  $($missing -join "`n  ")" }
+
 Write-Host '已同步，校验通过。' -ForegroundColor Green
 Write-Host '生效方式：到插件管理器把 project-flow 关掉再打开（会重新加载模块）。'
-Write-Host 'locale / docs 的改动同步过去就生效，不用重载；index.js 的改动必须重载。'
+Write-Host 'locale / docs 的改动同步过去就生效，不用重载；index.js 和模块目录的改动必须重载。'

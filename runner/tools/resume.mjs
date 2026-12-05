@@ -1,0 +1,136 @@
+/**
+ * resumeTool。正文原样搬自 runner/tools.mjs 269-384。
+ */
+import { createExecuteRun } from './execute-run.mjs'
+import { ARTIFACT, FLOW_DIR_NAME } from '../../shared/constants.mjs'
+import { buildResumePlan } from '../../workspace/resume.mjs'
+import { cwdOf, ensureFlowRoot, flowGateMessage, flowModeOf, flowRootConfigured, insideFlow, rememberRoot } from '../../workspace/paths.mjs'
+import { defineTool } from '../../shared/tool.mjs'
+import { isAbsolute } from 'node:path'
+import { pfState } from '../../state/registry.mjs'
+import { settingsOf } from '../../config/settings.mjs'
+import { stateDir } from '../../shared/util.mjs'
+import { statusLine } from '../../workspace/panel.mjs'
+
+export function create(ctx, rt) {
+  const executeRun = createExecuteRun(ctx, rt)
+
+const resumeTool = defineTool({
+  name: 'project_resume',
+  description: '接续一个被中断的项目（进程崩溃、插件重载、窗口被杀、某一段报错后停机）。按 .project-flow 里留下的产物重建上下文，从中断的那一段接着跑，已经通过的段不重做。',
+  parameters: {
+    project: {
+      type: 'string',
+      required: true,
+      description: '要续跑的项目名，即 .project-flow/ 下那个目录名。',
+    },
+    cwd: {
+      type: 'string',
+      description: '.project-flow 所在的绝对目录；不填就用当前对话的工作目录。',
+    },
+  },
+  output: {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['project', 'outcome', 'stage', 'rework', 'plan', 'buildSummary', 'verdict', 'issues', 'artifacts', 'note'],
+      properties: {
+        project: { type: 'string' },
+        outcome: { type: 'string' },
+        stage: { type: 'integer' },
+        rework: { type: 'integer' },
+        plan: { type: 'string' },
+        buildSummary: { type: 'string' },
+        verdict: { type: 'string' },
+        issues: { type: 'array', items: { type: 'string' } },
+        artifacts: { type: 'string' },
+        note: { type: 'string' },
+        evidence: { type: 'string' },
+        evidenceDigest: { type: 'string' },
+      },
+    },
+    render: (_args, value) => [{
+      type: 'text',
+      text: `${statusLine({ project: value.project, stage: value.stage, status: value.outcome, rework: value.rework })}\n${value.verdict}\n${value.note}`,
+    }],
+  },
+  async execute(args, exec) {
+    const parent = exec.agent
+    if (parent === undefined) throw new Error('project_resume requires a calling agent')
+    const settings = settingsOf()
+    let cwd = args.cwd !== undefined && isAbsolute(args.cwd) ? args.cwd : cwdOf(ctx, parent)
+    const project = args.project
+    // 续跑同一个道理：配了绝对 flowRoot 就不挪，让调用方按门控拒绝并说清该去哪。
+    if (!flowRootConfigured(settings)
+      && settings.autoCreateFlowDir === true
+      && flowModeOf(settings) === 'strict'
+      && !insideFlow(cwd, settings)) {
+      const ensured = await ensureFlowRoot(cwd, settings)
+      if (ensured.created === true) cwd = ensured.root
+    }
+    // 在这儿开过工就记下来：下次在别的目录打开会话，状态栏照样知道该看哪儿。
+    // 不记的话，人一换目录，那边就只剩一句「未启用」——正是用户报的那个问题。
+    if (insideFlow(cwd, settings)) void rememberRoot(cwd)
+    const artifacts = stateDir(cwd, project)
+    if (!insideFlow(cwd, settings)) {
+      const gate = flowGateMessage(cwd, settings)
+      return {
+        project,
+        outcome: 'blocked',
+        stage: 0,
+        rework: 0,
+        plan: '',
+        buildSummary: '',
+        verdict: `不在「${FLOW_DIR_NAME}」目录里`,
+        issues: [],
+        artifacts,
+        note: gate,
+      }
+    }
+    const give = note => ({
+      project,
+      outcome: 'blocked',
+      stage: 0,
+      rework: 0,
+      plan: '',
+      buildSummary: '',
+      verdict: '',
+      issues: [],
+      artifacts,
+      note,
+    })
+    if (pfState.running.has(project)) throw new Error(`项目 ${project} 正在运行，等这一轮结束`)
+    if (pfState.running.size >= settings.maxConcurrentProjects) {
+      throw new Error(`同时只能跑 ${settings.maxConcurrentProjects} 个项目，先等一个跑完`)
+    }
+
+    const plan = await buildResumePlan(cwd, project, settings)
+    if (plan.kind === 'no-state') {
+      return give(`找不到 ${project} 的 state.json，按产物也重建不出来。先跑 project_doctor 看诊断，必要时重新 project_run。${plan.healed.join('；')}`)
+    }
+    if (plan.kind === 'no-intent') {
+      return give(`state.json 里没记下当初的意图和要求。把 ${ARTIFACT.requirement} 补成一份完整任务书改掉 state.json，或者重新 project_run 一遍。`)
+    }
+    if (plan.kind === 'already-passed') {
+      return {
+        ...give(''),
+        outcome: 'passed',
+        stage: 4,
+        rework: typeof plan.state.rework === 'number' ? plan.state.rework : 0,
+        plan: plan.planText,
+        buildSummary: plan.buildSummary,
+        verdict: typeof plan.state.verdict === 'string' ? plan.state.verdict : '这一轮已经过了质检',
+        note: `四阶已经走完，没有要续的活。产物在 ${stateDir(cwd, project)}。`,
+      }
+    }
+    if (plan.kind === 'no-ticket') {
+      return give(`没有可用的施工任务书（${ARTIFACT.plan} 缺失或格式不对），从实施段接不上。跑 project_doctor 检查产物，或重新 project_run。`)
+    }
+
+    return executeRun({ ...plan.options, parent, signal: exec.signal })
+  },
+})
+
+
+  return resumeTool
+}

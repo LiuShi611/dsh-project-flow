@@ -13,7 +13,7 @@ import { readFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { LIVE_DIR } from './paths.mjs'
+import { LIVE_DIR, sourceText } from './paths.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const source = await readFile(join(LIVE_DIR, 'client.js'), 'utf8')
@@ -328,7 +328,7 @@ checkAsync('宿主那边 /flow-panel 命令已下线', async () => {
   const { readFile } = await import('node:fs/promises')
   const { join } = await import('node:path')
   const { LIVE_DIR } = await import('./paths.mjs')
-  const hostSource = await readFile(join(LIVE_DIR, 'index.js'), 'utf8')
+  const hostSource = sourceText()
   const registered = hostSource.includes("name: 'flow-panel'")
   return { ok: registered === false, detail: `还注册着=${registered}` }
 })
@@ -483,7 +483,7 @@ check('路径里已经有「工作流」就算启用——不必等它跑过一�
 })
 
 check('客户端的目录名常量和宿主一致', () => {
-  const host = readFileSync(join(LIVE_DIR, 'index.js'), 'utf8')
+  const host = sourceText()
   const hostName = /const FLOW_DIR_NAME = '([^']+)'/u.exec(host)?.[1]
   const clientName = /const FLOW_DIR_NAME = '([^']+)'/u.exec(source)?.[1]
   return {

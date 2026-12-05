@@ -6,63 +6,24 @@
  *   1. 该放的放不进去（工作流里开不了工）→ 这道门变成墙
  *   2. 不该放的地方放进去（普通目录也能跑）→ 这道门形同虚设
  *
- * 从落盘的 index.js 里切出流式函数跑，不验复刻版。
+ * 以前这个套件从落盘的 index.js 里用正则切函数出来跑。拆成模块之后
+ * 那些函数住在 workspace/paths.mjs 里，切成文本片段反而更脆：
+ * 正则一改、函数一挪就报「找不到」。现在直接从模块 import 真身。
  */
-import { readFile, writeFile, unlink, mkdtemp, stat, mkdir } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { mkdtemp, stat } from 'node:fs/promises'
+import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { pathToFileURL } from 'node:url'
-import { TRIAL, requireTarget } from './paths.mjs'
+import { TRIAL } from './paths.mjs'
+import { FLOW_DIR_NAME } from '../shared/constants.mjs'
+import {
+  insideFlow,
+  flowRootOf,
+  flowGateMessage,
+  flowModeOf,
+  ensureFlowRoot,
+} from '../workspace/paths.mjs'
 
-const src = await readFile(requireTarget(), 'utf8')
-const lines = src.split(/\r?\n/u)
-
-function sliceTopLevel(startLine) {
-  const out = []
-  for (let i = startLine; i < lines.length; i += 1) {
-    out.push(lines[i])
-    if (i > startLine && /^\}/u.test(lines[i])) break
-  }
-  return out.join('\n')
-}
-
-function findLine(re) {
-  const i = lines.findIndex(line => re.test(line))
-  if (i === -1) throw new Error(`找不到 ${re}`)
-  return i
-}
-
-const mod = [
-  "import { join, isAbsolute, resolve, relative, sep } from 'node:path'",
-  "import { mkdir } from 'node:fs/promises'",
-  "import { existsSync } from 'node:fs'",
-  lines[findLine(/^const FLOW_DIR_NAME = /u)],
-  lines[findLine(/^const FLOW_GATE_MODES = /u)],
-  // flowRootOf 现在依赖这两个：一个判「是不是系统盘」，一个挑「该挪到哪个盘」。
-  // 不切进来就是 ReferenceError。
-  sliceTopLevel(findLine(/^(?:export )?function onSystemDrive\(/u)),
-  sliceTopLevel(findLine(/^(?:export )?function pickDataDrive\(/u)),
-  sliceTopLevel(findLine(/^(?:export )?function flowModeOf\(/u)),
-  sliceTopLevel(findLine(/^(?:export )?function flowRootOf\(/u)),
-  // flowGateMessage 现在依赖这两个：一个判断「配置里写死了没」，
-  // 一个算出「真正该去的那一层」。不切进来就是 ReferenceError。
-  sliceTopLevel(findLine(/^(?:export )?function flowRootConfigured\(/u)),
-  sliceTopLevel(findLine(/^(?:export )?function flowRootTargetOf\(/u)),
-  sliceTopLevel(findLine(/^(?:export )?function insideFlow\(/u)),
-  sliceTopLevel(findLine(/^(?:export )?function flowGateMessage\(/u)),
-  sliceTopLevel(findLine(/^(?:export )?async function ensureFlowRoot\(/u)),
-  'export { FLOW_DIR_NAME, FLOW_GATE_MODES, flowModeOf, flowRootOf, flowRootConfigured, flowRootTargetOf, insideFlow, flowGateMessage, ensureFlowRoot }',
-].join('\n\n')
-  // 切出来的函数有些带 `export` 前缀（它们要导出给别的测试用），再统一导出
-  // 一次就会撞成 Duplicate export。先剥掉函数上的那种，`export {` 那行留着当地唯一出口。
-  .replace(/^export (?!\{)/gmu, '')
-
-const tmp = join(TRIAL, '_gate_extracted.mjs')
-// 这个目录在一次干净的包里还不存在（开发工作区里是跑别的套件时建出来的）。
-// 依赖「上一个测试顺手建了它」是最容易在别人机器上崩的一类写法。
-await mkdir(TRIAL, { recursive: true })
-await writeFile(tmp, mod, 'utf8')
-const { insideFlow, flowRootOf, flowGateMessage, flowModeOf, ensureFlowRoot, FLOW_DIR_NAME } = await import(pathToFileURL(tmp).href)
+void TRIAL
 
 const results = []
 const pending = []
@@ -228,5 +189,4 @@ for (const r of results) {
   if (!r.ok) failed += 1
 }
 console.log(`\n${results.length - failed}/${results.length} 通过`)
-await unlink(tmp).catch(() => {})
 process.exit(failed === 0 ? 0 : 1)

@@ -15,9 +15,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
-import { LIVE_DIR } from './paths.mjs'
+import { LIVE_DIR, sourceText } from './paths.mjs'
 
-const host = await readFile(join(LIVE_DIR, 'index.js'), 'utf8')
+const host = sourceText()
 const client = await readFile(join(LIVE_DIR, 'client.js'), 'utf8')
 
 test('target 的四档：自己的在跑的 → 自己碰过的 → 当前目录 → 归属未知的老项目', () => {

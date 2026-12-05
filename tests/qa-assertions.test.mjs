@@ -127,9 +127,16 @@ test('白名单：放行的命令连参数一起交出来，命令名去路径�
   assert.equal(ok.denied, false)
   assert.equal(ok.name, 'node')
   assert.deepEqual(ok.args, ['-e', 'process.exit(0)'])
-  const win = checkDenial('C:\\tools\\node.exe -v', allowed)
-  assert.equal(win.denied, false)
-  assert.equal(win.name, 'node')
+  // 带路径的写法不再只看名字：PATH 之外的 C:\tools\node.exe 名字也叫 node，
+  // 但它不是这台机器真正那份 node，放行等于任何同名二进制都能跑。
+  const outside = checkDenial('C:\\tools\\node.exe -v', allowed)
+  assert.equal(outside.denied, true)
+  assert.match(outside.reason, /路径/u)
+  // 真实的那份 node（process.execPath）必须照旧放行：本机 node 不在 PATH 里，
+  // Requirement 的判据全靠它跑。
+  const inside = checkDenial(`${JSON.stringify(process.execPath)} -v`, allowed)
+  assert.equal(inside.denied, false)
+  assert.equal(inside.name, 'node')
 })
 
 test('切命令：引号里的空格不拆，引号本身不留在参数里', () => {

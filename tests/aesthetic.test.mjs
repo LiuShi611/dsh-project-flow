@@ -11,7 +11,7 @@ import { sibling } from './paths.mjs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
-import { LIVE_DIR } from './paths.mjs'
+import { LIVE_DIR, sourceText, sourceFiles, orderHolds } from './paths.mjs'
 const {
   CARRIERS,
   UNIVERSAL_RULES,
@@ -384,11 +384,13 @@ checkAsync('存库时不会把没战绩的内置条目写盘', async () => {
   }
 })
 
-const host = await readFile(join(LIVE_DIR, 'index.js'), 'utf8').catch(() => '')
+const host = sourceText()
+const files = sourceFiles()
 const pkg = JSON.parse(await readFile(join(LIVE_DIR, 'package.json'), 'utf8').catch(() => '{}'))
 
 check('宿主真的 import 了这个模块', () => ({
-  ok: host.includes("from './aesthetic.mjs'"),
+  // 拆分之后 import 分散在各模块里，扫全树即可——要验的是「有人用了它」
+  ok: host.includes("from './aesthetic.mjs'") || host.includes("from '../aesthetic.mjs'"),
 }))
 
 check('三阶 prompt 都接上了', () => ({
@@ -398,10 +400,14 @@ check('三阶 prompt 都接上了', () => ({
 }))
 
 check('审美判定在函数级，三阶都够得着', () => {
-  // 之前写进 `if (fromStage <= 2)` 里面，实施和质检引用会抛 ReferenceError
-  const at = host.indexOf('const aesthetic = resolveAesthetic(')
-  const guard = host.indexOf('if (fromStage <= 2)')
-  return { ok: at !== -1 && guard !== -1 && at < guard, detail: `声明 ${at} / 分支 ${guard}` }
+  // 之前写进 `if (fromStage <= 2)` 里面，实施和质检引用会抛 ReferenceError。
+  //
+  // 拆分之后这段住在 runner/pipeline.mjs 里，但「声明在分支之前」这个关系
+  // 仍然要在**同一个文件**里成立：拼起来扫的话，测到的是拼接顺序，不是代码。
+  return {
+    ok: orderHolds(files, 'const aesthetic = resolveAesthetic(', 'if (fromStage <= 2)'),
+    detail: '要知道有没有写进分支里',
+  }
 })
 
 check('载体判断用意图加要求，不是只看标题', () => ({
@@ -485,11 +491,13 @@ check('质检结论会反馈给库，库才会越来越准', () => ({
 }))
 
 check('骨架与库位置在函数级，三阶都够得着', () => {
-  // 这个坑踩过两次：写进 if (fromStage <= 2) 里，实施和质检引用会抛 ReferenceError
-  const declared = host.indexOf('let patterns = []')
-  const branch = host.indexOf('if (fromStage <= 2) {')
-  const used = host.indexOf('describePatterns(patterns)')
-  return { ok: declared !== -1 && branch !== -1 && declared < branch && used > declared, detail: `${declared} / ${branch} / ${used}` }
+  // 这个坑踩过两次：写进 if (fromStage <= 2) 里，实施和质检引用会抛 ReferenceError。
+  // 同上：顺序关系只在同一个文件里有意义。
+  return {
+    ok: orderHolds(files, 'let patterns = []', 'if (fromStage <= 2) {')
+      && orderHolds(files, 'let patterns = []', 'describePatterns(patterns)'),
+    detail: '声明要早于分支与使用',
+  }
 })
 
 check('库文件不放在项目里，审美是跨项目的手艺', async () => {

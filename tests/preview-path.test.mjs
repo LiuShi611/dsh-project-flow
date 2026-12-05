@@ -11,9 +11,10 @@ import { mkdir, writeFile, rm, mkdtemp } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
+import { LIVE_DIR } from './paths.mjs'
 
 process.env.DSH_HOME = await mkdtemp(join(tmpdir(), 'pf-preview-home-'))
-const LIVE = 'C:/Users/ASUS/.dsh/profiles/desktop/node_modules/dsh-project-flow/index.js'
+const LIVE = join(LIVE_DIR, 'index.js')
 const mod = await import(pathToFileURL(LIVE).href + `?t=${Date.now()}`)
 
 // 读图只看扩展名，不校验内容，所以给个合法 PNG 头就够了

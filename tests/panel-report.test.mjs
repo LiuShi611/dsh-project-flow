@@ -12,12 +12,12 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
-import { LIVE_DIR } from './paths.mjs'
+import { LIVE_DIR, sourceText } from './paths.mjs'
 
 const mod = await import(pathToFileURL(join(LIVE_DIR, 'index.js')).href + `?t=${Date.now()}`)
 const { parseAssertionBlock, parseIssueBlock } = mod
 
-const source = await readFile(join(LIVE_DIR, 'index.js'), 'utf8')
+const source = sourceText()
 
 const REPORT = `---
 verdict: "FAIL（断言未过 1 条）"
