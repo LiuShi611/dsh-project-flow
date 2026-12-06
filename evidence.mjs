@@ -436,6 +436,24 @@ export async function buildEvidence(input) {
     ...(Array.isArray(assumptions) ? assumptions : []),
   ])].filter(item => typeof item === 'string' && item.trim() !== '')
 
+  // 宿主有没有报真实用量，决定了 cost_incurred 那一段该怎么说话。
+  //
+  // 以前 note 一律写「子会话不返回 token 用量」——那句话在 DSH 上成立，
+  // 在 Codex 上不成立：codex 每个 turn 结束都在 turn.completed 里报真账。
+  // 同一个文件里 execution.usage 摆着实报数字，隔壁却写着「拿不到用量」，
+  // 评审一眼就会问「那这个 usage 是哪来的」。
+  //
+  // 实测差距也不小：一次三阶任务，按字符估 2213 token，codex 实报 113356，
+  // 差 51 倍（大头是系统提示词和工具往返，那些不进我们数的字符里）。
+  const usage = normalizeUsage(execution?.usage)
+  const estimatedTokens = (cost?.inputTokens ?? 0) + (cost?.outputTokens ?? 0)
+  const actualTokens = usage === null ? null : usage.input_tokens + usage.output_tokens
+  const usageNote = actualTokens === null
+    ? '子会话只返回文本、不返回 token 用量，这里按约 2.5 字符一 token 估算，与真实账单有偏差'
+    : `宿主报了真实用量（见 execution.usage）：实报 ${actualTokens} token，这里是按字符估的 ${estimatedTokens}`
+      + `（${estimatedTokens === 0 ? '没法比' : `约合实报的 ${Math.round((estimatedTokens / actualTokens) * 100)}%`}）。`
+      + '这个估算只覆盖会话正文，不含系统提示词和工具往返，别当账单用。'
+
   return {
     schema_version: EVIDENCE_SCHEMA_VERSION,
     generated_at: new Date().toISOString(),
@@ -461,9 +479,10 @@ export async function buildEvidence(input) {
       estimated_usd: cost?.estimated_usd ?? 0,
       estimated_cny: cost?.estimated_cny ?? 0,
       cny_rate: cost?.cny_rate ?? DEFAULT_CNY_RATE,
-      // 子会话不返回 token 用量，所以这是按字符估的。写清楚，别让人当成账单。
+      // 子会话不返回 token 用量时这是按字符估的；宿主报了真账时它是对照组。
+      // 两种情况的说法不一样，见上面 usageNote 的注释。
       method: 'estimated_from_characters',
-      precision_note: '子会话只返回文本、不返回 token 用量，这里按约 2.5 字符一 token 估算，与真实账单有偏差',
+      precision_note: usageNote,
     },
 
     // 3
@@ -521,7 +540,7 @@ export async function buildEvidence(input) {
       model: typeof execution?.model === 'string' ? execution.model : '',
       sandbox: typeof execution?.sandbox === 'string' ? execution.sandbox : '',
       mode: typeof execution?.mode === 'string' ? execution.mode : 'safe',
-      usage: normalizeUsage(execution?.usage),
+      usage,
     },
   }
 }

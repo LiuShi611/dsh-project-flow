@@ -249,6 +249,76 @@ test('成本标了估算口径，不冒充账单', async () => {
   assert.match(ev.cost_incurred.precision_note, /估算/u)
 })
 
+// ── 执行环境与真实用量（2026-12-06 真跑 codex 之后加的）─────────
+
+test('DSH 侧拿不到用量时写 null，不写 0', async () => {
+  const ev = await buildEvidence(sample({ execution: { host: 'dsh', mode: 'safe' } }))
+  assert.equal(ev.execution.host, 'dsh')
+  // null 和 0 是两个意思：0 会被读成「跑了但一个 token 没花」。
+  assert.equal(ev.execution.usage, null)
+  assert.equal(ev.execution.host_version, '')
+  assert.equal(ev.execution.mode, 'safe')
+})
+
+test('宿主报了真实用量：原样记下来，标出来源', async () => {
+  const ev = await buildEvidence(sample({
+    execution: {
+      host: 'codex',
+      host_version: 'codex-cli 0.173.0-alpha.4.1',
+      model: '',
+      sandbox: 'workspace-write',
+      mode: 'safe',
+      usage: { input: 111456, output: 1900, cached: 68736, turns: 3 },
+    },
+  }))
+  assert.equal(ev.execution.host, 'codex')
+  assert.equal(ev.execution.host_version, 'codex-cli 0.173.0-alpha.4.1')
+  assert.equal(ev.execution.sandbox, 'workspace-write')
+  assert.deepEqual(ev.execution.usage, {
+    input_tokens: 111456,
+    output_tokens: 1900,
+    cached_tokens: 68736,
+    turns: 3,
+    source: 'codex.turn.completed',
+  })
+})
+
+test('有真账时 note 换成对照口径，算出估算只占实报多少', async () => {
+  // 用真跑那次的数：插件按字符估 2213，codex 实报 113356，约合 2%。
+  const ev = await buildEvidence(sample({
+    cost: costOf({ inputTokens: 2000, outputTokens: 213, pricing: { input: 0.14, output: 0.28 }, cnyRate: 7.2 }),
+    execution: {
+      host: 'codex', host_version: 'codex-cli 0.173.0', mode: 'safe',
+      usage: { input: 111456, output: 1900, cached: 68736, turns: 3 },
+    },
+  }))
+  const note = ev.cost_incurred.precision_note
+  assert.match(note, /宿主报了真实用量/u)
+  assert.match(note, /113356 token/u)
+  assert.match(note, /2%/u)
+  // 以前这里一律写「子会话不返回 token 用量」——在 Codex 上是假的，
+  // 而且跟紧邻的 execution.usage 直接打架。
+  assert.doesNotMatch(note, /子会话只返回文本/u)
+})
+
+test('用量字段名两种写法都认（input / input_tokens）', async () => {
+  const snake = await buildEvidence(sample({
+    execution: { host: 'codex', usage: { input_tokens: 100, output_tokens: 20, cached_input_tokens: 5, turns: 1 } },
+  }))
+  const short = await buildEvidence(sample({
+    execution: { host: 'codex', usage: { input: 100, output: 20, cached: 5, turns: 1 } },
+  }))
+  assert.deepEqual(snake.execution.usage, short.execution.usage)
+  assert.equal(snake.execution.usage.input_tokens, 100)
+})
+
+test('用量全是 0 时当成没数据，不伪造一份 0 消耗', async () => {
+  const ev = await buildEvidence(sample({
+    execution: { host: 'codex', usage: { input: 0, output: 0, cached: 0, turns: 0 } },
+  }))
+  assert.equal(ev.execution.usage, null)
+})
+
 test('retry_count 拆开三来源', async () => {
   const ev = await buildEvidence(sample())
   assert.equal(ev.retry_count.stage_retries, 2)
