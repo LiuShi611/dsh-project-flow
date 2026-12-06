@@ -540,7 +540,18 @@ export function createPipeline(ctx) {
           rework,
         })
         // The pre-build snapshot is what "roll this attempt back" means later.
-        const before = await snap(`实施前 R${rework + 1}`)
+        /**
+         * 这是第几次实施尝试。
+         *
+         * 不能用 `rework + 1`：resume 回来 rework 不变，于是四次尝试全记成 R2。
+         * 2026-12-06 那次的 state.json 里 attempts 四条 round 都是 2，证据包的
+         * retry_count 跟着算错——写着 build 0 次、stage_calls 2，实际跑了 4 次；
+         * 回滚时「第 2 轮实施之前」指哪一个也说不清。
+         *
+         * attempts 从 seed 累计读回来，所以它的长度就是「已经试过几次」。
+         */
+        const attemptNo = attempts.length + 1
+        const before = await snap(`实施前 R${attemptNo}`)
         // 返工循环里每轮都算一次：flow.yaml 里的 model 是这一轮的真相，
         // 不在循环外缓存——中途改了配置，下一轮就该按新的来。
         const buildRoute = stageModelOf(settings, (await resolveFlow(cwd, project)).flow, 3, {
@@ -554,7 +565,7 @@ export function createPipeline(ctx) {
           // 轮次用 rework+1：rework 是「已经返工过几次」，返工 1 次说明这是第 2 轮。
           // 之前写成 R${rework}，结果快照说「实施前 R2」、日志标签说「实施 R1」，
           // 对着日志数轮次会数错。
-          label: `${project} 实施${rework === 0 ? '' : ` R${rework + 1}`}`,
+          label: `${project} 实施${attemptNo === 1 ? '' : ` R${attemptNo}`}`,
           stageKey: 'build',
           // 实施只读 Plan.md；返工时额外读上一轮的 QA_Report.md。
           // 读什么由 STAGE_IO 决定，不在这里手工拼内存变量。
@@ -686,11 +697,11 @@ export function createPipeline(ctx) {
         buildSummary = reconcileNote !== ''
           ? `${reconcileNote}\n\n（本轮没有模型自述的总结和文件清单——子会话没来得及收尾。下面的改动清单来自快照 diff，不是它自己报的。）`
           : (typeof build?.summary === 'string' ? build.summary : built.text.slice(0, 800))
-        await appendArtifact(cwd, project, ARTIFACT.log, ticketBlock(`实施 R${rework + 1}`, buildSummary))
+        await appendArtifact(cwd, project, ARTIFACT.log, ticketBlock(`实施 R${attemptNo}`, buildSummary))
         // 返工的修复台账：一条一行，只写「编号 → 改了什么 → 跑了哪条命令 → 结果」。
         // 这一节存在的意义是把「这轮到底修了哪几条」固定成事实，
         // 免得下一轮质检只能靠 diff 猜。
-        const fixLog = renderFixLog(build?.fixes, rework + 1)
+        const fixLog = renderFixLog(build?.fixes, attemptNo)
         if (fixLog !== '') await appendArtifact(cwd, project, ARTIFACT.log, fixLog)
         // Record what this attempt touched, so a precise rollback knows which
         // files to put back without needing the builder to be honest later.
@@ -706,7 +717,7 @@ export function createPipeline(ctx) {
         // 每条都带上 `beforeCommit`（实施前那张快照）：执行到这里时工作区
         // 已经被改过了，唯一的旧内容来源就是那张快照。以前这里只存 beforeSha，
         // 回滚拿着一个哈希毫无办法，只能报「已被手改」，等于回滚从来没生效过。
-        const batchId = `${project}-R${rework + 1}`
+        const batchId = `${project}-R${attemptNo}`
         if (touched.length > 0) {
           const ledgerEntries = []
           for (let i = 0; i < touched.length; i += 1) {
@@ -721,9 +732,9 @@ export function createPipeline(ctx) {
           }
           await logLine(cwd, project, `补丁台账：${ledgerEntries.length} 条写入（batchId=${batchId}${before === '' ? '，无快照，回滚将不可用' : `，回滚点 ${before.slice(0, 8)}`}）`)
         }
-        const after = await snap(`实施后 R${rework + 1}`)
+        const after = await snap(`实施后 R${attemptNo}`)
         attempts.push({
-          round: rework + 1,
+          round: attemptNo,
           before: before === '' ? undefined : before,
           after: after === '' ? undefined : after,
           files: touched,
@@ -806,7 +817,7 @@ export function createPipeline(ctx) {
           provider: settings.provider,
           llmProvider: settings.planProvider,
           model: settings.planModel,
-          label: `${project} ${phase.id}${rework === 0 ? '' : ` R${rework + 1}`}`,
+          label: `${project} ${phase.id}${attemptNo === 1 ? '' : ` R${attemptNo}`}`,
           stageKey: phase.id,
           prompt: `${instruction}${inputs.length === 0 ? '' : `\n\n${inputs.join('\n\n')}`}`,
         }))
@@ -875,7 +886,7 @@ export function createPipeline(ctx) {
           cwd,
           project,
           ARTIFACT.log,
-          ticketBlock(`${phase.id} R${rework + 1}`, typeof extra.text === 'string' ? extra.text.slice(0, 800) : ''),
+          ticketBlock(`${phase.id} R${attemptNo}`, typeof extra.text === 'string' ? extra.text.slice(0, 800) : ''),
         )
       }
 

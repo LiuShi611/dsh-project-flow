@@ -60,6 +60,23 @@ test('大小写和空白不影响', () => {
   assert.equal(fingerprint('  ENOENT  '), fingerprint('enoent'))
 })
 
+test('URL 不产生指纹——它是配置，不是错', () => {
+  // 2026-12-06 那次第三次熔断就栽在这：日志里反复出现的是模型 base_url，
+  // 却被「文件:行号」规则当成位置，再被去尾标识符啃成 `//127.0.0.1`，
+  // 攒够三次判成死循环，白烧一轮 resume 加十三遍判据。
+  assert.equal(fingerprint('base_url = "http://127.0.0.1:15721/v1"'), '')
+  assert.equal(fingerprint('见 https://example.com/docs/guide.md 这一页'), '')
+})
+
+test('IP:端口不当成文件:行号', () => {
+  assert.equal(fingerprint('listening on 127.0.0.1:15721'), '')
+})
+
+test('URL 后面跟着真错误，错误仍然认得出来', () => {
+  const hit = fingerprint('ECONNREFUSED http://127.0.0.1:15721/v1')
+  assert.match(hit, /econnrefused/u, '摘掉 URL 不该把错误码一起摘掉')
+})
+
 // ── 次数熔断 ────────────────────────────────────────
 
 test('同一错误到 3 次才熔断', async () => {

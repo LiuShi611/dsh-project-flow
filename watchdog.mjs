@@ -96,7 +96,18 @@ const SKIP_DIRS = new Set([
  */
 export function fingerprint(line) {
   if (typeof line !== 'string') return ''
-  const text = line.trim()
+  /**
+   * 先把 URL 整段摘掉。
+   *
+   * 不摘的话 `http://127.0.0.1:15721` 会先被下面「文件:行号」那条规则当成
+   * `127.0.0.1:15721`，再被「去尾部标识符」啃成 `//127.0.0.1`——同一个地址
+   * 出现三次就熔断。2026-12-06 那次 live 运行的第三次熔断就是这么来的：
+   * 日志里反复出现的是模型配置的 base_url，不是错。白烧了一轮 resume 加
+   * 十三遍判据，用户看到的是「判定死循环」。
+   *
+   * 摘掉 URL 不影响真错误：`ECONNREFUSED http://…` 剩下的错误码还在。
+   */
+  const text = line.replace(/\b[a-z][\w+.-]*:\/\/[^\s"'`）)]*/giu, ' ').trim()
   if (text === '') return ''
   const hits = []
 
@@ -108,7 +119,9 @@ export function fingerprint(line) {
 
   const rules = [
     /(?:Error|Exception|错误|失败|异常)[:：]\s*([^\n]{0,100})/u,
-    /([\w./-]+\.\w+):\d+/u,                                  // 文件:行号 → 只留文件
+    // 文件:行号 → 只留文件名。必须带已知扩展名：不然 `127.0.0.1:15721` 这种
+    // IP:端口也会被当成源码位置，而它跟「代码第几行出错」毫无关系。
+    /([\w./-]+\.(?:mjs|cjs|js|ts|tsx|jsx|py|rb|go|rs|java|kt|php|cs|cpp|cc|c|h|hpp|json|ya?ml|toml|md|txt|log|sh|ps1|bat|cmd)):(\d+)/iu,
     /(command not found|permission denied|timed out|no such file|模块不存在|命令不存在|权限不足)/iu,
     /(cannot find module|is not a function|is not defined|undefined is not)/iu,
   ]

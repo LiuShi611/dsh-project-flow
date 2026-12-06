@@ -17,7 +17,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, writeFile, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -41,7 +41,7 @@ const QA = wrap({ verdict: 'PASS', reasons: ['都做到了'], acceptable_risks: 
  * @param breakBuild 实施段直接返回 error，用来造「没跑到第 4 阶」
  * @param maxRework undefined 表示不传（走 settings 兜底）
  */
-async function run({ checkCmd = 'process.exit(0)', breakBuild = false, maxRework, deliveryMode = 'quick', initial = 'hello\n', snapshot = false } = {}) {
+async function run({ checkCmd = 'process.exit(0)', breakBuild = false, maxRework, deliveryMode = 'quick', initial = 'hello\n', snapshot = false, seed } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'pf-sum-'))
   await writeFile(join(dir, 'src.txt'), initial, 'utf8')
   const git = args => execFileSync('git', args, { cwd: dir, stdio: 'ignore' })
@@ -83,10 +83,14 @@ async function run({ checkCmd = 'process.exit(0)', breakBuild = false, maxRework
   }
   // 只有明确给了才传：不传的情况本身就是要验的东西
   if (maxRework !== undefined) options.maxRework = maxRework
+  if (seed !== undefined) options.seed = seed
 
   try {
     const result = await createPipeline(ctx).runPipeline(options)
-    return { result, seen }
+    const state = JSON.parse(
+      (await readFile(join(dir, '.project-flow', 'summary', 'state.json'), 'utf8')).replace(/^\uFEFF/,''),
+    )
+    return { result, seen, state }
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 })
   }
@@ -156,4 +160,24 @@ test('显式传 maxRework: 1 —— 恰好一轮返工', async () => {
   assert.equal(result.outcome, 'stopped')
   assert.equal(result.rework, 1)
   assert.equal(seen.filter(label => label.includes('实施')).length, 2)
+}, { timeout: 30000 })
+
+// ── 轮次编号 ────────────────────────────────────────────
+
+test('resume 回来 round 继续往上数，不会几条全记成同一轮', async () => {
+  // 2026-12-06 那次 state.json 里 attempts 四条 round 都是 2：resume 不改
+  // rework，而 round 记的是 rework + 1，于是每轮都记成 2。证据包的
+  // retry_count 跟着算错（写着 build 0 次，实际跑了 4 次），回滚时
+  // 「第 2 轮实施之前」指哪一个也说不清。
+  const seed = {
+    attempts: [
+      { round: 1, files: [], at: 'seed-1' },
+      { round: 2, files: [], at: 'seed-2' },
+    ],
+  }
+  const { state } = await run({ checkCmd: 'process.exit(1)', maxRework: 0, seed })
+  const rounds = state.attempts.map(item => item.round)
+  assert.deepEqual(rounds.slice(0, 2), [1, 2], 'seed 里的轮次不该被改写')
+  assert.equal(rounds.at(-1), 3, 'resume 回来这一轮该是第 3 次，不是又记一次 2')
+  assert.equal(new Set(rounds).size, rounds.length, '轮次重复了')
 }, { timeout: 30000 })
