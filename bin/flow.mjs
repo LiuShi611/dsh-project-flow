@@ -419,6 +419,62 @@ async function cmdRun(args) {
     : basename(cwd)
 
   const spec = readSpec(specPath)
+
+  // 顺序是有讲究的：先查任务书本身，再查环境。
+  //
+  // 一开始 codex 检查写在最前面，结果 CI 里（没有 codex）跑出来的报错全是
+  // 「找不到 codex」——任务书写错的真实原因被盖住了。谁的问题先说谁：
+  // 任务书缺判据跟装没装 codex 无关，装 codex 也不是靠改任务书能解决的。
+
+  // 配置先读：预检要用它（allowUnverified 可能写在配置文件里，不只在命令行），
+  // dry-run 也要把它算进去。读的时候别去碰 DSH 家的那一份——CLI 有自己的工作区，
+  // 用户为 DSH 配的 flowRoot、模型路由在这里全无意义。
+  process.env.DSH_HOME = join(cwd, '.flow-home')
+  configure({
+    deliveryMode: args.mode ?? spec.mode ?? 'safe',
+    maxRework: args['max-rework'] !== undefined ? Number(args['max-rework']) : 2,
+    watchdogEnabled: true,
+    // quick 模式下把窗口放得比默认更松一点：codex 的流本来就密，
+    // 会触发的多半是真卡住，不是渲染慢。
+    snapshotEnabled: true,
+  })
+  const settings = settingsOf()
+  // 命令行开关压过配置文件。settingsOf() 会把文件里的值盖在 base 上，
+  // 于是 `--allow-unverified` 在「文件里写了 false」时就悄悄失效了——
+  // 一个只对这一次生效的开关，被一份持久配置压掉，说不通。
+  if (args['allow-unverified'] === true) settings.allowUnverified = true
+
+  /**
+   * 判据够不够，起子会话之前就要知道。
+   *
+   * 这个检查以前只住在第 4 阶：三条要求只写了两条判据，得等规划、实施、质检
+   * 三次子会话全烧完，才被告知「第 3 条没判据，判不了 PASS」。能提前发现的事
+   * 拖到最后，代价是整轮的钱。
+   */
+  const entries = buildCheckEntries(spec.requirements, spec.checks)
+  const covered = entries.filter(entry => entry.cmd !== '')
+  const uncovered = entries
+    .filter(entry => entry.cmd === '')
+    .map(entry => ({
+      req: entry.req,
+      text: String(spec.requirements[entry.req - 1] ?? '').split(/\r?\n/u)[0],
+    }))
+
+  if (uncovered.length > 0 && settings.allowUnverified !== true) {
+    process.stderr.write(
+      `\n有 ${uncovered.length} 条要求没写 check，跑下去也判不了 PASS：\n`
+      + uncovered.map(item => `  第 ${item.req} 条：${item.text === '' ? '（空）' : item.text}`).join('\n')
+      + '\n\n没有可执行判据的要求，质检只能判「unverified」，整条流水会卡在第 4 阶——'
+      + '而那时前三阶的钱已经花掉了。\n'
+      + '\n两条路：\n'
+      + '  1. 给这几条补上 check（task.json 的 checks 里加 { "req": 3, "check": "…" }，'
+      + '也可以直接写在 requirements 那一行后面：`要求文本 || check: 命令`）\n'
+      + '  2. 确实写不出命令的活（纯文档、纯汇报），加 --allow-unverified 明说这次按模型判断算过\n',
+    )
+    process.exit(2)
+  }
+
+  // 任务书查完了，再看环境。
   const bin = findCodexBinary()
   if (bin === '') {
     process.stderr.write(
@@ -444,59 +500,10 @@ async function cmdRun(args) {
   process.stdout.write(`宿主：codex（${bin}）\n`)
   process.stdout.write(`工作目录：${cwd}\n项目：${project}\n`)
 
-  // 配置先读：预检要用它（allowUnverified 可能写在配置文件里，不只在命令行），
-  // dry-run 也要把它算进去。读的时候别去碰 DSH 家的那一份——CLI 有自己的工作区，
-  // 用户为 DSH 配的 flowRoot、模型路由在这里全无意义。
-  process.env.DSH_HOME = join(cwd, '.flow-home')
-  configure({
-    deliveryMode: args.mode ?? spec.mode ?? 'safe',
-    maxRework: args['max-rework'] !== undefined ? Number(args['max-rework']) : 2,
-    watchdogEnabled: true,
-    // quick 模式下把窗口放得比默认更松一点：codex 的流本来就密，
-    // 会触发的多半是真卡住，不是渲染慢。
-    snapshotEnabled: true,
-  })
-  const settings = settingsOf()
-  // 命令行开关压过配置文件。settingsOf() 会把文件里的值盖在 base 上，
-  // 于是 `--allow-unverified` 在「文件里写了 false」时就悄悄失效了——
-  // 一个只对这一次生效的开关，被一份持久配置压掉，说不通。
-  if (args['allow-unverified'] === true) settings.allowUnverified = true
-
   process.stdout.write(`模型：${args.model ?? '（用 codex 自己的配置）'}\n`)
   process.stdout.write(`沙箱：${args.sandbox ?? 'workspace-write'}\n`)
   process.stdout.write(`模式：${args.mode ?? spec.mode ?? 'safe'}\n`)
-
-  /**
-   * 判据够不够，起子会话之前就要知道。
-   *
-   * 这个检查以前只住在第 4 阶：三条要求只写了两条判据，得等规划、实施、质检
-   * 三次子会话全烧完，才被告知「第 3 条没判据，判不了 PASS」。能提前发现的事
-   * 拖到最后，代价是整轮的钱。
-   */
-  const entries = buildCheckEntries(spec.requirements, spec.checks)
-  const covered = entries.filter(entry => entry.cmd !== '')
-  const uncovered = entries
-    .filter(entry => entry.cmd === '')
-    .map(entry => ({
-      req: entry.req,
-      text: String(spec.requirements[entry.req - 1] ?? '').split(/\r?\n/u)[0],
-    }))
-
   process.stdout.write(`要求 ${spec.requirements.length} 条，有判据 ${covered.length} 条\n`)
-
-  if (uncovered.length > 0 && settings.allowUnverified !== true) {
-    process.stderr.write(
-      `\n有 ${uncovered.length} 条要求没写 check，跑下去也判不了 PASS：\n`
-      + uncovered.map(item => `  第 ${item.req} 条：${item.text === '' ? '（空）' : item.text}`).join('\n')
-      + '\n\n没有可执行判据的要求，质检只能判「unverified」，整条流水会卡在第 4 阶——'
-      + '而那时前三阶的钱已经花掉了。\n'
-      + '\n两条路：\n'
-      + '  1. 给这几条补上 check（task.json 的 checks 里加 { "req": 3, "check": "…" }，'
-      + '也可以直接写在 requirements 那一行后面：`要求文本 || check: 命令`）\n'
-      + '  2. 确实写不出命令的活（纯文档、纯汇报），加 --allow-unverified 明说这次按模型判断算过\n',
-    )
-    process.exit(2)
-  }
   if (uncovered.length > 0) {
     process.stdout.write(`\n注意：${uncovered.length} 条要求没写 check，按 --allow-unverified 放行，结论会是「没验外部判据」。\n`)
   }

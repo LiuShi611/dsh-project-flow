@@ -19,18 +19,29 @@ import { sibling } from './paths.mjs'
 
 const CLI = sibling('bin/flow.mjs')
 
-const { findCodexBinary } = await import(
-  pathToFileURL(sibling('host/codex.mjs')).href + `?t=${Date.now()}`
-)
+/**
+ * 造一个假 codex 塞进 CODEX_CLI_PATH。
+ *
+ * CI 机器上没有 codex，但 `flow run` 会先找它。不给一个的话，所有走 run 的
+ * 测试都会停在「找不到 codex」——那验的是环境，不是代码。
+ *
+ * `findCodexBinary` 只要求路径是个文件，dry-run 也不会执行它，所以空文件就够。
+ * 名字特意不叫 `codex`，免得被 PATH 搜索之类的逻辑误认。
+ */
+function stubCodex(dir) {
+  const name = process.platform === 'win32' ? 'codex-stub.cmd' : 'codex-stub'
+  const path = join(dir, name)
+  writeFileSync(path, process.platform === 'win32' ? '@echo off\r\n' : '#!/bin/sh\nexit 0\n', 'utf8')
+  return path
+}
 
-const HAS_CODEX = findCodexBinary() !== ''
-
-function run(args, cwd) {
+function run(args, cwd, env = {}) {
   const result = spawnSync(process.execPath, [CLI, ...args], {
     cwd,
     encoding: 'utf8',
     timeout: 120000,
     windowsHide: true,
+    env: { ...process.env, CODEX_CLI_PATH: stubCodex(cwd), ...env },
   })
   return {
     code: result.status,
@@ -154,16 +165,14 @@ test('requirements 是空的：说清为什么验收无从谈起', () => {
   })
 })
 
-test('--dry-run 只检查环境：不花钱、不起会话', t => {
-  if (!HAS_CODEX) {
-    t.skip('这台机器上没有 codex，跳过')
-    return
-  }
+// 不再按「本机有没有 codex」跳过：run() 会注入一个假 codex。
+// 以前这条在 CI 里 skip，等于「--dry-run 这条路从没在 Linux 上验过」。
+test('--dry-run 只检查环境：不花钱、不起会话', () => {
   scratch(dir => {
     const result = run(['init'], dir)
     assert.equal(result.code, 0)
     const dry = run(['run', '--dry-run'], dir)
-    assert.equal(dry.code, 0)
+    assert.equal(dry.code, 0, dry.err)
     assert.match(dry.out, /没花钱/u)
     assert.match(dry.out, /要求 \d+ 条，有判据 \d+ 条/u)
   })
