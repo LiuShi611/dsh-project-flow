@@ -1,5 +1,7 @@
 # dsh-project-flow
 
+[![tests](https://github.com/LiuShi611/dsh-project-flow/actions/workflows/test.yml/badge.svg)](https://github.com/LiuShi611/dsh-project-flow/actions/workflows/test.yml)
+
 给 AI Agent 加一层交付控制：**让长任务可验证、可审计、可回滚**。
 
 多数 agent 干完活只说一句「好了」。你没法知道它改了哪些文件、有没有漏掉你提的要求、

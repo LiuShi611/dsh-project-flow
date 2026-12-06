@@ -1,0 +1,61 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支连推两次时，取消还在跑的那一轮——45 套测试要几分钟，排队没意义。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      # 一个组合挂了不要掐掉别的：四个组合报的是四份信号，谁挂谁不挂本身有信息。
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # 没有 lock 文件，npm install 每次现解。依赖只有一个（schemastery），
+      # 而且它是 devDependency —— 装插件的人不会因为它多下一个包。
+      - name: 装依赖
+        run: npm install --no-audit --no-fund --no-package-lock
+
+      # 这一条是给 Linux 用的，验的是 .gitattributes 里那条 *.mjs eol=lf。
+      # bin/flow.mjs 带 shebang，CRLF 会让她在 Unix 上直接报
+      # `/usr/bin/env: 'node\r': No such file or directory`，
+      # 而且 npm publish 会被硬拒（ERR_PNPM_BIN_CRLF）。
+      # 这个坑只有真在 Linux 上 checkout 一次才验得实，本机永远是 LF。
+      - name: 行尾与 shebang（Unix）
+        if: runner.os == 'Linux'
+        run: |
+          if grep -q $'\r' bin/flow.mjs; then
+            echo "::error file=bin/flow.mjs::文件里还有 CR，.gitattributes 的 *.mjs eol=lf 没生效"
+            exit 1
+          fi
+          node bin/flow.mjs --help > /dev/null
+          echo "shebang 与行尾正常"
+
+      # 只验「它起得来、能逐项报」。不验「环境齐全」——CI 机器上没有 codex，
+      # doctor 会把那一项记成 blocker 并返回 1，那是正确行为，不是失败。
+      - name: CLI 能起来
+        shell: bash
+        run: |
+          node bin/flow.mjs --help > /dev/null
+          node bin/flow.mjs doctor || true
+
+      - name: 45 套测试
+        run: node tests/run-all.mjs

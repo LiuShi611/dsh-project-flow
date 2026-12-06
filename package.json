@@ -16,6 +16,9 @@
   "license": "PolyForm-Small-Business-1.0.0",
   "copyright": "Copyright © 2026 刘适",
   "dependencies": {},
+  "devDependencies": {
+    "@deepseek-ai/schemastery": "^3.19.0"
+  },
   "homepage": "https://github.com/LiuShi611/dsh-project-flow",
   "repository": {
     "type": "git",
