@@ -40,7 +40,7 @@ dsh plugin --profile <你的 profile> add dsh-project-flow
 { "deliveryMode": "quick" }
 ```
 
-路径：`C:\Users\ASUS\.dsh\project-flow.json`（Windows）。也可以用 `/flow-set deliveryMode=quick`。
+路径：`C:\Users\<你的用户名>\.dsh\project-flow.json`（Windows）。也可以用 `/flow-set deliveryMode=quick`。
 
 ## 四个阶段
 
@@ -72,7 +72,7 @@ PASS｜停在第 4 阶
 ```
 
 - **八行账单** —— 终端最后那一段。要求数和判据数分开算：一条要求挂几条 check 时，全过才算这条过；没写 check 的算判不了，不算过。「外部测试」那行是 0.13.7 新加的，因为验收改成三态之后，光看 PASS/FAIL 已经看不出测试到底跑没跑。
-- **`Completion_Evidence.json`** —— 机器可读的那份，五个字段各有来源：`requirement_met` 来自外部测试的退出码，`cost_incurred` 是插件按字符估的（会标明不含子会话上下文），`retry_count` 拆成阶内重试 / 返工 / 回滚，`files_modified` 来自快照 diff，`remaining_risks` 来自 QA 报告。另有 `execution` 段记下宿主、宿主版本、模型、沙箱，以及宿主自己报的真实 token 用量（Codex 每个 turn 结束都会报；DSH 子会话不返回用量，那一格是 `null`，不是 0）。宿主报了真账时，`cost_incurred.precision_note` 会换成对照口径，写明估算值只相当于实报的百分之几——实测差得不少，见下面那条。
+- **`Completion_Evidence.json`** —— 机器可读的那份，五个字段各有来源：`requirement_met` 来自外部测试的退出码，`cost_incurred` 是插件按字符估的（会标明不含子会话上下文；宿主报了真账时同一格里还有实报那一侧），`retry_count` 拆成阶内重试 / 返工 / 回滚，`files_modified` 来自快照 diff，`remaining_risks` 来自 QA 报告。另有 `execution` 段记下宿主、宿主版本、模型、沙箱，以及宿主自己报的真实 token 用量（Codex 每个 turn 结束都会报；DSH 子会话不返回用量，那一格是 `null`，不是 0）。宿主报了真账时，`cost_incurred.precision_note` 会换成对照口径，写明估算值只相当于实报的百分之几——实测差得不少，见下面那条。
 - **`Next_Step.md`** —— 只在没跑通时出现，写清停在哪、为什么停、能不能接着跑、下一步干什么。
 
 **验收是三态，不合并成一个 PASS：**

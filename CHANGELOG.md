@@ -6,6 +6,43 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
 ---
 
+## [0.14.3] - 2026-12-06
+
+发布级问题，两处。都是「文档和包里的东西对不上」，功能没变化。
+
+### 一、npm 包里混进了 benchmark 的运行产物
+
+`package.json` 的 `files` 里写的是 `"bench/"`——整棵目录进包。而 `bench/e2e/results/` 是跑 benchmark 时才生成的临时目录，`.gitignore` 里明明写着要排除，git 确实没收，**但 npm 的 `files` 白名单不看 git，照收不误**。
+
+后果两条，都是用户看得见的：
+
+- 包里带着我本机的绝对路径（盘符 + 仓库目录 + `bench\e2e\results\work\...`），出现在 `raw.json` 的 `tail` 字段里。
+- `raw.json` 只留了最后一次运行的那一条（复测时只重跑了第二个任务），而文档写的是三个任务。用户打开一看：说好的三个，怎么只有一条？
+
+改法：`files` 里的 `"bench/"` 拆成四条精确路径——`bench/run.mjs`、`bench/corpus/`、`bench/e2e/run.mjs`、`bench/e2e/tasks/`。脚本和任务留着（别人能自己重跑），只有 `results/` 被挡在包外。手上那两份半截的 `raw.json` / `summary.json` 直接删了——机器产物，重跑就有，留着只会误导。
+
+`docs/BENCHMARK.md` 补了一段：这个目录不入库也不入包，它只记「最近一次跑了什么」，重跑就覆盖；报告里的表才是完整一轮的数据，两边不一致是正常的。
+
+### 二、两份文档还在说「token 只能按字符估算」
+
+0.14.0 起 Codex 模式已经能收宿主实报的用量，预算闸也是「估算与实报取大的那个」比。文档没跟上，还在说「要真实数字得从 provider 侧拿，插件这一层做不到」。
+
+改了四处，口径统一成一句话：
+
+> DSH 子会话拿不到 usage，退回字符估算；Codex 模式优先用宿主实报的 token，两个数取大的那个去比上限。
+
+- `docs/anchors/cost-accounting.md`：预算闸那条从「按估算值算，到线就停」改成每次调用前查、两侧取大，并写明只有宿主完全不报时它才真的只是估算闸。
+- `docs/FEATURES.md`：「明确做不到的」第 3 条、预算闸表、证据包 `cost_incurred` 那一行。
+- `README.md`：证据段补一句实报那一侧也在同一格里。
+
+另外两份文档里给用户照抄的路径也换了占位：`README.md` 的配置路径写成 `C:\Users\<你的用户名>\.dsh\project-flow.json`（原来是我的用户名），`docs/LAUNCH.md` 里那句「源码在 D 盘的某个 clone」不再写死绝对路径。
+
+**本文件历史章节里的本机路径也一并换成了占位。** 事实一个没动——提交次数、字节数、目录名照旧，只是把盘符和用户名去掉了，那些字符串对读者没有信息量。上一版这里写的是「不改历史」，但一条本机路径不构成本身的事实，删掉它不算编历史；改数字才算。
+
+测试仍是 45 套，全绿。
+
+---
+
 ## [0.14.2] - 2026-12-06
 
 一个由 benchmark 抓出来的真 bug：**判据全过、产物正确，却被质检的主观意见压回去返工到上限。**
@@ -120,7 +157,7 @@ CI 第一轮在 Linux 上红了 6 套。其中 5 套不是代码问题，是断�
 
 这段时间的版本号确实存在过，但**没有按版本留下发布记录**，原因是过程性的：
 
-- 仓库（`D:\dsh-plugins\dsh-project-flow`）只在 2026-11-25 提交过 7 次，全部是 0.3.0 那天的；
+- 仓库只在 2026-11-25 提交过 7 次，全部是 0.3.0 那天的；
 - 之后 3300 多行改动一直留在工作区里没提交、没打 tag；
 - 每次打包只是把 `package.json` 的 `version` 改个数字，没有同步写文档。
 
@@ -713,7 +750,7 @@ PASS｜停在第 4 阶
 - `tests/codex-discovery.test.mjs`（10 条）：已知目录多 build 取最新、版本号按数字比（`1.10.0` > `1.9.0`，字符串比和时间比都会输）、`CODEX_CLI_PATH` 压过一切、指到不存在的文件当没配、`PATH` 优先、都没有给空串、`newestCandidate` 三条排序规则。
 - `tests/flow-cli.test.mjs`（11 条）：无子命令报用法、不认识的子命令、`init` 生成的模板能直接喂 `run`、`init` 不覆盖除非 `--force`、缺任务书、坏 JSON、缺 `intent`、空 `requirements`、`--dry-run` 不花钱、`doctor` 七项都在、`doctor` 给下一步。
 
-顺手清了几处硬编码的本机路径：`paths.mjs` 的兜底改成用 `homedir()` 拼（别人 fork 下来跑测试时，写死 `C:/Users/ASUS/...` 会指向一个不存在的地方，报错看不出是「没指 `PF_LIVE_DIR`」）；`client-bundle` 里状态栏文案的 fixture 从 `D:\新建文件夹 (4)\工作流`（早就改名的旧目录）换成中性路径；`flow-gate` / `flow-create` / `e2e` 里的真实用户名一并换掉。
+顺手清了几处硬编码的本机路径：`paths.mjs` 的兜底改成用 `homedir()` 拼（别人 fork 下来跑测试时，写死 `C:/Users/<用户名>/...` 会指向一个不存在的地方，报错看不出是「没指 `PF_LIVE_DIR`」）；`client-bundle` 里状态栏文案的 fixture 从 `<旧目录>\工作流`（早就改名的旧目录）换成中性路径；`flow-gate` / `flow-create` / `e2e` 里的真实用户名一并换掉。
 
 全套 39 套变 41 套。
 
@@ -1195,7 +1232,7 @@ ui/           注入给模型的系统提示
 - `flow-gate.test.mjs` 以前用正则从 `index.js` 里切函数文本出来跑，拆开后切不到了。
   改成直接从 `workspace/paths.mjs` import 真身——这才是拆分后该走的路，比切文本更稳。
 - 六个套件（`e2e` / `issues-e2e` / `assertions-e2e` / `feedback` / `preview-path` /
-  `watch-root`）把安装路径写死成 `C:/Users/ASUS/.dsh/profiles/desktop/node_modules/...`。
+  `watch-root`）把安装路径写死成 `C:/Users/<用户名>/.dsh/profiles/desktop/node_modules/...`。
   别人下载这个包，或在开发目录里跑，都会悄悄验到「已经装好的旧副本」——看起来全过，
   其实验的不是手上这份代码。现在统一走 `paths.mjs` 的 `LIVE_DIR`。
 - 三个套件（`aesthetic` / `domains` / `contract`）扫 `index.js` 文本做「这行代码在不在」
@@ -1695,7 +1732,7 @@ PUT /-/package/dsh-project-flow/dist-tags/latest  →  204
 
 ## [0.3.0] - 2026-11-25
 
-> 依据：git 提交 `7ad11c1`「初始提交：五段工作流插件 dsh-project-flow v0.3.0」；`D:\dsh-plugins\_release\dsh-project-flow-0.3.0.tgz`（122,112 字节）与同名 `.zip`；`docs/RELEASE-0.3.0.md`。
+> 依据：git 提交 `7ad11c1`「初始提交：五段工作流插件 dsh-project-flow v0.3.0」；`_release/dsh-project-flow-0.3.0.tgz`（122,112 字节）与同名 `.zip`；`docs/RELEASE-0.3.0.md`。
 
 首次公开版本，**五段**工作流：问意图 → 规划 → 实施 → 自检 → 验收。中间三段各开独立子会话，只传任务书不传过程。
 

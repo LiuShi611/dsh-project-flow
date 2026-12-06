@@ -141,4 +141,8 @@ node bench/e2e/run.mjs t02          # 只跑名字含 t02 的
 node bench/e2e/run.mjs --side flow  # 只跑 flow，省钱
 ```
 
-要装 Codex CLI。结果写进 `bench/e2e/results/`（不入库）。单个任务原生侧约 5–15 万 token，flow 侧约 10–20 万。
+要装 Codex CLI。单个任务原生侧约 5–15 万 token，flow 侧约 10–20 万。
+
+结果写进 `bench/e2e/results/`。这个目录**既不入库，也不进 npm 包**——它是单次运行的机器产物，只记「最近一次跑了什么」，重跑就覆盖，里面的路径还是本机的。想留着对比就自己拷走。
+
+上面那些表才是完整一轮的数据，不是从 `raw.json` 读出来的。两边会不一致是正常的：`--side flow` 或单跑一个任务时，`raw.json` 只会剩那一条。

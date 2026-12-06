@@ -165,7 +165,7 @@ snap.git/                 项目自己的快照仓库
 | 字段 | 来源 | 拿不到时 |
 |---|---|---|
 | `requirement_met` | 外部测试命令的 exit code，只有 0 算通过 | 没配 `testCommand` 就恒为 `false`，且 `ran: false` 写明原因 |
-| `cost_incurred` | 守护器累计的 token 估算 × 最贵模型单价 × 汇率 | 恒有值，但必带 `method: estimated_from_characters` 和 `precision_note` |
+| `cost_incurred` | 守护器累计的 token 估算 × 该阶所用模型的单价 × 汇率；宿主报了真账时另给实报那一份 | 恒有值，但必带 `method: estimated_from_characters` 和 `precision_note` |
 | `retry_count` | 阶内重试（不含每阶第一次调用）+ 返工 + 回滚 | 恒有值；干净跑一遍是 `total: 0` |
 | `files_modified` | 快照仓库的 `git diff --numstat` + `--name-status` | 没快照就只给文件清单，行数写 `null` |
 | `remaining_risks` | `QA_Report.md` 的「可接受的风险」节 + 门控里的假设 | 空数组 |
@@ -184,7 +184,7 @@ snap.git/                 项目自己的快照仓库
 |---|---|---|
 | 重复错误 | 同一个错在 `Execution_Log.md` 里出现 3 次 | 死循环。指纹做了归一化：行号、变量名、大小写都不影响归一类 |
 | 静默挂死 | 规划 5 分钟 / 实施 15 分钟 / 质检 15 分钟 | 这么久既没写文件也没有 API 返回 |
-| 预算 | 累计 $10 | 按字符估算，到线直接停 |
+| 预算 | 累计 $10 | 估算与宿主实报取大的那个去比，每次调用前查一次 |
 
 `.project-flow/` 里的写入**不算**心跳——否则 `run.log` 自己给自己续命，这把闸永远不响。
 
@@ -283,7 +283,9 @@ snap.git/                 项目自己的快照仓库
 
 2. **语义性失败仍然要人决定。** 返工用尽、某阶连续失败、熔断——这三种是「活干得不对」或「钱和时间不划算」，不是机械故障。自动重试只会烧更多钱。这三处停下来是设计，不是缺陷。
 
-3. **token 是估算的。** 子会话只返回文本、不返回用量，按约 2.5 字符一 token 算，多个模型取最贵那档。要真实数字得从 provider 侧拿，插件这一层做不到。证据包里标了 `estimated_from_characters`。
+3. **DSH 子会话的 token 只能估算。** 子会话只返回文本、不返回用量，按约 2.5 字符一 token 算，多个模型各按自己的价目折。要真实数字得从 provider 侧拿，插件在 DSH 这一层拿不到。证据包里标了 `estimated_from_characters`，别当账单。
+
+   **Codex 模式不一样**：`codex exec` 每轮结束自己报真实用量，插件照单收进 `cost_incurred.budget.usd_from_actual_tokens`，预算闸拿它和估算取大的那个去比。实测两个数差 50 倍上下——估算值不是「差一点」，是「差一个量级」，所以看钱只信实报那侧，估算只用来在没有实报时兜底。
 
 4. **`requirement_met` 只认 exit code 0。** 「测试跑了但用例没意义」判不出来——测试脚本自己写扎实。测试输出超过 4 MB 会截断并算非零退出。
 

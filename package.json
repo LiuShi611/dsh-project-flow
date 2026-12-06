@@ -1,6 +1,6 @@
 {
   "name": "dsh-project-flow",
-  "version": "0.14.2",
+  "version": "0.14.3",
   "private": false,
   "description": "Delivery control for AI coding agents: every requirement gets a runnable check whose exit code decides the verdict, every write goes into a patch ledger so rollback can restore exactly that file, every round leaves a snapshot diff and a machine-readable completion evidence pack, and spend is capped before each call. Two paces: quick (one subagent) for small edits, safe (four gated stages) for long jobs.",
   "type": "module",
@@ -50,7 +50,10 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "bench/",
+    "bench/run.mjs",
+    "bench/corpus/",
+    "bench/e2e/run.mjs",
+    "bench/e2e/tasks/",
     "tests/*.mjs",
     "index.js",
     "client.js",

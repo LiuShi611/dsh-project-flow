@@ -73,7 +73,7 @@ icon: https://raw.githubusercontent.com/LiuShi611/dsh-project-flow/main/assets/i
 
 **4. 确认本地装的那份同步了**
 
-源码在 `D:\dsh-plugins\dsh-project-flow`，profile 里是复制品，不是软链。改完源码要跑 `sync.ps1`。
+源码在仓库目录（本机是 D 盘下的一个 clone），profile 里是复制品，不是软链。改完源码要跑 `sync.ps1`。
 
 **5.（可选但推荐）发 npm**
 
