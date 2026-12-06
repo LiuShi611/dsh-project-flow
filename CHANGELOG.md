@@ -115,7 +115,7 @@ HTML 是单文件：样式内联、不引外部资源、离线可看、带「复
 
 ```json
 "budget": {
-  "enforcement": "before_each_stage",
+  "enforcement": "before_each_attempt",
   "enforcement_note": "调用前熔断：超限后不再起新的子会话，但正在跑的那一轮会跑完，所以实际可能略超上限。"
 }
 ```
@@ -146,6 +146,18 @@ HTML 是单文件：样式内联、不引外部资源、离线可看、带「复
 `flow-cli.test.mjs` 18 条加到 22 条：判据没覆盖全时拦下来并列出缺的、`--allow-unverified` 放行但明说、写全了正常放行、判据写在 requirements 行里也算数。
 `evidence.test.mjs` 48 条加到 52 条：金额字段名带来源、旧名不该存在、预算说明写明「调用前熔断」、没实报时 `usd_from_actual_tokens` 是 null。
 `report-render.test.mjs` 15 条加到 18 条：报告里写明金额是折算的、预算那行带出熔断说明、v3 新字段名和旧名出同样的数。
+
+### 6. 发布前评审的三处修正
+
+**`before_each_stage` 这个名字不准确。** 预算实际是在 `onAttempt` 里查的——每起一次子会话、每重试一次之前都查，不是每个阶段只查一次。一阶里重试三次就是三次开销，叫 `before_each_stage` 会让人以为一次阶段只算一次。改成 `before_each_attempt`，说明里也写明「含阶内重试」。
+
+**README 配置表还是旧说法。** 表格里 `budgetUsd` 那行还写着「按字符估」，而正文已经改成按实报取了——同一份文档里两种说法。改成「Codex 模式优先用宿主实报的 token；宿主不提供 usage 时退回字符估算。两者取大的那个去比，每次调用前查一次」。
+
+**v3 删字段会打破外部读取者。** 内部干净了，但有人用脚本读 v2 的证据包会直接读不到字段。补了 [docs/EVIDENCE_SCHEMA.md](docs/EVIDENCE_SCHEMA.md)：每个字段是什么、从哪来、什么时候是 `null`、v2 → v3 的完整迁移对照、兼容读法的最小写法。
+
+还是没保留 deprecated alias——留两套叫法，读的人永远分不清哪个是真的，而且不知道哪年会被删。文档比别名可靠。
+
+**一条得说清楚的限制**：这次验证覆盖了单元、端到端、CLI、Codex 发现、doctor、dry-run、打包内容，但**没有再跑真实 Codex 长任务**。所以「连续多小时、多项目并行、反复中断续跑」这种情况下稳不稳，现在没有样本。README 的限制一节里写明了，不装。
 
 ---
 

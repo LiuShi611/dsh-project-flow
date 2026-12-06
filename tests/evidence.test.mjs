@@ -355,7 +355,7 @@ test('预算那三个数也换成带来源的名字', async () => {
 
 test('预算那格写明是调用前熔断，不是绝对封顶', async () => {
   const b = (await buildEvidence(sample({ budget: BUDGET }))).cost_incurred.budget
-  assert.equal(b.enforcement, 'before_each_stage')
+  assert.equal(b.enforcement, 'before_each_attempt')
   assert.match(b.enforcement_note, /正在跑/u)
   assert.match(b.enforcement_note, /可能略超/u)
 })

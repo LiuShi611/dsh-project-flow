@@ -517,12 +517,15 @@ export async function buildEvidence(input) {
         /**
          * 这个上限管到哪儿、管不到哪儿。
          *
-         * 它是**调用前**熔断：每次起子会话之前查一次，超了就不起。所以正在
-         * 执行的那一轮收不回来，实际花掉的钱可能比上限多一点。写成
-         * 「绝对封顶」是不诚实的，写清楚反而更可信。
+         * 它是**每次调用前**熔断：pipeline 在 onAttempt 里查——也就是每起一次
+         * 子会话、每重试一次之前都会查，不是每个阶段只查一次。所以正在执行的
+         * 那一轮收不回来，实际花掉的钱可能比上限多一点。
+         *
+         * 字段名写 before_each_attempt 而不是 before_each_stage：后者会让人以为
+         * 一个阶段只查一次，而一阶里重试三次就是三次开销。
          */
-        enforcement: 'before_each_stage',
-        enforcement_note: '调用前熔断：超限后不再起新的子会话，但正在跑的那一轮会跑完，所以实际可能略超上限。',
+        enforcement: 'before_each_attempt',
+        enforcement_note: '每次调用前熔断：超限后不再起新的子会话（含阶内重试），但正在跑的那一轮会跑完，所以实际可能略超上限。',
       },
     },
 
