@@ -16,7 +16,8 @@
 import { execFile } from 'node:child_process'
 import { writeFile, readFile, readdir, stat, rename, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
+import { FLOW_DIR_NAME } from './shared/constants.mjs'
 import { stripBom } from './shared/util.mjs'
 
 export const EVIDENCE_FILE = 'Completion_Evidence.json'
@@ -160,6 +161,18 @@ const SKIP_DIRS = new Set([
   '__pycache__', 'dist', 'build', 'out', 'target', '.next',
 ])
 
+/** 两个路径是不是同一个目录。Windows 不分大小写，也容忍末尾斜杠和相对写法。 */
+function isSameDir(left, right) {
+  if (typeof left !== 'string' || typeof right !== 'string') return false
+  if (left.trim() === '' || right.trim() === '') return false
+  const norm = p => resolve(p).replace(/[\\/]+$/u, '').toLowerCase()
+  try {
+    return norm(left) === norm(right)
+  } catch {
+    return false
+  }
+}
+
 /**
  * 猜这个工作区该用哪条命令跑测试，以及该在哪个目录里跑。
  *
@@ -170,14 +183,42 @@ const SKIP_DIRS = new Set([
  * 先看工作区根目录，找不到就往下扫一层子目录——产物经常落在子目录里
  * （本机实测踩过：脚本和测试都在 csv2md/ 下，根目录干干净净，探测直接说没找到）。
  * 所以返回值多带一个 cwd，告诉调用方该在哪儿跑。
+ *
+ * @param options.flowRoot 当前工作流根目录。传了就在「往下扫一层」之前先判断
+ *   这一层是不是根本身：是的话子目录属于别的项目，扫了只会抓错人。
  */
-export async function detectTestCommand(cwd) {
+export async function detectTestCommand(cwd, options = {}) {
   if (typeof cwd !== 'string' || cwd.trim() === '') {
     return { command: '', why: '没有工作目录，猜不了', cwd: '' }
   }
 
   const direct = await detectIn(cwd)
   if (direct.command !== '') return { ...direct, cwd }
+
+  /**
+   * 这一层是工作流根目录时，不要往下扫。
+   *
+   * 2026-12-06 的现场：flow-bill-fix 在 D:\工作流 里跑，根目录没有测试，往下扫
+   * 一层扫到 csv2md/test_csv2md.py（十二天前另一个项目的），跑通 exit 0，于是
+   * 证据包里 requirement_met 被填成 true——那和本次任务毫无关系。一条「测试通过」
+   * 挂在错误的对象上，比没有这一栏更糟：它会让人以为需求被外部测试验过了。
+   *
+   * 判据只看两件事，都指向「这一层是容器，不是项目」：
+   *   1. 它就是配置里的 flowRoot（调用方传进来，最准）
+   *   2. 目录名就叫「工作流」（新建的根还没跑过项目，没有项目名可对）
+   *
+   * 故意不拿「底下有 .project-flow」当判据：任何一个跑过 flow 的项目目录底下
+   * 都有它，拿它当信号会把正常项目的产物目录也一起挡住。第一版就是这么写的，
+   * 结果 D:\flow-codex-test 被判成工作流根，它自己的子目录再也不被扫。
+   */
+  const isContainer = isSameDir(cwd, options.flowRoot) || basename(cwd) === FLOW_DIR_NAME
+  if (isContainer) {
+    return {
+      ...direct,
+      why: `${direct.why}（这里是工作流根目录，子目录属于别的项目，不往下扫）`,
+      cwd,
+    }
+  }
 
   let entries = []
   try {
@@ -506,14 +547,36 @@ export async function readEvidence(artifacts) {
   }
 }
 
-/** 一行摘要，塞进 project_run 的返回里。 */
+/**
+ * 一行摘要，塞进 project_run 的返回里。
+ *
+ * 测试行有三支，不是两支：`requirement_met` 为 false 有两种完全不同的来由——
+ * 「跑了没过」和「压根没跑」。以前两支写法把没配 testCommand 的情况也印成
+ * 「未通过」，同一条摘要里上半句写着 PASS、下半句写着未通过，自己打自己。
+ * 现在按 requirement_source.ran 先分流，没跑就如实说没跑并给出原因。
+ */
 export function evidenceSummary(evidence, path) {
   const cost = evidence.cost_incurred
   const retry = evidence.retry_count
+  const source = evidence.requirement_source ?? {}
+  const exitCode = source.exit_code ?? null
+
+  let testLine
+  if (source.ran !== true) {
+    const note = typeof source.note === 'string' ? source.note.trim() : ''
+    testLine = `· 测试 未跑（原因：${note === '' ? '没有配置 testCommand' : note}）`
+  } else if (evidence.requirement_met === true) {
+    testLine = `· 测试 通过（exit ${exitCode ?? 0}）`
+  } else {
+    testLine = `· 测试 未通过（exit ${exitCode ?? '未知'}）`
+  }
+
   return [
     `完成证据包：${path}`,
-    `· 测试 ${evidence.requirement_met ? '通过' : '未通过'}（exit ${evidence.requirement_source.exit_code ?? '未跑'}）`,
-    `· 消耗约 ${cost.total_tokens} token ≈ ¥${cost.estimated_cny}（估算）`,
+    testLine,
+    // 这个数是插件按字符估的，子会话拿不到 token 用量；必须写明白，
+    // 否则会和下面 codex 自己实报的用量并排出现、被当成同一份账单。
+    `· 消耗约 ${cost.total_tokens} token ≈ ¥${cost.estimated_cny}（插件侧按字符估算，不含子会话上下文，非实报账单）`,
     `· 重试 ${retry.total} 次（阶内 ${retry.stage_retries ?? 0}，返工 ${retry.reworks}，回滚 ${retry.rollbacks}）`,
     `· 改动 ${evidence.files_summary.count} 个文件 +${evidence.files_summary.added_lines}/-${evidence.files_summary.deleted_lines} 行`,
     `· 残留风险 ${evidence.remaining_risks.length} 条`,

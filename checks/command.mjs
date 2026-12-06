@@ -2,8 +2,8 @@
  * 判据执行器：白名单、命令解析、Windows 上的 .cmd 走法、超时、输出只留尾巴。
  */
 import { basename, join, isAbsolute, delimiter, dirname, relative, resolve } from 'node:path'
-import { tmpdir } from 'node:os'
-import { writeFileSync, rmSync, existsSync, realpathSync } from 'node:fs'
+import { tmpdir, homedir } from 'node:os'
+import { writeFileSync, rmSync, existsSync, realpathSync, readdirSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { CHECK_MISSING_BINARY_LIMIT, CODE_ESCAPE_FLAGS, DEFAULT_ALLOWED_COMMANDS, DEFAULT_CHECK_TAIL_CHARS, DEFAULT_CHECK_TIMEOUT_MS, GIT_DANGEROUS_CONFIG, PACKAGE_RUNNERS, STRICT_ONLY_FLAGS } from '../shared/constants.mjs'
 import { messageOf, tailOf } from '../shared/util.mjs'
@@ -279,6 +279,35 @@ export function resolveWindowsCommand(file, args) {
   }
 }
 
+/**
+ * DSH 自己带的那套运行时解释器目录（node 就在里面）。
+ *
+ * 本机踩过的真实坑：GUI 在 node 出现在用户 PATH 之前就启动了，子进程拿到的
+ * PATH 快照里没有 node。判据写的是 `node xxx.test.mjs`，解析时按名字找不到，
+ * 于是 spawn 直接 ENOENT、记成 exit 127——判据明明能跑，结论却是环境错。
+ * 装过 DSH 就有一份 node，退到它比把「能跑」说成「跑不起来」更接近事实。
+ */
+function dshRuntimeBinDirs() {
+  const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  const root = join(home, 'dsh-runtimes')
+  const dirs = []
+  let names = []
+  try {
+    names = readdirSync(root)
+  } catch {
+    return dirs
+  }
+  for (const name of names) {
+    const bin = join(root, name, 'dependencies', 'node', 'bin')
+    try {
+      if (existsSync(bin)) dirs.push(bin)
+    } catch {
+      // 这个目录不可访问，跳过
+    }
+  }
+  return dirs
+}
+
 export function whichSync(name) {
   if (typeof name !== 'string' || name === '') return undefined
   if (isAbsolute(name)) return existsSync(name) ? name : undefined
@@ -288,7 +317,13 @@ export function whichSync(name) {
   const hasExt = exts.some(ext => name.toLowerCase().endsWith(ext.toLowerCase()))
   const candidates = hasExt ? [name] : exts.map(ext => `${name}${ext.toLowerCase()}`)
 
-  const dirs = [process.cwd(), ...(process.env.PATH ?? '').split(';').filter(d => d !== '')]
+  // 顺序有讲究：cwd 和 PATH 优先，DSH 自带解释器只作兜底，
+  // 免得哪天用户自己装了 node 却被抢走。
+  const dirs = [
+    process.cwd(),
+    ...(process.env.PATH ?? '').split(';').filter(d => d !== ''),
+    ...dshRuntimeBinDirs(),
+  ]
   for (const dir of dirs) {
     for (const candidate of candidates) {
       const full = join(dir, candidate)

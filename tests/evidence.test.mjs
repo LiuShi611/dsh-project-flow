@@ -3,8 +3,8 @@ import { pathToFileURL } from 'node:url'
 import { sibling } from './paths.mjs'
 import assert from 'node:assert/strict'
 import { mkdir, writeFile, rm, readFile } from 'node:fs/promises'
-import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 const {
   runTestCommand,
   detectTestCommand,
@@ -18,8 +18,10 @@ const {
   EVIDENCE_FILE,
 } = await import(pathToFileURL(sibling('evidence.mjs')).href + `?t=${Date.now()}`)
 
-const here = dirname(fileURLToPath(import.meta.url))
-const sandbox = join(here, '_ev_sandbox')
+// 临时产物放系统临时目录，不放 tests/ 里。tests/ 随包发布，跑一次测试就在
+// 包里留一个 _ev_sandbox——after 会删，但测试中途崩了就会留下，用户解压后
+// 看到一堆不属于他的目录。这和 _trial 那次是同一个毛病。
+const sandbox = join(tmpdir(), 'pf-ev-sandbox')
 
 before(async () => {
   await rm(sandbox, { recursive: true, force: true })
@@ -372,6 +374,47 @@ test('猜测试命令：不往 node_modules 这类目录里钻', async () => {
   assert.equal(r.command, '')
 })
 
+test('猜测试命令：工作流根目录不往下扫，免得把别的项目的测试算到自己头上', async () => {
+  // 2026-12-06 现场：flow-bill-fix 在 D:\工作流 里跑，根目录没有测试，往下扫
+  // 一层扫到 csv2md/test_csv2md.py（十二天前另一个项目的），跑通 exit 0，
+  // 证据包里 requirement_met 就被填成 true。一条「测试通过」挂在错误的对象上，
+  // 比没有更糟——它让人以为需求被外部测试验过了。
+  const root = join(sandbox, 'probe-flowroot')
+  const neighbour = join(root, 'csv2md')
+  await mkdir(join(root, '.project-flow', 'someproject'), { recursive: true })
+  await mkdir(neighbour, { recursive: true })
+  await writeFile(join(neighbour, 'test_csv2md.py'), 'def test_x():\n    pass\n')
+  const r = await detectTestCommand(root, { flowRoot: root })
+  assert.equal(r.command, '', '工作流根目录往下扫，抓到了邻居项目的测试')
+  assert.equal(r.cwd, root, '不该把 cwd 指到邻居项目目录')
+  assert.match(r.why, /工作流根目录/u)
+})
+
+test('猜测试命令：有 .project-flow 的普通项目目录仍然往下扫', async () => {
+  // 第一版拿「底下有 .project-flow」当容器信号，把 D:\flow-codex-test 也判成了
+  // 工作流根——可它是自己的项目目录，产物就在它的子目录里。信号不对，靠 flowRoot。
+  const dir = join(sandbox, 'probe-own-output')
+  const sub = join(dir, 'output')
+  await mkdir(join(dir, '.project-flow', 'p1'), { recursive: true })
+  await mkdir(sub, { recursive: true })
+  await writeFile(join(sub, 'test_own.py'), 'def test_o():\n    pass\n')
+  const r = await detectTestCommand(dir, { flowRoot: join(sandbox, 'somewhere-else') })
+  assert.match(r.command, /-m unittest discover/u, '自己的产物目录被当成邻居挡住了')
+  assert.equal(r.cwd, sub)
+})
+
+test('猜测试命令：目录名就叫「工作流」也不往下扫', async () => {
+  // 新建的工作流根还没跑过项目，没有 .project-flow，但名字就是工作流。
+  const outer = join(sandbox, 'probe-named')
+  const root = join(outer, '工作流')
+  const neighbour = join(root, 'another')
+  await mkdir(neighbour, { recursive: true })
+  await writeFile(join(neighbour, 'test_other.py'), 'def test_o():\n    pass\n')
+  const r = await detectTestCommand(root)
+  assert.equal(r.command, '')
+  assert.match(r.why, /工作流根目录/u)
+})
+
 test('猜出来的命令找不到可执行文件时，理由里要点明是环境问题', async () => {
   const dir = join(sandbox, 'probe-noexec')
   await mkdir(dir, { recursive: true })
@@ -402,7 +445,62 @@ test('摘要一行一件事，便于塞进返回值', async () => {
   const ev = await buildEvidence(sample())
   const line = evidenceSummary(ev, '/tmp/x.json')
   assert.match(line, /测试 通过/u)
+  assert.match(line, /测试 通过（exit 0）/u)
   assert.match(line, /约 300000 token/u)
   assert.match(line, /重试 3 次/u)
   assert.match(line, /残留风险 2 条/u)
+})
+
+// ── 摘要的两处口径 ─────────────────────────────────
+//
+// 两件事各自锁住：
+//   1. 「没跑」不能说成「未通过」——没配 testCommand 时 requirement_met 是 false，
+//      但同一条摘要里的质检结论还是 PASS，两支写法会让它自相矛盾。
+//   2. 消耗是插件按字符估的，必须写明，别和 codex 实报用量混成一份账单。
+
+test('摘要：没配 testCommand 时写「未跑」并给出原因，不写「未通过」', async () => {
+  const ev = await buildEvidence(sample({
+    test: {
+      command: '', ran: false, ok: false, exitCode: null, durationMs: 0, reason: '没有配置 testCommand',
+    },
+  }))
+  // 证据包本身的语义不变：没跑就是没达成要求，质检可以照样 PASS
+  assert.equal(ev.requirement_met, false)
+  assert.equal(ev.requirement_source.ran, false)
+  assert.equal(ev.context.quality_verdict, 'PASS')
+
+  const line = evidenceSummary(ev, '/tmp/x.json')
+  assert.match(line, /测试 未跑/u)
+  assert.match(line, /没有配置 testCommand/u)
+  // 关键：不能把「没跑」说成「未通过」，否则和 PASS 结论当场打架
+  assert.doesNotMatch(line, /测试 未通过/u)
+})
+
+test('摘要：真实失败仍写「未通过」并带真实 exit 码，不被未跑分支吞掉', async () => {
+  const ev = await buildEvidence(sample({
+    test: { command: 'pnpm test', ran: true, ok: false, exitCode: 1, durationMs: 900, reason: 'exit code 1' },
+  }))
+  const line = evidenceSummary(ev, '/tmp/x.json')
+  assert.match(line, /测试 未通过/u)
+  assert.match(line, /测试 未通过（exit 1）/u)
+  assert.doesNotMatch(line, /测试 未跑/u)
+})
+
+test('摘要：没有 note 时兜底写「没有配置 testCommand」', async () => {
+  const ev = await buildEvidence(sample({
+    test: { command: '', ran: false, ok: false, exitCode: null, durationMs: 0 },
+  }))
+  const line = evidenceSummary(ev, '/tmp/x.json')
+  assert.match(line, /测试 未跑（原因：没有配置 testCommand）/u)
+})
+
+test('摘要：消耗行标明是插件侧按字符估算，不含子会话上下文', async () => {
+  const ev = await buildEvidence(sample())
+  const line = evidenceSummary(ev, '/tmp/x.json')
+  assert.match(line, /插件侧按字符估算/u)
+  assert.match(line, /不含子会话上下文/u)
+  // 数值来源不变，还是 cost_incurred 那两个数
+  assert.equal(ev.cost_incurred.total_tokens, 300_000)
+  assert.equal(ev.cost_incurred.method, 'estimated_from_characters')
+  assert.match(line, new RegExp(`¥${ev.cost_incurred.estimated_cny}`, 'u'))
 })

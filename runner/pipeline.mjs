@@ -204,7 +204,9 @@ export function createPipeline(ctx) {
         // testCommand 默认 auto：先猜一条能跑的，猜不到才算没跑。
         // 猜出来的命令要连同依据一起记进日志，否则事后看不懂这条命令哪来的。
         const chosen = settings.testCommand === '' || settings.testCommand === 'auto'
-          ? await detectTestCommand(cwd)
+          // 把 flowRoot 一起带过去：探测要靠它认出「这一层是工作流根，不是项目」，
+          // 否则会往下扫一层抓到邻居项目的测试，把 requirement_met 填成 true。
+          ? await detectTestCommand(cwd, { flowRoot: settings.flowRoot })
           : { command: settings.testCommand, why: '配置里写的' }
         const test = await runTestCommand(
           chosen.command,
