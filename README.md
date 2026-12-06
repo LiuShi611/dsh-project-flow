@@ -62,17 +62,31 @@ dsh plugin --profile <你的 profile> add dsh-project-flow
 PASS｜停在第 4 阶
   要求：2/2 条过
   判据：2/2 条过（未过 0，判不了 0）
+  外部测试：退出码 0｜npm test
   改动文件：3 个
   返工：1 次
   证据：<工作目录>/.project-flow/某项目/Completion_Evidence.json
   回滚：可用，4 张快照
 ```
 
-- **七行账单** —— 终端最后那一段。要求数和判据数分开算：一条要求挂几条 check 时，全过才算这条过；没写 check 的算判不了，不算过。
-- **`Completion_Evidence.json`** —— 机器可读的那份，五个字段各有来源：`requirement_met` 来自外部测试的退出码，`cost_incurred` 是插件按字符估的（会标明不含子会话上下文），`retry_count` 拆成阶内重试 / 返工 / 回滚，`files_modified` 来自快照 diff，`remaining_risks` 来自 QA 报告。
+- **八行账单** —— 终端最后那一段。要求数和判据数分开算：一条要求挂几条 check 时，全过才算这条过；没写 check 的算判不了，不算过。「外部测试」那行是 0.13.7 新加的，因为验收改成三态之后，光看 PASS/FAIL 已经看不出测试到底跑没跑。
+- **`Completion_Evidence.json`** —— 机器可读的那份，五个字段各有来源：`requirement_met` 来自外部测试的退出码，`cost_incurred` 是插件按字符估的（会标明不含子会话上下文），`retry_count` 拆成阶内重试 / 返工 / 回滚，`files_modified` 来自快照 diff，`remaining_risks` 来自 QA 报告。另有 `execution` 段记下宿主、宿主版本、模型、沙箱，以及宿主自己报的真实 token 用量（Codex 每个 turn 结束都会报；DSH 子会话不返回用量，那一格是 `null`，不是 0）。
 - **`Next_Step.md`** —— 只在没跑通时出现，写清停在哪、为什么停、能不能接着跑、下一步干什么。
 
-**账单和证据包对不上时，以证据包为准。** 它是逐字段写下来的，账单只是它的摘要——摘要出过错（没跑测试被印成「未通过」、零改动却打 PASS），证据包那侧一直是对的。
+**验收是三态，不合并成一个 PASS：**
+
+| 结论 | 什么意思 | CLI 退出码 |
+|---|---|---|
+| `passed` | 质检过了，外部测试真跑过且退出码 0 | 0 |
+| `passed_unverified` | 质检和判据都过了，但没有可跑的外部测试 | 0 |
+| `test_failed` | 质检说做完了，但项目自己的测试退出码非 0 | 1 |
+| `blocked` | 有要求没写 check，判不了，停机等补判据 | 1 |
+
+以前只有「PASS / 不是 PASS」两档，于是「质检过了、测试退出码 3」也会打一个 PASS，报告上同时印着「PASS」和「测试未通过」——一个卖「完成证据」的工具自己出这种矛盾结论，是产品问题不是排版问题。现在测试挂了一定叫 `test_failed`，绝不会被印成通过。
+
+**没有一条 check 的项目不再默认放过。** 原来 `criteriaInPlay()` 在断言为空时返回 false，整段门控不生效，退化成「模型说 PASS 就 PASS」。现在默认就是门控：没有可执行判据 = 全部 unverified = 不判 PASS，停机并告诉你该在哪几条上补 check。纯文档、纯汇报这类确实写不出命令的活，用 `allowUnverified: true`（配置）或 `flow run --allow-unverified` 明示放行——那是例外，不是默认。
+
+**账单和证据包对不上时，以证据包为准。** 它是逐字段写下来的，账单只是它的摘要。
 
 ## 环境要求
 
@@ -270,6 +284,7 @@ phases:
 | `checkTimeoutMs` | `120000` | 单条判据超时 |
 | `testCommand` | `auto` | 证据包里那条外部测试命令 |
 | `testTimeoutMs` | `600000` | 测试命令超时 |
+| `allowUnverified` | `false` | 没有一条 check 时按模型判断算过。默认关，纯文档类项目才打开 |
 | `cnyRate` | `7` | 汇率，可填小数 |
 
 注意：包里的 `cordis.patch.yml` 只放「换台机器也成立」的默认值，模型名和路径一律留空。你自己的设置写进 `~/.dsh/project-flow.json`（优先级更高），或者用 `/flow-set`——别改包里那份，升级会覆盖。
@@ -290,7 +305,7 @@ phases:
 
 ```sh
 npm i        # 装 peer 依赖 @deepseek-ai/schemastery（公共 registry 有，约 1 MB）
-npm test     # 42 套，一条命令跑完
+npm test     # 43 套，一条命令跑完
 ```
 
 `npm i` 不能省。`index.js` 要从仓库里 import schemastery，缺它会有二十几套报 `ERR_MODULE_NOT_FOUND`——那个报错长得像代码坏了，实际只是没装。`tests/run-all.mjs` 开头会先按 Node 的解析规则试着解析一次，缺就直接告诉你下一步，不用等二十套各报一遍。
@@ -305,7 +320,7 @@ npm test     # 42 套，一条命令跑完
 PF_LIVE_DIR=D:\path\to\installed\dsh-project-flow node tests/run-all.mjs
 ```
 
-**42 套只有一个来源。** 早先包内一份、开发仓库根又一份（多几套验补丁链一致性的），那套补丁脚手架已经删了，现在只有 `tests/run-all.mjs` 这个入口——包里和仓库里跑出来的是同一份。
+**43 套只有一个来源。** 早先包内一份、开发仓库根又一份（多几套验补丁链一致性的），那套补丁脚手架已经删了，现在只有 `tests/run-all.mjs` 这个入口——包里和仓库里跑出来的是同一份。
 
 ## 改代码时怎么验
 

@@ -171,6 +171,10 @@ const running = runTool.execute({
   project: 'stop-demo',
   intent: '把 src.txt 改一下',
   requirements: ['改成 hello world'],
+  // 续跑之后要一路跑到第 4 阶，所以得有真判据：
+  // 没有 check 的项目现在默认不判 PASS（会停在 qa-unverified），
+  // 那会让这套「停了再续」的测试卡在与它无关的地方。
+  checks: [{ req: 1, check: 'git --version', checkExit: 0 }],
   intentConfidence: 96,
   questionsAsked: 2,
   blindspots: {

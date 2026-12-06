@@ -40,6 +40,7 @@ import { configure, settingsOf } from '../config/settings.mjs'
 import { createPipeline } from '../runner/pipeline.mjs'
 import { createCodexCtx, findCodexBinary } from '../host/codex.mjs'
 import { Watchdog } from '../watchdog.mjs'
+import { exitCodeOf, report } from './receipt.mjs'
 import { stateDir, stripBom } from '../shared/util.mjs'
 
 const SANDBOX_MODES = ['read-only', 'workspace-write', 'danger-full-access']
@@ -77,10 +78,12 @@ run 的选项
                      默认 workspace-write（能写工作区，碰不到外面）
   --mode <模式>      safe（默认，四阶）或 quick（跳过规划和质检子会话）
   --max-rework <n>   最多返工几次，默认 2
+  --allow-unverified 一条 check 都没有时，允许按质检的判断算过
+                     默认不许：没有可执行判据就不判 PASS，停机等补判据
   --dry-run          只检查环境，不起子会话、不花钱
   -h, --help         看这个
 
-退出码：0 = 验收通过，1 = 没过或出错，2 = 用法错误
+退出码：0 = 验收通过（含「过但没跑外部测试」），1 = 没过或出错，2 = 用法错误
 `
   process.stdout.write(text)
   process.exit(code)
@@ -95,7 +98,7 @@ function parseArgs(argv) {
       continue
     }
     const key = token.slice(2)
-    if (key === 'dry-run' || key === 'help' || key === 'force') {
+    if (key === 'dry-run' || key === 'help' || key === 'force' || key === 'allow-unverified') {
       out[key] = true
       continue
     }
@@ -191,60 +194,6 @@ function rollbackOf(cwd, project) {
   return { ok: true, detail: `可用，${count} 张快照` }
 }
 
-// ── 报告 ──────────────────────────────────────────────────
-
-/** 三阶就停 vs 四阶判完才停，下一步完全不同，报告里要分开说。 */
-function nextStepOf(outcome) {
-  if (outcome === 'passed') return '可以收工了。不满意的地方改要求重跑，别手改产物。'
-  if (outcome === 'stopped') return '停在这儿是因为再跑也不会变好：要么自己动手，要么把要求放宽再跑。'
-  return '看上面那几条断言，先改代码再跑一次；「继续」只重跑没过的部分。'
-}
-
-/**
- * 把 pipeline 返回的东西压成给人看的一段。
- *
- * 用户最后想知道的就七件事：过没过、要求几条过了、判据几条过了、改了几个
- * 文件、返工几次、证据在哪、能不能回滚。别把这些埋在日志里让他自己找。
- */
-function report(result, extras = {}) {
-  const lines = []
-  const outcome = String(result.outcome ?? '?')
-  const badge = outcome === 'passed' ? 'PASS' : outcome.toUpperCase()
-  lines.push('')
-  lines.push(`${badge}｜停在第 ${result.stage ?? '?'} 阶`)
-
-  const assertions = result.assertions ?? {}
-  const req = assertions.requirements ?? {}
-  const checks = assertions.checks ?? {}
-  const dash = '还没验'
-  lines.push(`  要求：${req.passed ?? dash}${req.total === undefined ? '' : `/${req.total}`} 条过`)
-  lines.push(`  判据：${checks.passed ?? dash}${checks.total === undefined ? '' : `/${checks.total}`} 条过`
-    + (checks.failed === undefined ? '' : `（未过 ${checks.failed}，判不了 ${checks.unverified ?? 0}）`))
-  lines.push(`  改动文件：${extras.files === undefined ? '数不出来（工作目录不是 git 仓库）' : `${extras.files} 个`}`)
-  lines.push(`  返工：${result.rework ?? 0} 次`)
-  lines.push(`  证据：${result.evidence === '' || result.evidence === undefined ? '（这一轮没生成）' : result.evidence}`)
-  lines.push(`  回滚：${extras.rollback?.detail ?? '不知道'}`)
-
-  if (typeof result.verdict === 'string' && result.verdict !== '') {
-    lines.push('')
-    lines.push(`判词：${result.verdict}`)
-  }
-  // 这些是质检给出的观察，不是「没闭环的问题」——只有返工那轮才算闭环与否。
-  // 一次就过的时候把它们叫成「没闭环」，读起来像这活还有毛病没修。
-  if (Array.isArray(result.issues) && result.issues.length > 0) {
-    lines.push('')
-    lines.push(outcome === 'passed' ? '质检记下的几点：' : '还没解决的几条：')
-    for (const issue of result.issues.slice(0, 10)) lines.push(`  - ${issue}`)
-  }
-  if (typeof result.note === 'string' && result.note.trim() !== '') {
-    lines.push('')
-    lines.push(result.note.trim())
-  }
-  lines.push('')
-  lines.push(`下一步：${nextStepOf(outcome)}`)
-  return lines.join('\n')
-}
-
 /**
  * 出错了给人话说一句。
  *
@@ -260,7 +209,7 @@ function classifyError(error) {
     return { kind: '权限不足', next: '换个能写的目录，或者把 --sandbox 调成 danger-full-access。' }
   }
   if (/ERR_MODULE_NOT_FOUND/iu.test(text)) {
-    return { kind: '依赖没装', next: '在包目录里跑一次 npm i（@deepseek-ai/schemastery 是 peer 依赖）。' }
+    return { kind: '依赖没装', next: '包里缺文件：重新下载一份 release 包，或 npm i dsh-project-flow 覆盖安装。' }
   }
   if (/不是合法 JSON|Unexpected token/iu.test(text)) {
     return { kind: '任务书读不了', next: 'flow init --force 重新生成一份，别用会加 BOM 的编辑器另存。' }
@@ -294,12 +243,18 @@ function codexVersionOf(bin) {
 }
 
 async function dependencyOk() {
+  // 查的是「引擎自己能不能起来」，不是「DSH 的 schema 库在不在」。
+  //
+  // 以前这里 import('@deepseek-ai/schemastery')：引擎只要被 constants.mjs
+  // 带着走，就非得装那个包才能跑，哪怕 codex 这条路一个字段都用不到它。
+  // schema 拆到 config/schema.mjs 之后，import 一次 pipeline 就等于把整条
+  // 依赖链验过了——这才是真的「能不能跑」。
   try {
-    await import('@deepseek-ai/schemastery')
-    return { ok: true, detail: '能加载 @deepseek-ai/schemastery' }
+    await import('../runner/pipeline.mjs')
+    return { ok: true, detail: '引擎能加载（不需要 DSH 的 schema 库）' }
   } catch (error) {
     if (error?.code === 'ERR_MODULE_NOT_FOUND') {
-      return { ok: false, detail: '没装（peer 依赖，跑一行 npm i 就好）' }
+      return { ok: false, detail: `缺文件：${String(error?.message ?? error).slice(0, 200)}` }
     }
     return { ok: false, detail: String(error?.message ?? error) }
   }
@@ -498,6 +453,10 @@ async function cmdRun(args) {
     snapshotEnabled: true,
   })
   const settings = settingsOf()
+  // 命令行开关压过配置文件。settingsOf() 会把文件里的值盖在 base 上，
+  // 于是 `--allow-unverified` 在「文件里写了 false」时就悄悄失效了——
+  // 一个只对这一次生效的开关，被一份持久配置压掉，说不通。
+  if (args['allow-unverified'] === true) settings.allowUnverified = true
 
   const watchdog = new Watchdog({
     cwd,
@@ -575,7 +534,8 @@ async function cmdRun(args) {
     process.stdout.write(`插件估算花费：¥${result.cost.spentCny}（按字符估，仅供参考）\n`)
   }
   process.stdout.write(`\n产物：${stateDir(cwd, project)}\n`)
-  process.exit(result?.outcome === 'passed' ? 0 : 1)
+  // 三态验收：只有「测试跑过且挂」算失败（见 receipt.mjs 的 exitCodeOf）。
+  process.exit(exitCodeOf(result))
 }
 
 async function main() {

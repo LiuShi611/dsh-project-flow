@@ -126,6 +126,13 @@ async function runOnce({ maxRework, qaFor, buildFixes = [] }) {
     project: 'issue-demo',
     intent: '把 src/a.ts 改对，并且这件事要能被逐条核',
     requirements: ['处理空数组', '保留类型', '不引入依赖'],
+    // 三条要求各配一条真判据。这一套验的是问题闭环（台账、编号、收敛），
+    // 不是「没有 check 会怎样」——没有 check 的默认行为由 e2e.mjs 场景 7 单独验。
+    checks: [
+      { req: 1, check: 'git --version', checkExit: 0 },
+      { req: 2, check: 'git --version', checkExit: 0 },
+      { req: 3, check: 'git --version', checkExit: 0 },
+    ],
     maxRework,
     intentConfidence: 96,
     questionsAsked: 2,

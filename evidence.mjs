@@ -21,7 +21,9 @@ import { FLOW_DIR_NAME } from './shared/constants.mjs'
 import { stripBom } from './shared/util.mjs'
 
 export const EVIDENCE_FILE = 'Completion_Evidence.json'
-export const EVIDENCE_SCHEMA_VERSION = 1
+// v2：加了 execution 段（宿主 / 版本 / 模型 / 沙箱 / 真实用量）。
+// 只加字段不改旧字段，读 v1 的代码拿到 v2 也只会多看到一格。
+export const EVIDENCE_SCHEMA_VERSION = 2
 
 /** 默认汇率。真要参赛就按当天牌价配，别用默认值。 */
 const DEFAULT_CNY_RATE = 7.2
@@ -426,7 +428,7 @@ export async function buildEvidence(input) {
   const {
     project, artifacts, startedAt,
     intent, requirements,
-    test, cost, counters, files, qa, assumptions,
+    test, cost, counters, files, qa, assumptions, execution,
   } = input
 
   const risks = [...new Set([
@@ -502,6 +504,49 @@ export async function buildEvidence(input) {
       quality_reasons: Array.isArray(qa?.reasons) ? qa.reasons : [],
       started_at: startedAt ?? null,
     },
+
+    /**
+     * 这一轮是在什么环境里跑出来的。
+     *
+     * 之前这份证据包只写 project 和时间戳，别人拿到它无法回答最基本的三件事：
+     * 哪个宿主、哪个版本、真实花了多少。既然对外说的是「机器可审计」，
+     * 这几格就不能空着。
+     *
+     * usage 只在宿主真的报了用量时才有数（codex 每个 turn 结束都报真账）；
+     * DSH 的子会话不返回 token，那边是 null。null 和 0 是两个意思，别混。
+     */
+    execution: {
+      host: typeof execution?.host === 'string' ? execution.host : '',
+      host_version: typeof execution?.host_version === 'string' ? execution.host_version : '',
+      model: typeof execution?.model === 'string' ? execution.model : '',
+      sandbox: typeof execution?.sandbox === 'string' ? execution.sandbox : '',
+      mode: typeof execution?.mode === 'string' ? execution.mode : 'safe',
+      usage: normalizeUsage(execution?.usage),
+    },
+  }
+}
+
+/**
+ * 宿主报的原始用量统一成证据包里的形状。
+ *
+ * 拿不到一律 null：写 0 会被读成「跑了但一个 token 没花」，那比空着更误导。
+ * source 如实标出来源，让人知道这个数是谁说的。
+ */
+function normalizeUsage(raw) {
+  if (raw === null || raw === undefined || typeof raw !== 'object') return null
+  const num = value => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
+  const input = num(raw.input ?? raw.input_tokens)
+  const output = num(raw.output ?? raw.output_tokens)
+  const cached = num(raw.cached ?? raw.cached_input_tokens)
+  const turns = num(raw.turns)
+  // 一个字都没报过就是没数据，不是 0 消耗。
+  if (input === 0 && output === 0 && cached === 0 && turns === 0) return null
+  return {
+    input_tokens: input,
+    output_tokens: output,
+    cached_tokens: cached,
+    turns,
+    source: 'codex.turn.completed',
   }
 }
 

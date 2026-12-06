@@ -261,15 +261,42 @@ export function createPipeline(ctx) {
             acceptableRisks: fromFile.length > 0 ? fromFile : acceptableRisks,
           },
           assumptions: confirmation?.assumptions ?? [],
+          // 这一轮是在什么环境里跑出来的。只写 project 和 timestamp 不够——
+          // 别人拿到证据包要能复现，就得知道宿主、版本、模型、沙箱。
+          execution: {
+            // 有 host 就用它（Codex 那条路会带 name/version/model/sandbox）；
+            // 没有就是 DSH —— DSH 的子会话不暴露宿主信息，但「不是 codex」这件事
+            // 本身是确定的，写 'dsh' 比留空更有用。
+            host: ctx?.host?.name ?? 'dsh',
+            host_version: ctx?.host?.version ?? '',
+            model: ctx?.host?.model ?? '',
+            sandbox: ctx?.host?.sandbox ?? '',
+            mode: settings.deliveryMode ?? 'safe',
+            // 真实 token：codex 每个 turn 结束都会报真账（turn.completed.usage）。
+            // DSH 的子会话不返回用量，那边就是 null——如实留空，不拿估算值冒充。
+            usage: typeof ctx?.usage === 'function' ? ctx.usage() : null,
+          },
         })
 
         const path = await writeEvidence(artifacts, built)
         await logLine(cwd, project, `完成证据包：${path}`)
-        return { path, digest: evidenceSummary(built, path) }
+        // 三态验收的判据就在这里：质检说 PASS 只代表「按需求做了」，
+        // 能不能跑由外部测试的退出码说话。三种情况分开记，绝不合并成 passed。
+        const verification = test?.ran === true
+          ? (test.exitCode === 0 ? 'verified' : 'test_failed')
+          : 'unverified'
+        await logLine(cwd, project, `验收：${verification}（外部测试 ${test?.ran === true ? `退出码 ${test.exitCode}` : '没跑起来'}）`)
+        return { path, digest: evidenceSummary(built, path), verification, test }
       } catch (error) {
         // 证据包生成失败不该把已经通过的验收打回去，但必须在日志里留痕
         await logLine(cwd, project, `证据包生成失败：${messageOf(error)}`)
-        return { path: '', digest: `证据包生成失败：${messageOf(error)}` }
+        return {
+          path: '',
+          digest: `证据包生成失败：${messageOf(error)}`,
+          // 证据都没有，就没法声称验过。
+          verification: 'unverified',
+          test: undefined,
+        }
       }
     }
 
@@ -962,7 +989,10 @@ export function createPipeline(ctx) {
         timeoutMs: settings.checkTimeoutMs,
         tailChars: settings.checkStdoutTailChars,
       })
-      const gate = gateAssertions(assertions)
+      // 第二个参数必须传：不传的话 gateAssertions 只能拿「有 check 的那几条」
+      // 当总数，uncovered 永远是空集——于是「4 条要求只写了 2 条 check」这种
+      // 最该被拦的情况，反而算全过。这个漏一直没人发现，是因为两边都自洽。
+      const gate = gateAssertions(assertions, Array.isArray(requirements) ? requirements.length : 0)
       // 一条要求可能挂好几条 check，全过才算这条过；判不了的（unverified）
       // 和根本没有 check 的（uncovered）都不算过。给外部入口一个能直接印
       // 「要求 3/3」的数字，别让它拿 check 数冒充要求数。
@@ -1129,10 +1159,16 @@ export function createPipeline(ctx) {
           ? `质检既没 JSON 也没判词，正文 ${text.length} 字：${text.slice(0, 200).replace(/\s+/gu, ' ')}`
           : `质检没按 JSON 回，从正文里认出结论 ${rawVerdict}（正文 ${text.length} 字）`)
       }
-      // 命令的结论压过模型的结论。只在「这一项目真写了判据」时生效：
-      // 一条 check 都没有的项目（老的、纯文档的）照老路走，否则升级之后
-      // 每个项目都会被判死，那不是加判据，那是把流程关了。
-      const gateActive = criteriaInPlay(assertions)
+      // 命令的结论压过模型的结论。
+      //
+      // 默认就是门控（gateActive 为 true）：一条 check 都没有的时候，
+      // gate.verdict 是 UNVERIFIED，走下面那条「停机等补判据」。
+      //
+      // 以前这里是 `criteriaInPlay(assertions)`——没有 check 的项目
+      // gateActive 为 false，于是整段门控直接不生效，退化成「模型说 PASS 就
+      // PASS」。那跟 README 写的「退出码决定结论」是两套说法。真要放过这种
+      // 项目，得明示：allowUnverified（配置）或 flow run --allow-unverified。
+      const gateActive = criteriaInPlay(assertions) || settings.allowUnverified !== true
       let passed = rawVerdict === 'PASS'
       verdict = rawVerdict === '' ? '质检没给出 PASS/FAIL' : rawVerdict
       if (gateActive && gate.verdict === 'FAIL') {
@@ -1303,9 +1339,6 @@ export function createPipeline(ctx) {
       }
 
       if (passed) {
-        await writeState(cwd, project, { stage: 4, status: 'passed', rework, verdict, openIssues: 0, openCritical: 0 })
-        await logLine(cwd, project, `质检通过（返工 ${rework} 次，问题全部闭环）`)
-
         // 验收的最后一步：跑外部测试拿 exit code，再把整轮的事实写成 JSON。
         // 质检说 PASS 只代表「按需求做的」，测试才是「能不能跑」——两件事分开记。
         // 落盘失败多半是瞬时问题（临时文件被占、git 还没写完索引），重试一次再认。
@@ -1320,8 +1353,39 @@ export function createPipeline(ctx) {
           if (evidence.path !== '') break
           if (attempt === 0) await logLine(cwd, project, '证据包没落盘，重试一次')
         }
+
+        // ── 三态验收 ──────────────────────────────────────────────
+        //
+        // 以前这里无条件 `outcome: 'passed'`。于是「质检过了、但项目自己的测试
+        // 退出码 3」也会打 PASS，报告上同时印着「PASS」和「测试 未通过」——
+        // 一个以「完成证据」和「交付控制」当卖点的工具，自己出这种自相矛盾的
+        // 结论，是产品可信度问题，不是排版问题。
+        //
+        // 现在三种状态分开，一个都不许合并：
+        //   verified        质检过 + 外部测试跑过且退出码 0
+        //   test_failed     质检过 + 外部测试跑过但退出码非 0
+        //   unverified      质检过 + 压根没有可执行测试
+        //
+        // 注意 state.json 里仍然写 status: 'passed'：那是「流水走到第 4 阶并过完」
+        // 的段位标记，续跑和幂等判断都读它，不能因为验收强度不同就改这个值。
+        // 三态单独记在 verification 字段上。
+        const verification = evidence?.verification ?? 'unverified'
+        const outcome = verification === 'test_failed'
+          ? 'test_failed'
+          : verification === 'unverified' ? 'passed_unverified' : 'passed'
+        await writeState(cwd, project, {
+          stage: 4,
+          status: 'passed',
+          verification,
+          rework,
+          verdict,
+          openIssues: 0,
+          openCritical: 0,
+        })
+        await logLine(cwd, project, `质检通过（返工 ${rework} 次，问题全部闭环）｜验收 ${verification}`)
         return craft({
-          outcome: 'passed',
+          outcome,
+          verification,
           stage: 4,
           rework,
           plan: planText,
@@ -1330,6 +1394,14 @@ export function createPipeline(ctx) {
           issues,
           evidence: evidence?.path ?? '',
           evidenceDigest: evidence?.digest ?? '',
+          test: evidence?.test === undefined
+            ? undefined
+            : {
+              command: evidence.test.command ?? '',
+              ran: evidence.test.ran === true,
+              exitCode: evidence.test.exitCode ?? null,
+              reason: evidence.test.reason ?? '',
+            },
           note: rework === 0
             ? `一次质检通过。产物在 ${artifacts}。\n${evidence?.digest ?? ''}`
             : `返工 ${rework} 次后通过。\n${evidence?.digest ?? ''}`

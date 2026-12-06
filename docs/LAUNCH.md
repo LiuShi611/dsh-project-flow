@@ -15,7 +15,7 @@ url: https://github.com/LiuShi611/dsh-project-flow
 name: LiuShi611/dsh-project-flow
 category: workflow
 description:
-  en: "Five-stage workflow that turns one long task into intent, plan, build, self-check and a report against the original requirements, with the middle three stages in isolated child agents; every stage retries on its own and carries a deadline, an interrupted run resumes from the artifacts on disk, and each build attempt gets a snapshot before and after so a bad result can be rolled back wholesale or per file."
+  en: "Four-stage workflow that turns one long task into intent, plan, build and a self-check against the original requirements, with the last three stages in isolated child agents; every stage retries on its own and carries a deadline, an interrupted run resumes from the artifacts on disk, each build attempt gets a snapshot before and after so a bad result can be rolled back wholesale or per file, and the verdict is three-state: verified when the project's own tests pass, test_failed when they exit non-zero, unverified when there is nothing runnable to run."
   zh: "把一个大任务拆成问意图、规划、实施、质检四阶，中间三段各开独立子会话、只传任务书；单段异常自动重试并带截止时间，进程中断后按磁盘产物续跑，每次实施前后各打一张快照，跑废了可整棵回滚或只还原那一轮动过的文件。"
 icon: https://raw.githubusercontent.com/LiuShi611/dsh-project-flow/main/assets/icon-180.png
 ```
@@ -35,6 +35,7 @@ icon: https://raw.githubusercontent.com/LiuShi611/dsh-project-flow/main/assets/i
 | 中断后续跑 | `project_resume` 读 `02-plan.md` / `03-build-*.md` / `03-correction-*.md` |
 | 每次实施前后打快照 | `snap('实施前 R…')` 和 `snap('实施后 R…')` |
 | 整棵回滚或只还原那轮动过的 | `project_rollback` 的 `mode: "full"` / `"precise"` |
+| 三态验收（verified / test_failed / unverified） | `pipeline.mjs` 的 `emitEvidence` 算出 `verification`，`if (passed)` 分支据它定 `outcome`；`bin/flow.mjs` 的 `verificationLine` 把它印成报告里的一行 |
 
 工具数量也对得上：8 个（`project_run`、`project_resume`、`project_doctor`、`project_snapshots`、`project_rollback`、`project_status`、`project_models`、`project_set_model`），7 个斜杠命令。描述里没写具体数字，被问到再答。
 

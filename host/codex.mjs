@@ -36,7 +36,7 @@
  * @module host/codex
  */
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
@@ -150,6 +150,32 @@ function briefCommand(command) {
 }
 
 /**
+ * 跑一次 `codex --version`，拿宿主版本号。
+ *
+ * 为什么要这个：证据包只写 `host: "codex"` 是不够的。复现的人看到这一行，
+ * 还得知道是哪个 codex——同一个 `exec --json` 的参数在不同版本上体会过差异。
+ * 拿不到就返回空串，不编。
+ */
+export function codexVersionOf(bin) {
+  if (typeof bin !== 'string' || bin === '') return ''
+  try {
+    const result = spawnSync(bin, ['--version'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 15000,
+      // .cmd 包装脚本不带 shell 起不来；.exe 加了反而会把参数再解释一遍。
+      shell: process.platform === 'win32' && /\.(cmd|bat)$/iu.test(bin),
+    })
+    if (result?.error !== undefined) return ''
+    if (result?.status !== 0) return ''
+    const first = String(result.stdout ?? '').trim().split(/\r?\n/u)[0]
+    return typeof first === 'string' ? first.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+/**
  * 造一个假 ctx。pipeline 只认 `subagents.startActivation` 这一个方法。
  *
  * @param bin       codex 可执行文件绝对路径
@@ -185,9 +211,12 @@ export function createCodexCtx(options = {}) {
   // 估算值就是账单。
   const totalUsage = { input: 0, output: 0, cached: 0, turns: 0 }
 
+  // 版本号只查一次。spawnSync 会阻塞，不该每起一次子会话就跑一遍。
+  const hostVersion = codexVersionOf(bin)
+
   return {
-    /** 宿主名字，给日志和证据包用。 */
-    host: { name: 'codex', model, sandbox },
+    /** 宿主名字和版本，给日志和证据包用。 */
+    host: { name: 'codex', version: hostVersion, model, sandbox },
 
     /** 截至目前的真实 token 用量（来自 codex 的 turn.completed）。 */
     usage() {

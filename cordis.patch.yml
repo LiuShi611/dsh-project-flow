@@ -79,5 +79,9 @@
         testCommand: auto
         # 测试脚本超时（毫秒），跑集成测试给足
         testTimeoutMs: 600000
+        # 没有一条 check 的时候，允不允许按质检模型的判断算 PASS。
+        # 默认 false —— 不许：一条可执行判据都没有，就不判 PASS，停机等补判据。
+        # 纯文档、纯汇报这类确实写不出命令的活，在这打开（或 flow run --allow-unverified）。
+        allowUnverified: false
         # 估算美元折人民币用的汇率，可以填小数
         cnyRate: 7

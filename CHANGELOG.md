@@ -2,7 +2,7 @@
 
 dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
-测试套数以每节末尾那个数字为准，那是当时的实测值：0.10.0 是 28 套，之后逐级加到 0.13.0 的 39 套，0.13.1 是 41 套，0.13.2 是 42 套（0.13.3 到 0.13.6 仍是 42，加的是套内条目）。老章节里的数字不改——那是当时的实话，改了就成了编历史。要看现在有多少，往下翻到最新一节，或者 `npm test` 自己数。
+测试套数以每节末尾那个数字为准，那是当时的实测值：0.10.0 是 28 套，之后逐级加到 0.13.0 的 39 套，0.13.1 是 41 套，0.13.2 是 42 套（0.13.3 到 0.13.6 仍是 42，加的是套内条目），0.13.7 是 43 套（新增账单与退出码那一套）。老章节里的数字不改——那是当时的实话，改了就成了编历史。要看现在有多少，往下翻到最新一节，或者 `npm test` 自己数。
 
 ## 关于 0.3.0 到 0.8.0 之间的记录
 
@@ -13,6 +13,92 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 - 每次打包只是把 `package.json` 的 `version` 改个数字，没有同步写文档。
 
 所以下面这份历史是**从实物还原的**：每一段都指得出依据的文件（补丁、基线、文档、包），不是凭印象补的。凡是有实物能对上的，写清楚；对不上的，标明。
+
+---
+
+## [0.13.7] - 2026-12-06
+
+外部把 0.13.5 当参赛候选版本逐条核了一遍，挑出两个「产品可信度」级别的问题——都是同一类：**报告上印的结论，跟它自己记下来的事实对不上**。
+
+### 1. 外部测试失败，仍然打 PASS
+
+流水在质检通过之后才跑外部测试，测试的退出码只写进 `Completion_Evidence.json`，不影响最终结论。`if (passed)` 里无条件 `return craft({ outcome: 'passed' })`。
+
+于是会出现这种自相矛盾的输出：
+
+```
+PASS
+测试 未通过（exit 3）
+```
+
+一个把「完成证据」和「交付控制」当卖点的工具，自己出这种结论，比任何功能缺失都致命。
+
+更糟的是端到端测试把这个行为固定成了正确行为——`tests/e2e.mjs` 场景 2 写着「测试失败不改写质检结论（仍 passed）」。测试守住了一个错误。
+
+现在分成三态，一个都不许合并：
+
+| 结论 | 含义 | CLI 退出码 |
+|---|---|---|
+| `passed` | 质检过 + 外部测试跑过且退出码 0 | 0 |
+| `passed_unverified` | 质检过 + 没有可跑的外部测试 | 0 |
+| `test_failed` | 质检过 + 外部测试退出码非 0 | 1 |
+
+`state.json` 里的 `status` 仍然是 `passed`——那是「流水走到第 4 阶并过完」的段位标记，续跑和幂等判断都读它，不能因为验收强度不同就改这个值。三态单独记在新增的 `verification` 字段里。
+
+报告抬头也拆了：`PASS` / `PASS｜外部测试没验` / `FAIL｜质检过了但测试没过`，并多印一行「外部测试：退出码 N｜命令」。
+
+### 2. 没有 check 的任务，仍可能被模型判成 PASS
+
+`criteriaInPlay()` 只在存在非 unverified 的断言时才返回 true，而 `gateActive` 直接等于它。所以一条 check 都没有的项目，整段门控根本不生效，退回「模型说 PASS 就 PASS」。
+
+那跟 README 写的「每个要求都有可执行检查，退出码决定结论」是两套说法。
+
+现在默认就是门控：没有可执行判据 = 全部 unverified = 不判 PASS，停机并说明该在哪几条要求上补 check。纯文档、纯汇报这类确实写不出命令的活，用 `allowUnverified: true`（配置）或 `flow run --allow-unverified` 明示放行——例外要说出来才算例外。
+
+顺带堵了一个更小的口子：`gateAssertions()` 在 `assertions` 为空**且** `requirementCount` 为 0 时，`failed` / `unverified` / `uncovered` 三个条件全不成立，空集直接判 PASS。加了 `list.length === 0 → UNVERIFIED`。
+
+### 3. 证据包缺「这一轮在什么环境里跑的」
+
+原来只写 project 和时间戳。别人拿到它无法回答最基本的三个问题：哪个宿主、哪个版本、真实花了多少 token。
+
+现在多了 `execution` 段：
+
+```json
+"execution": {
+  "host": "codex",
+  "host_version": "codex-cli 0.44.0",
+  "model": "",
+  "sandbox": "workspace-write",
+  "mode": "safe",
+  "usage": { "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "turns": 0, "source": "codex.turn.completed" }
+}
+```
+
+`ctx.host` 和 `ctx.usage()` 本来就存在（Codex 每个 turn 结束都报真账），只是从来没往证据包里接。DSH 侧拿不到用量时写 `null`，不是 0——0 会被读成「跑了但一个 token 没花」。
+
+`EVIDENCE_SCHEMA_VERSION` 升到 2（只加字段，不改旧字段）。
+
+### 4. Codex 模式不再依赖 DeepSeek 的 schema 库
+
+`shared/constants.mjs` 里 `import z from '@deepseek-ai/schemastery'`，而 constants 被 pipeline、判据、快照、持久化十几处 import——结果是「跑一次 `flow run`」也要先装好 DSH 的 schema 库，哪怕 codex 这条路一个字段都用不上它。
+
+`Config` 搬到 `config/schema.mjs`，constants 里已经没有 `z`。`package.json` 里 schemastery 从 `dependencies` 降为可选 peer。`flow doctor` 查依赖那一项也从「能不能 import schemastery」改成「能不能 import 引擎」。
+
+### 5. 文档里的「Five-stage」
+
+`docs/LAUNCH.md` 的英文描述从 0.3.0 起一直写着 Five-stage，而那套五段 0.4.0 就合并成四段了——中文描述早就是四阶。市场条目评审会拿描述逐句核代码，这一条会被当场抓住。改成 four-stage，并补上三态验收的对照行。
+
+### 测试
+
+新增第 43 套 `tests/receipt.test.mjs`（12 条）：把「结论 → 抬头 → 退出码」这条映射单独钉住。它以前住在 `bin/flow.mjs` 里，而那是脚本，import 一次就把 `main()` 跑了——所以最该被守的行为（测试挂了一定返回 1）从来没被测过。现在账单逻辑搬进 `bin/receipt.mjs`，纯计算、可 import。
+
+`tests/e2e.mjs` 从 26 条加到 36 条：三态各验一遍、`state.json` 的 status/verification 分离、`execution` 段落盘、以及两个新场景——「没有 check 时不判 PASS」（期望 `blocked`）和「`allowUnverified` 明示打开后才允许过」。
+
+`tests/qa-assertions.test.mjs` 加了 3 条守空集：`gateAssertions([], 0)` 必须 UNVERIFIED；4 条要求只写 2 条 check 时 `uncovered` 要算出 `[3, 4]`。
+
+原有的 7 个 e2e 场景补上了真判据（`git --version`）。它们以前一条 check 都不传，靠宽松默认跑通；宽松默认关掉之后全部停在第 4 阶——那正是新行为该有的样子。`issues-e2e` 和 `stop-resume` 同理。
+
+全套 43 套。
 
 ---
 

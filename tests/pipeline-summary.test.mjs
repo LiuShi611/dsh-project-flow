@@ -100,7 +100,11 @@ async function run({ checkCmd = 'process.exit(0)', breakBuild = false, maxRework
 
 test('判据全过：要求 1/1、判据 1/1', async () => {
   const { result } = await run()
-  assert.equal(result.outcome, 'passed')
+  // 这个场景不配 testCommand（要验的是断言汇总，不是验收强度），
+  // 所以按三态验收它是 passed_unverified —— 质检和判据都过了，
+  // 但没有外部测试。0.13.7 之前这里会印一个 passed，把两者混为一谈。
+  assert.equal(result.outcome, 'passed_unverified')
+  assert.equal(result.verification, 'unverified')
   assert.deepEqual(result.assertions.requirements, { total: 1, passed: 1 })
   assert.equal(result.assertions.checks.passed, 1)
   assert.equal(result.assertions.checks.failed, 0)

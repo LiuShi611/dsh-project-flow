@@ -7,7 +7,7 @@
  * 用一个临时目录当工作区，一个假 subagents 服务，回放固定文本。
  */
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -92,7 +92,18 @@ const scriptFor = (opts = {}) => () => undefined // 不用
 
 // ── 起一个完整的跑批 ──────────────────────────────────────
 
-async function runOnce({ testCommand, qaExtra = '', files = [], cnyRate = undefined, routes = {} }) {
+// 默认给一条真判据。
+//
+// 以前这里的场景一条 check 都不传，靠「没有判据就退回模型判断」跑通。
+// 0.13.7 把那个宽松默认关掉之后，这些场景全部停在第 4 阶——那正是新行为该有的
+// 样子，所以这里补上判据，让每个场景验它本来就该验的那件事；「没有判据会怎样」
+// 单独开一个场景（场景 7）去验。
+const PASS_CHECK = [{ req: 1, check: 'git --version', checkExit: 0 }]
+
+async function runOnce({
+  testCommand, qaExtra = '', files = [], cnyRate = undefined, routes = {},
+  checks = PASS_CHECK, allowUnverified = undefined,
+}) {
   // 工作模式只在「工作流」目录里开，所以测试目录必须落在这样一段路径下面
   const base = join(tmpdir(), '工作流')
   await mkdir(base, { recursive: true })
@@ -145,6 +156,7 @@ async function runOnce({ testCommand, qaExtra = '', files = [], cnyRate = undefi
     ...routes,
     testCommand: testCommand ?? '',
     testTimeoutMs: 60000,
+    ...(allowUnverified === undefined ? {} : { allowUnverified }),
   }
   mod.apply(ctx, config)
   for (const fn of effects) fn()
@@ -157,6 +169,7 @@ async function runOnce({ testCommand, qaExtra = '', files = [], cnyRate = undefi
     project: 'e2e-demo',
     intent: '把 src.txt 改一下',
     requirements: ['改成 hello world'],
+    checks,
     intentConfidence: 96,
     questionsAsked: 2,
     blindspots: {
@@ -219,7 +232,23 @@ try {
   r2 = await runOnce({ testCommand: 'exit 3' })
   check('测试失败时 requirement_met 是 false', () => r2.evidence?.requirement_met === false)
   check('测试失败时 exit_code 记成 3', () => r2.evidence?.requirement_source?.exit_code === 3)
-  check('测试失败不改写质检结论（仍 passed）', () => r2.value.outcome === 'passed')
+  // 这一条是 0.13.7 的 P0 回归点。
+  //
+  // 以前这里写的是「测试失败不改写质检结论（仍 passed）」，等于把「退出码 3 还
+  // 报 PASS」这个行为固定成了正确行为。报告上同时出现「PASS」和「测试 未通过」，
+  // 用户只会觉得这东西自相矛盾。
+  check('测试失败时结论不许叫 passed（三态验收）', () =>
+    r2.value.outcome === 'test_failed')
+  check('verification 记成 test_failed', () =>
+    r2.value.verification === 'test_failed')
+  check('测试失败时 CLI 侧退出码会是 1', () =>
+    (r2.value.outcome === 'passed' || r2.value.outcome === 'passed_unverified') === false)
+  check('state.json 里段位仍是 passed（续跑和幂等靠它认）', () => {
+    // check() 不支持 async，这里必须同步读。
+    const raw = readFileSync(join(r2.stateDir, 'state.json'), 'utf8')
+    const parsed = JSON.parse(raw)
+    return { ok: parsed.status === 'passed' && parsed.verification === 'test_failed', detail: raw.slice(0, 200) }
+  })
 } catch (error) {
   check('场景 2 能跑完', () => ({ ok: false, detail: error.message }))
 }
@@ -233,6 +262,12 @@ try {
   check('没配命令时 note 写明原因', () =>
     /testCommand/u.test(r3.evidence?.requirement_source?.note ?? ''))
   check('没配命令时 requirement_met 是 false', () => r3.evidence?.requirement_met === false)
+  check('没配命令时结论是 passed_unverified，不冒充 passed', () =>
+    r3.value.outcome === 'passed_unverified')
+  check('证据包里 execution 段记下了运行环境', () => {
+    const ex = r3.evidence?.execution
+    return { ok: ex !== undefined && typeof ex === 'object' && typeof ex.mode === 'string', detail: JSON.stringify(ex) }
+  })
 } catch (error) {
   check('场景 3 能跑完', () => ({ ok: false, detail: error.message }))
 }
@@ -245,6 +280,7 @@ try {
   check('命令不存在时 exit_code 不为 0', () => r4.evidence?.requirement_met === false)
   check('命令不存在时 ran=true 且有 exit_code', () =>
     r4.evidence?.requirement_source?.ran === true && r4.evidence?.requirement_source?.exit_code !== 0)
+  check('命令不存在时结论是 test_failed', () => r4.value.outcome === 'test_failed')
 } catch (error) {
   check('场景 4 能跑完', () => ({ ok: false, detail: error.message }))
 }
@@ -285,6 +321,39 @@ try {
   check('场景 6 能跑完', () => ({ ok: false, detail: error.message }))
 }
 
+// ── 场景 7：一条 check 都没有 ──────────────────────────────
+//
+// 0.13.7 的另一个 P0。原来 criteriaInPlay() 在没有断言时返回 false，整段门控
+// 直接不生效，于是「模型说 PASS 就 PASS」——跟 README 写的「每个要求都有可执行
+// 检查，退出码决定结论」是两套说法。现在的默认：没有判据 = 判不了 = 不 PASS。
+
+let r7
+try {
+  r7 = await runOnce({ testCommand: 'exit 0', checks: [] })
+  check('没有 check 时不判 PASS', () =>
+    r7.value.outcome !== 'passed' && r7.value.outcome !== 'passed_unverified')
+  check('没有 check 时停在 blocked 等补判据', () => r7.value.outcome === 'blocked')
+  check('没有 check 时返回值说清要补什么', () => {
+    const text = String(r7.value.note ?? '')
+    return { ok: text.includes('check') || text.includes('判据'), detail: text.slice(0, 200) }
+  })
+} catch (error) {
+  check('场景 7 能跑完', () => ({ ok: false, detail: error.message }))
+}
+
+// ── 场景 8：明示放行才允许不过判据 ────────────────────────
+//
+// 纯文档、纯汇报这类写不出命令的活确实存在，所以留一个逃生口——
+// 但必须是明示打开，不是默认宽松。
+
+let r8
+try {
+  r8 = await runOnce({ testCommand: 'exit 0', checks: [], allowUnverified: true })
+  check('allowUnverified 明示打开后，没有 check 才允许过', () => r8.value.outcome === 'passed')
+} catch (error) {
+  check('场景 8 能跑完', () => ({ ok: false, detail: error.message }))
+}
+
 // ── 汇总 ──────────────────────────────────────────────────
 
 let failed = 0
@@ -295,7 +364,7 @@ for (const r of results) {
 console.log(`\n${results.length - failed}/${results.length} 通过`)
 
 await rm(r1.dir, { recursive: true, force: true }).catch(() => {})
-for (const r of [r2, r3, r4, r6]) {
+for (const r of [r2, r3, r4, r6, r7, r8]) {
   if (r !== undefined) await rm(r.dir, { recursive: true, force: true }).catch(() => {})
 }
 process.exit(failed === 0 ? 0 : 1)

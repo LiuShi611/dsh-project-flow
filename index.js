@@ -45,7 +45,10 @@ import { createSlash } from './commands/slash.mjs'
 import { createPrompt } from './ui/prompt.mjs'
 
 /** Shown by project_models, /flow-models, and every plugin surface that reports identity. */
-export { Config, COPYRIGHT, LICENSE_NOTICE } from './shared/constants.mjs'
+// Config 单独住在 config/schema.mjs：它是唯一依赖 @deepseek-ai/schemastery
+// 的地方，而 constants.mjs 被引擎大半模块 import，不该跟着一起绑这个依赖。
+export { Config } from './config/schema.mjs'
+export { COPYRIGHT, LICENSE_NOTICE } from './shared/constants.mjs'
 
 export const name = 'project-flow'
 

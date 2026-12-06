@@ -86,6 +86,10 @@ checkAllowedCommands: config.checkAllowedCommands ?? '',
 checkStrictEval: config.checkStrictEval === true,
 checkTimeoutMs: config.checkTimeoutMs ?? 120000,
 checkStdoutTailChars: config.checkStdoutTailChars ?? 8000,
+// 一条 check 都没有时，允不允许按模型的判断算 PASS。默认 false —— 不许。
+// 默认值必须和 schema 里的一致，否则 settingsOf() 把这键读成 undefined，
+// pipeline 里的 `=== true` 判断就永远落到「不许」，配置文件写什么都无效。
+allowUnverified: config.allowUnverified === true,
 }
 }
 

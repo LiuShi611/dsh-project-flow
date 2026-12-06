@@ -18,7 +18,16 @@ export function gateAssertions(assertions, requirementCount) {
   const total = Number.isInteger(requirementCount) && requirementCount > 0 ? requirementCount : covered.size
   const uncovered = []
   for (let index = 1; index <= total; index += 1) if (!covered.has(index)) uncovered.push(index)
-  const verdict = failed.length > 0 ? 'FAIL' : (unverified.length > 0 || uncovered.length > 0) ? 'UNVERIFIED' : 'PASS'
+  // 一条 check 都没有时的判定：UNVERIFIED，不是 PASS。
+  //
+  // 原来这里是 `failed ? FAIL : (unverified || uncovered) ? UNVERIFIED : PASS`。
+  // 看着没问题，但漏了一种输入：assertions 是空数组、requirementCount 也是 0
+  // （或者调用方没传），于是 failed / unverified / uncovered 全是空，
+  // 三个条件都不成立，**空集直接判 PASS**。加上 list.length === 0 堵住这个口子：
+  // 什么都没验过，就没有「通过」可言。
+  const verdict = failed.length > 0
+    ? 'FAIL'
+    : (unverified.length > 0 || uncovered.length > 0 || list.length === 0) ? 'UNVERIFIED' : 'PASS'
   return {
     verdict,
     failed,

@@ -280,6 +280,40 @@ test('判据有没有启用：全 unverified 不算启用（老项目照旧走�
   assert.equal(criteriaInPlay([]), false)
 })
 
+// ── 空集不许判 PASS（0.13.7）─────────────────────────────────
+
+test('一条断言都没有：UNVERIFIED，不是 PASS', () => {
+  // 原来是 `failed ? FAIL : (unverified || uncovered) ? UNVERIFIED : PASS`。
+  // assertions 为空、requirementCount 也是 0 时三个条件全不成立，
+  // 空集直接判 PASS——什么都没验过，却给出「通过」。
+  assert.equal(gateAssertions([], 0).verdict, 'UNVERIFIED')
+  assert.equal(gateAssertions([], undefined).verdict, 'UNVERIFIED')
+  assert.equal(gateAssertions([]).verdict, 'UNVERIFIED')
+})
+
+test('有要求但只写了部分 check：缺的那几条算 uncovered，判 UNVERIFIED', () => {
+  // 这条能验出来，前提是调用方把 requirementCount 传进来。
+  // pipeline 以前没传，于是 total 退化成「有 check 的那几条」，
+  // uncovered 永远是空集——4 条要求只写 2 条 check 也算全过。
+  const gate = gateAssertions([
+    { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
+    { req: 2, cmd: 'node y', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
+  ], 4)
+  assert.equal(gate.verdict, 'UNVERIFIED')
+  assert.deepEqual(gate.uncovered, [3, 4])
+  assert.equal(gate.total, 4)
+  assert.equal(gate.checked, 2)
+})
+
+test('要求和 check 一一对上，全过才算 PASS', () => {
+  const gate = gateAssertions([
+    { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
+    { req: 2, cmd: 'node y', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
+  ], 2)
+  assert.equal(gate.verdict, 'PASS')
+  assert.deepEqual(gate.uncovered, [])
+})
+
 // ── 从 requirements 生成断言表 ─────────────────────────────────
 
 test('要求里自带 check 行：抽得出来，正文里不留', () => {
