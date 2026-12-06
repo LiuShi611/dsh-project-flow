@@ -29,12 +29,14 @@ import { allowedCommandsOf, runRequirementChecks } from '../checks/command.mjs'
 import { parseRequirementChecks } from '../checks/requirement.mjs'
 
 /**
+ * @param changedFiles 这一轮快照 diff 出来的文件路径。传 undefined 表示「不知道」
+ *                     （快照关了），此时沿用老行为；传空数组表示「确定一个都没写」。
  * @returns {{ ok: boolean, verdict: string, reason: string, gate?: object }}
  *   ok      —— 产物是否达标（true 才允许把熔断降级成「完成」）
- *   verdict —— PASS / FAIL / UNVERIFIED，写进日志给人看
+ *   verdict —— PASS / FAIL / UNVERIFIED / NO_CHANGE，写进日志给人看
  *   reason  —— 一句话说清凭什么这么判
  */
-export async function reconcileAfterFault({ requirementText, cwd, settings }) {
+export async function reconcileAfterFault({ requirementText, cwd, settings, changedFiles }) {
   const entries = parseRequirementChecks(requirementText)
   const withCmd = (Array.isArray(entries) ? entries : [])
     .filter(entry => typeof entry?.cmd === 'string' && entry.cmd.trim() !== '')
@@ -70,6 +72,31 @@ export async function reconcileAfterFault({ requirementText, cwd, settings }) {
   const gate = gateAssertions(assertions, entries.length)
   const summary = `过 ${gate.passed.length} / 未过 ${gate.failed.length} / 判不了 ${gate.unverified.length + gate.uncovered.length}`
   if (gate.verdict === 'PASS') {
+    /**
+     * 全过还得问一句：这一轮到底动没动东西。
+     *
+     * 2026-12-06 的 hello-demo2 就是栽在这儿：codex 连不上（workspace routing
+     * discovery timed out），三次全部失败，一个字节没写；而判据写的是
+     * 「hello.txt 存在且内容 trim 后等于 ok」——那个文件两小时前就在了。
+     * check 一跑就过，复核于是判定「活是真的干完了」，用户拿到一个什么都没
+     * 发生的 PASS。
+     *
+     * 判据验的是「现在状态对不对」，不是「这一轮做了什么」。零改动时有两种
+     * 可能，两种都说不清：要么这活之前就干过了，要么判据写得太松（验状态而
+     * 不是验变化）。哪种都不该按「完成」放行。
+     *
+     * changedFiles 是 undefined 时（快照关了）不知道，就沿用老行为——
+     * 宁可放过，也不要因为量不出来就误杀。
+     */
+    if (Array.isArray(changedFiles) && changedFiles.length === 0) {
+      return {
+        ok: false,
+        verdict: 'NO_CHANGE',
+        gate,
+        reason: `${withCmd.length} 条 check 全过，但这一轮一个文件都没写`
+          + '（快照 diff 是空的）——判据是拿现有状态过的，证明不了这次做了什么',
+      }
+    }
     return {
       ok: true,
       verdict: 'PASS',
@@ -97,6 +124,10 @@ export function describeReconcile(result, { faultCode } = {}) {
   if (result?.ok === true) {
     return `守护器熔断（${faultCode ?? '未知'}）后复核：产物已达标——${result.reason}。`
       + '按「实施已完成」处理，继续进质检；子会话没来得及收尾而已，活是真的干完了。'
+  }
+  if (result?.verdict === 'NO_CHANGE') {
+    return `守护器熔断（${faultCode ?? '未知'}）后复核：${result.reason}。`
+      + '不按「完成」放行——要么这活之前就干过了，要么判据验的是状态不是变化。'
   }
   return `守护器熔断（${faultCode ?? '未知'}）后复核：产物没达标——${result?.reason ?? '原因不明'}。`
     + '按实施失败处理。'

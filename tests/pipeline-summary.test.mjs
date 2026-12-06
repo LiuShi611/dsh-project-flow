@@ -41,9 +41,9 @@ const QA = wrap({ verdict: 'PASS', reasons: ['都做到了'], acceptable_risks: 
  * @param breakBuild 实施段直接返回 error，用来造「没跑到第 4 阶」
  * @param maxRework undefined 表示不传（走 settings 兜底）
  */
-async function run({ checkCmd = 'process.exit(0)', breakBuild = false, maxRework, deliveryMode = 'quick' } = {}) {
+async function run({ checkCmd = 'process.exit(0)', breakBuild = false, maxRework, deliveryMode = 'quick', initial = 'hello\n', snapshot = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'pf-sum-'))
-  await writeFile(join(dir, 'src.txt'), 'hello\n', 'utf8')
+  await writeFile(join(dir, 'src.txt'), initial, 'utf8')
   const git = args => execFileSync('git', args, { cwd: dir, stdio: 'ignore' })
   git(['init', '-q'])
   git(['add', '-A'])
@@ -71,7 +71,7 @@ async function run({ checkCmd = 'process.exit(0)', breakBuild = false, maxRework
     },
   }
 
-  configure({ deliveryMode, maxRework, watchdogEnabled: false, snapshotEnabled: false })
+  configure({ deliveryMode, maxRework, watchdogEnabled: false, snapshotEnabled: snapshot })
   const options = {
     cwd: dir,
     project: 'summary',
@@ -119,6 +119,17 @@ test('没跑到第 4 阶：assertions 是 null，不是零', async () => {
   const { result } = await run({ checkCmd: 'process.exit(1)', breakBuild: true })
   assert.equal(result.stage, 3)
   assert.equal(result.assertions, null)
+}, { timeout: 30000 })
+
+test('实施没写任何文件、判据却全过——不能算 PASS（2026-12-06 的假通过）', async () => {
+  // 完整复现那天的事：codex 连不上，三次全败、零改动；判据是
+  // 「文件在且内容对」，而 src.txt 开工前就满足。以前这里会返回 passed，
+  // 账单上写「要求 1/1」，证据包里却写着 requirement_met: false。
+  const { result } = await run({ breakBuild: true, maxRework: 0, snapshot: true })
+  assert.equal(result.outcome, 'blocked', '零改动还判 PASS，就是 12/6 那次')
+  assert.equal(result.stage, 3)
+  assert.equal(result.assertions, null)
+  assert.match(result.issues.join('｜'), /一个文件都没写/u)
 }, { timeout: 30000 })
 
 // ── 返工上限 ────────────────────────────────────────────

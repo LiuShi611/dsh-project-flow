@@ -624,12 +624,17 @@ export function createPipeline(ctx) {
 
           // 用户主动叫停的例外：那是人叫的停，自动把它「修好」再跑起来等于不听人话。
           const userStopped = signal?.aborted === true && watchdog?.fault === undefined
+          // 这一轮到底写了没有。光跑 check 会漏掉「什么都没干、但旧状态就满足
+          // 判据」那种情况——2026-12-06 的 hello-demo2 就是这么拿到假 PASS 的。
+          // 快照关了（before 为空）就传 undefined，让它沿用老行为，别凭猜误杀。
+          const touched = before === '' ? undefined : await attemptFiles(cwd, project, before, [])
           const reconciled = userStopped
             ? { ok: false, verdict: 'CANCELLED', reason: '用户取消，不做复核' }
             : await reconcileAfterFault({
               requirementText: (await readArtifact(cwd, project, ARTIFACT.requirement)) ?? '',
               cwd,
               settings,
+              changedFiles: touched,
             })
 
           if (reconciled.ok === true) {
@@ -662,11 +667,15 @@ export function createPipeline(ctx) {
               issues: [why, `熔断后复核没通过：${reconciled.reason}`],
               note: await writeNextStep(cwd, project, explainStop({
                 stage: 3,
-                verdict: '实施没跑完',
-                reason: `实施这一阶连续试了 ${settings.maxStageRetries + 1} 次都没正常结束：${why}。`
+                verdict: reconciled.verdict === 'NO_CHANGE' ? '实施没动手，判据却是过的' : '实施没跑完',
+              reason: `实施这一阶连续试了 ${settings.maxStageRetries + 1} 次都没正常结束：${why}。`
                   + `熔断后按 Requirement.md 里的 check 复核了一遍，也没过：${reconciled.reason}。`,
                 resumable: true,
-                next: '「继续」会重跑实施，规划那一段不重做。如果同一个错反复出现，多半是任务书写得没法照着做，先看 run.log 再决定改任务书。',
+                next: reconciled.verdict === 'NO_CHANGE'
+                  ? '先去看判据是不是写得太松：「文件存在且内容对」这种验的是状态，开工前就可能已经满足，'
+                    + '要改成验变化（比如「这行配置从 a 改成了 b」）。判据收紧之后再「继续」，别直接重跑——'
+                    + '同样的判据跑第二遍还是同样的假通过。'
+                  : '「继续」会重跑实施，规划那一段不重做。如果同一个错反复出现，多半是任务书写得没法照着做，先看 run.log 再决定改任务书。',
               })),
             })
           }

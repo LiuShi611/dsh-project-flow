@@ -124,3 +124,70 @@ test('说清楚是「凭什么」过的，不能只说一句通过了', async ()
   assert.match(fail, /没达标/u)
   assert.match(fail, /按实施失败处理/u)
 })
+
+// ── 零改动：check 过不代表这次干了什么 ──────────────────
+//
+// 2026-12-06 的 hello-demo2 就是栽在这儿：codex 连不上（workspace routing
+// discovery timed out），三次全部失败，一个字节没写；而判据是「hello.txt 存在
+// 且内容 trim 后等于 ok」——那文件两小时前就在了。check 一跑就过，复核判定
+// 「活是真的干完了」，用户拿到一个什么都没发生的 PASS。
+
+test('check 全过但这轮一个文件都没改——不算完成', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'flow-rec-nochange-'))
+  try {
+    const result = await reconcileAfterFault({
+      cwd,
+      settings,
+      requirementText: requirementWith([{ req: 1, cmd: OK, expectExit: 0 }]),
+      changedFiles: [],
+    })
+    assert.equal(result.ok, false, '零改动还判完成，等于拿旧状态冒充成果')
+    assert.equal(result.verdict, 'NO_CHANGE')
+    assert.match(result.reason, /一个文件都没写/u)
+  } finally {
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+test('这轮确实改过文件，check 全过才算完成', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'flow-rec-changed-'))
+  try {
+    const result = await reconcileAfterFault({
+      cwd,
+      settings,
+      requirementText: requirementWith([{ req: 1, cmd: OK, expectExit: 0 }]),
+      changedFiles: ['src.txt'],
+    })
+    assert.equal(result.ok, true, `改了文件、check 也过了，却判不完成：${result.reason}`)
+    assert.equal(result.verdict, 'PASS')
+  } finally {
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+test('量不出改动时沿用老行为——宁可放过，不凭猜误杀', async () => {
+  // 快照关掉时 changedFiles 传 undefined，代表「不知道」而不是「零改动」。
+  const cwd = await mkdtemp(join(tmpdir(), 'flow-rec-unknown-'))
+  try {
+    const result = await reconcileAfterFault({
+      cwd,
+      settings,
+      requirementText: requirementWith([{ req: 1, cmd: OK, expectExit: 0 }]),
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.verdict, 'PASS')
+  } finally {
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+test('零改动的结论要说出「判据可能太松」这层意思', () => {
+  const text = describeReconcile({
+    ok: false,
+    verdict: 'NO_CHANGE',
+    reason: '1 条 check 全过，但这一轮一个文件都没写（快照 diff 是空的）——判据是拿现有状态过的，证明不了这次做了什么',
+  }, { faultCode: 'FAULT_SILENT_HANG' })
+  assert.match(text, /不按「完成」放行/u, '不能只说没达标，要说清没有按完成放行')
+  assert.match(text, /状态不是变化/u, '要提示判据可能验的是状态而不是变化')
+  assert.doesNotMatch(text, /产物没达标/u, '零改动不是「产物没达标」，别套错模板')
+})
