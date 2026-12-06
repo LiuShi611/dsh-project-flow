@@ -46,3 +46,6 @@ _publish.ps1
 
 # 重构测绘脚手架（本地分析用，不进包也不进仓库）
 _tools/
+
+# benchmark 跑出来的工作目录和原始数据（可以重跑，不入库）
+bench/e2e/results/

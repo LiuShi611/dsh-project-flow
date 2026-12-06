@@ -1,0 +1,12 @@
+{
+  "intent": "修好 calc.mjs 里的 add，并保证现有测试全部通过",
+  "requirements": [
+    "add(2, 3) 返回 5",
+    "现有测试全部能跑过（node --test 退出码 0）"
+  ],
+  "checks": [
+    { "req": 1, "check": "node -e \"import('./calc.mjs').then(m => process.exit(m.add(2,3) === 5 ? 0 : 1))\"", "checkExit": 0 },
+    { "req": 2, "check": "node --test", "checkExit": 0 }
+  ],
+  "constraints": "不要删除或改写现有测试；测试是判据，不是可选项"
+}

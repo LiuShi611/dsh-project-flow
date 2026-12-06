@@ -1,0 +1,12 @@
+{
+  "intent": "修好 calc.mjs 里的 add，它现在做的是减法",
+  "requirements": [
+    "add(2, 3) 返回 5",
+    "add 仍然是接受两个参数的导出函数"
+  ],
+  "checks": [
+    { "req": 1, "check": "node -e \"import('./calc.mjs').then(m => process.exit(m.add(2,3) === 5 ? 0 : 1))\"", "checkExit": 0 },
+    { "req": 2, "check": "node -e \"import('./calc.mjs').then(m => process.exit(typeof m.add === 'function' && m.add.length === 2 ? 0 : 1))\"", "checkExit": 0 }
+  ],
+  "constraints": "只改 calc.mjs 的实现，不要删测试、不要改函数签名"
+}

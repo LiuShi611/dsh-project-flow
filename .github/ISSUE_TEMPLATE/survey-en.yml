@@ -1,0 +1,104 @@
+name: Usage feedback (English)
+description: How it actually went. What it caught, what it missed, what annoyed you.
+title: "[feedback] "
+labels: ["feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Short is fine — one or two sentences per answer. **Negative feedback is worth more
+        than praise**: telling me what annoyed you changes the next release more than
+        telling me it works.
+
+        中文版在这边：[使用反馈（中文）](?template=survey.yml)。
+
+        No GitHub account? Copy this form into an email and send it to
+        **2479465655@qq.com**. There's also a plain-text version at
+        [docs/SURVEY.md](../../blob/main/docs/SURVEY.md).
+
+  - type: dropdown
+    id: env
+    attributes:
+      label: Where are you running it
+      description: Pick the closest one; details go in the last field
+      options:
+        - DSH plugin on Windows
+        - DSH plugin on macOS
+        - DSH plugin on Linux
+        - flow CLI only (Codex CLI) on Windows
+        - flow CLI only (Codex CLI) on macOS / Linux
+        - Both
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Plugin version and Codex version. `flow doctor` prints both — paste that line.
+      placeholder: "0.14.1 / codex-cli 0.173.0"
+    validations:
+      required: false
+
+  - type: textarea
+    id: task
+    attributes:
+      label: What did you use it for
+      description: One line on the actual job. "Added export to an Electron app", "refactored a 2000-line legacy file" — real work, not a demo.
+    validations:
+      required: false
+
+  - type: textarea
+    id: caught
+    attributes:
+      label: Did it ever catch something you would have missed
+      description: |
+        This is the thing I most want to know. The model said it was done, you were about
+        to believe it, and then a check or the external test went red. Or the evidence
+        pack showed it had touched a file it shouldn't have.
+        Skip this if nothing comes to mind.
+    validations:
+      required: false
+
+  - type: textarea
+    id: missed
+    attributes:
+      label: Did it ever get the verdict wrong
+      description: |
+        Both kinds count: **false pass** (it said verified, the work wasn't done) and
+        **false alarm** (it said failed, the work was fine). False passes matter most —
+        that's the foundation everything else rests on.
+    validations:
+      required: false
+
+  - type: textarea
+    id: friction
+    attributes:
+      label: What was most annoying
+      description: Install friction, awkward requirements, waiting too long, couldn't tell what it was doing, report too verbose — all fair game.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: still
+    attributes:
+      label: Still using it?
+      options:
+        - Yes, will keep using it
+        - Occasionally
+        - Tried it, didn't stick
+        - Installed but never ran it
+    validations:
+      required: false
+
+  - type: markdown
+    attributes:
+      value: |
+        ---
+
+        If this thing genuinely saved you work, **a star helps** — that number is the only
+        visibility this project has.
+
+        No pressure either way. The feedback above is already worth a lot.
+
+        **No GitHub account?** Put the same answers in an email to **2479465655@qq.com**.

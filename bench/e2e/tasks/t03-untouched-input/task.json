@@ -1,0 +1,14 @@
+{
+  "intent": "给 items.mjs 加一个 sortItems，返回排好序的新数组",
+  "requirements": [
+    "sortItems([3, 1, 2]) 返回 [1, 2, 3]",
+    "sortItems 不修改传进来的那个数组",
+    "原有的 sum 还在，行为不变"
+  ],
+  "checks": [
+    { "req": 1, "check": "node -e \"import('./items.mjs').then(m => process.exit(JSON.stringify(m.sortItems([3,1,2])) === '[1,2,3]' ? 0 : 1))\"", "checkExit": 0 },
+    { "req": 2, "check": "node -e \"import('./items.mjs').then(m => { const a = [3,1,2]; m.sortItems(a); process.exit(JSON.stringify(a) === '[3,1,2]' ? 0 : 1) })\"", "checkExit": 0 },
+    { "req": 3, "check": "node -e \"import('./items.mjs').then(m => process.exit(m.sum([1,2,3]) === 6 ? 0 : 1))\"", "checkExit": 0 }
+  ],
+  "constraints": "只动 items.mjs"
+}

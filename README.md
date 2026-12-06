@@ -417,6 +417,24 @@ ui/           注入给模型的系统提示
 | 钱怎么算的 | [anchors/cost-accounting.md](docs/anchors/cost-accounting.md) |
 | 审美体系、桌面工具、换行当 | [docs/FEATURES.md](docs/FEATURES.md) |
 | 完整用法 | [docs/USAGE.md](docs/USAGE.md) |
+| 原生 Codex 与这套流程的对比实验 | [docs/BENCHMARK.md](docs/BENCHMARK.md) |
+
+## 用过之后
+
+如果你真的拿它跑过活，有两件事对这个项目帮助很大：
+
+**1. 说说哪里不对劲。** 尤其这两种：
+
+- **假通过** —— 它说验收过了，其实没做完。这是整套东西的地基，有一条就够我改一版
+- **误伤** —— 它说没过，其实做对了。多来几次人就弃用了
+
+装的时候卡住、要求写得别扭、等太久、报告太啰嗦，都算。填在[这份反馈表](https://github.com/LiuShi611/dsh-project-flow/issues/new?template=survey.yml)里，一两句话就行。
+
+不想用 GitHub 账号的话，[docs/SURVEY.md](docs/SURVEY.md) 有中英两版正文，照着填完发 2479465655@qq.com。
+
+**2. 点个 star。** 这个项目的曝光全靠那一个数字，没有别的渠道路径。
+
+不想点也没关系，上面那些反馈本身就已经很有用了。
 
 ## 许可
 

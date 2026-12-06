@@ -1,0 +1,102 @@
+name: 使用反馈（中文）
+description: 用过之后说说真实感受。拦住的、没拦住的、烦人的，都想知道。
+title: "[反馈] "
+labels: ["feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        不用写长，一两句话就够。**负面的反馈比正面的有用得多**——说它烦到你的地方，
+        比说它好用更能让下个版本变好。
+
+        English? Use the [English version](?template=survey-en.yml) instead.
+
+        不想用 GitHub 账号：把这份表单填好发到 **2479465655@qq.com**，
+        或者照着 [docs/SURVEY.md](../../blob/main/docs/SURVEY.md) 里的正文写，回复会快一些。
+
+  - type: dropdown
+    id: env
+    attributes:
+      label: 你在哪个环境里用它
+      description: 选最接近的一个，细节写在最后那栏
+      options:
+        - DSH 插件 + Windows
+        - DSH 插件 + macOS
+        - DSH 插件 + Linux
+        - 只用 flow CLI（Codex CLI 那条路）+ Windows
+        - 只用 flow CLI（Codex CLI 那条路）+ macOS/Linux
+        - 两个都用
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: 版本
+      description: 插件版本 + Codex 版本（`flow doctor` 会把两个都打出来，直接贴）
+      placeholder: "0.14.1 / codex-cli 0.173.0"
+    validations:
+      required: false
+
+  - type: textarea
+    id: task
+    attributes:
+      label: 你用它做了什么活
+      description: 一句话题目就行。比如「给一个 Electron 应用加了导出功能」「重构了一个 2000 行的老文件」
+      placeholder: 给你实际干的活，不用是演示项目
+    validations:
+      required: false
+
+  - type: textarea
+    id: caught
+    attributes:
+      label: 有没有哪一次，它拦住了你自己没发现的问题
+      description: |
+        这是最想知道的。比如：模型说做完了、你差点就信了，结果判据或者外部测试红了；
+        或者证据包让你发现它偷偷改了不该改的文件。
+        想不起来就跳过这栏。
+    validations:
+      required: false
+
+  - type: textarea
+    id: missed
+    attributes:
+      label: 有没有哪一次，它判错了
+      description: |
+        两种都算：**假通过**（它说过了，其实没做完）和**误伤**（它说没过，其实做对了）。
+        假通过尤其重要——那是这套东西的地基。
+    validations:
+      required: false
+
+  - type: textarea
+    id: friction
+    attributes:
+      label: 哪里最烦
+      description: 装的时候卡住、要求写得别扭、等太久、看不懂它在干什么、报告太啰嗦……都算
+    validations:
+      required: false
+
+  - type: dropdown
+    id: still
+    attributes:
+      label: 还在用吗
+      options:
+        - 还在用，会继续用
+        - 偶尔用
+        - 试了但没用起来
+        - 装了没试
+    validations:
+      required: false
+
+  - type: markdown
+    attributes:
+      value: |
+        ---
+
+        填完之后，如果这东西确实帮你省了事——**点个 star 对这个项目有实际帮助**，
+        它现在的曝光全凭那一个数字。
+
+        不想点也没关系，上面那些反馈本身就已经很有用了。
+
+        **不用 GitHub 账号的话**：这份表单的内容按顺序写进邮件，发到
+        **2479465655@qq.com** 就行。邮箱我每天都看。
