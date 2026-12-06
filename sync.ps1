@@ -28,6 +28,14 @@ foreach ($file in @('index.js', 'package.json', 'cordis.patch.yml', 'icon.svg', 
   $from = Join-Path $Source $file
   if (Test-Path $from) { Copy-Item $from (Join-Path $target $file) -Force }
 }
+
+# 根目录下所有 .mjs / .js 也要同步：evidence.mjs、watchdog.mjs、gate.mjs、prices.mjs、
+# aesthetic*.mjs、domains.mjs、desktop.mjs、flow.schema.mjs、client.js 都在这一层。
+# 以前只列了上面那六个文件，于是改了 evidence.mjs 之后副本还是旧的——症状是
+# 「源码明明改了、插件行为没变」，一句提示都没有。0.13.4 那次就踩在这上面。
+Get-ChildItem $Source -File | Where-Object { $_.Extension -eq '.mjs' -or $_.Extension -eq '.js' } | ForEach-Object {
+  Copy-Item $_.FullName (Join-Path $target $_.Name) -Force
+}
 foreach ($dir in @('locale', 'docs')) {
   $from = Join-Path $Source $dir
   if (Test-Path $from) {
