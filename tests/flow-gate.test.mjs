@@ -166,7 +166,9 @@ check('strict + flowRoot 绝对路径：外面不行', () =>
 check('strict + flowRoot 绝对路径：不再看名字（叫工作流也不认）', () =>
   insideFlow(P(`C:\\work\\${FLOW_DIR_NAME}`), { flowRoot: ROOT, flowGate: 'strict' }) === false)
 check('flowRoot 尾随反斜杠不影响', () =>
-  insideFlow(P('C:\\Users\\someone\\流向\\proj'), { flowRoot: `${ROOT}\\`, flowGate: 'strict' }) === true)
+  // 尾随那个分隔符也要过 P()：ROOT 在 Linux 上已经是正斜杠了，
+  // 后面再手工接一个 `\\` 就变成 `/x/y\` —— 一半一半，两个平台都不认。
+  insideFlow(P('C:\\Users\\someone\\流向\\proj'), { flowRoot: P('C:\\Users\\someone\\流向\\'), flowGate: 'strict' }) === true)
 // 配了绝对路径不再顺带把门关死：默认 off 时，别处也能先试试。
 check('默认 off 时配了 flowRoot 也不拦别处', () =>
   insideFlow(P('C:\\别的目录'), { flowRoot: ROOT }) === true)

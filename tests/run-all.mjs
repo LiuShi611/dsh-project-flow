@@ -101,8 +101,16 @@ if (bad.length > 0) {
     console.log(`── ${item.label}（${item.file}）失败片段 ──`)
     // 以前这里按关键词过滤、只留 12 行，结果只剩一排 `name: 'AssertionError'`——
     // 真正有用的 actual / expected 全被滤掉了，在 CI 里等于没输出。
-    // node --test 把失败详情放在输出末尾，直接取尾部。
+    //
+    // 现在先抓 TAP 里失败用例的名字（CI 上不是 TTY，node --test 输出 TAP），
+    // 再给尾部 40 行的上下文。
     const lines = item.text.split(/\r?\n/u)
+    const notOk = lines.filter(line => /^\s*not ok /u.test(line))
+    if (notOk.length > 0) {
+      console.log('失败的用例：')
+      for (const line of notOk) console.log(` ${line.trim()}`)
+      console.log('')
+    }
     console.log(lines.slice(-40).join('\n'))
     console.log('')
   }

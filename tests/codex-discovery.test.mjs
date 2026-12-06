@@ -56,8 +56,20 @@ function envOf(root, extra = {}) {
   }
 }
 
+/**
+ * 「已知安装目录」在哪个位置。
+ *
+ * 两套布局，验的是同一件事（在这类目录下怎么挑）：
+ *   Windows 桌面版  %LOCALAPPDATA%\OpenAI\Codex\bin\<build>\codex.exe
+ *   macOS / Linux   ~/.codex/bin
+ *
+ * 以前这里写死 Windows 那套，于是 Linux 上这几条必然找不到——不是代码表里
+ * 不认，是样本放错了地方。
+ */
 function desktopBase(root) {
-  return join(root, 'AppData', 'Local', 'OpenAI', 'Codex', 'bin')
+  return process.platform === 'win32'
+    ? join(root, 'AppData', 'Local', 'OpenAI', 'Codex', 'bin')
+    : join(root, '.codex', 'bin')
 }
 
 test('已知目录里有多个 build：取 mtime 最新的那个', async () => {
