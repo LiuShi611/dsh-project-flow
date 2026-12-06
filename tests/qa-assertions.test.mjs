@@ -127,9 +127,13 @@ test('白名单：放行的命令连参数一起交出来，命令名去路径�
   assert.equal(ok.denied, false)
   assert.equal(ok.name, 'node')
   assert.deepEqual(ok.args, ['-e', 'process.exit(0)'])
-  // 带路径的写法不再只看名字：PATH 之外的 C:\tools\node.exe 名字也叫 node，
-  // 但它不是这台机器真正那份 node，放行等于任何同名二进制都能跑。
-  const outside = checkDenial('C:\\tools\\node.exe -v', allowed)
+  // 带路径的写法不再只看名字：PATH 之外那份也叫 node，但它不是这台机器真正
+  // 那份，放行等于任何同名二进制都能跑。
+  //
+  // 样本按平台来：`C:\tools\node.exe` 在 Linux 上不是绝对路径，拿它验
+  // 「PATH 之外的路径」验的不是同一件事——会走成「名字里有反斜杠」那条分支。
+  const outsidePath = process.platform === 'win32' ? 'C:\\tools\\node.exe' : '/opt/evil/node'
+  const outside = checkDenial(`${outsidePath} -v`, allowed)
   assert.equal(outside.denied, true)
   assert.match(outside.reason, /路径/u)
   // 真实的那份 node（process.execPath）必须照旧放行：本机 node 不在 PATH 里，

@@ -367,6 +367,12 @@ async function cmdDoctor(args) {
   } else {
     lines.push(`结论：还有 ${blockers.length} 件要处理：`)
     for (const item of blockers) lines.push(`  - ${item}`)
+    // 有 blocker 时更要给下一步。以前这里只列问题就走人，读完还是不知道
+    // 该先干哪件事——CI 上（没有 codex）跑出来就是这个样子。
+    lines.push('')
+    lines.push('下一步 —— 按上面几条逐个解决，再跑一次 flow doctor 确认；'
+      + '只缺 codex 的话，装完 Codex CLI 或者用 CODEX_CLI_PATH 指过去就行，'
+      + 'DSH 插件本身不依赖它。')
   }
   process.stdout.write(`${lines.join('\n')}\n`)
   process.exit(blockers.length === 0 ? 0 : 1)
