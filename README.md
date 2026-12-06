@@ -128,17 +128,37 @@ PASS｜停在第 4 阶
   回滚：可用，4 张快照
 ```
 
-常用参数：`--model`（留空用 codex 自己的配置）、`--sandbox read-only|workspace-write|danger-full-access`（默认 workspace-write）、`--mode safe|quick`、`--max-rework`。
+常用参数：`--model`（留空用 codex 自己的配置）、`--sandbox read-only|workspace-write|danger-full-access`（默认 workspace-write）、`--mode safe|quick`、`--max-rework`、`--strict-verification`、`--allow-unverified`。
 
 `--dry-run` 只检查环境，不起子会话、不花钱。
 
 图片能传：prompt 里的 image 块会落盘成临时文件、用 `-i` 交给 codex。认不出来的块（比如只有 mime 没有数据）会被跳过，并在 stderr 明说「有几张没传过去」——不会安静地丢。
 
-退出码：0 = 验收通过，1 = 没过或出错，2 = 用法错误。
+退出码：0 = 验收通过，1 = 没过或出错，2 = 用法错误。加 `--strict-verification` 之后「没有外部测试」也返回 1。
 
 codex 自己会报真实 token 用量，跟插件的字符估算一起打印出来——两个数分开看，估算值不是账单。
 
-**这两个数差多少**：一个三阶任务（规划 + 实施 + 质检），插件按字符估出约 2200 token，codex 实报 11 万到 12 万，**差 50 倍上下**。大头是系统提示词、工具调用往返和每轮重发的上下文——那些不进我们数的字符里。所以 `budgetUsd` 那个上限别当真：它拿估算值算的，实际花得比它显示的快得多。真要控成本，看 codex 自己报的那个数。
+**这两个数差多少**：一个三阶任务（规划 + 实施 + 质检），插件按字符估出约 2200 token，codex 实报 11 万到 12 万，**差 50 倍上下**。大头是系统提示词、工具调用往返和每轮重发的上下文——那些不进我们数的字符里。
+
+### 预算按哪个数卡
+
+0.14.0 起 `budgetUsd` 真的按实报控了。每次起子会话之前，插件先把宿主报的用量喂进预算器，再把估算和实报**取大的那个**去和上限比。
+
+取大而不是取某一个，因为两边各有洞：估算漏掉系统提示词和工具往返，明显偏低；实报是滞后的，当前这一轮还在飞的时候它还没更新。
+
+超了就停，而且**不做故障复核**——复核问的是「活干完了没有」，预算超限问的是「还能不能再花」，产物刚好达标也照样停。这一轮已经写下的东西留着，回滚或继续由你决定。
+
+证据包里 `cost_incurred.budget` 三个数分开摆：`estimated_usd`（插件估的）、`actual_usd`（宿主实报，没报就是 `null`）、`enforced_usd`（熔断真正拿来比的那个）。`basis` 说明这次卡在哪一边。只给一个数的话，事后没法判断「这一轮到底控住没有」。
+
+### 看报告
+
+```sh
+flow report                       # markdown，打到终端
+flow report --format html --out r.html
+flow report --format json         # 原样吐证据包
+```
+
+只读 `Completion_Evidence.json` 和 `state.json`，不改任何东西。HTML 是单文件、样式内联、不引外部资源，双击就开，离线也能看，带一个「复制结果摘要」按钮。适合贴进 PR、发给评审、或者现场打开。
 
 ## 用法
 

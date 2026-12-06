@@ -90,6 +90,8 @@ checkStdoutTailChars: config.checkStdoutTailChars ?? 8000,
 // 默认值必须和 schema 里的一致，否则 settingsOf() 把这键读成 undefined，
 // pipeline 里的 `=== true` 判断就永远落到「不许」，配置文件写什么都无效。
 allowUnverified: config.allowUnverified === true,
+// 严格验收：只认「外部测试真跑过且过」。默认 false，跟 schema 对齐。
+strictVerification: config.strictVerification === true,
 }
 }
 

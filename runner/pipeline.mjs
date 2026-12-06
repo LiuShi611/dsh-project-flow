@@ -26,6 +26,8 @@ import { fileSha256, messageOf, normalizePaths, nowIso, parseJsonBlock, stateDir
 import { attemptFiles, snapshotCommand, snapshotDiff, takeSnapshot } from '../snapshot/repo.mjs'
 import { listFiles, previewImageParts } from '../workspace/panel.mjs'
 import { hitsForbidden, stageModelOf } from '../workspace/paths.mjs'
+// 只借一个故障码常量：预算超限和别的熔断要分开处置，靠字符串比对太脆。
+import { FAULT } from '../watchdog.mjs'
 
 export function createPipeline(ctx) {
 
@@ -121,6 +123,10 @@ export function createPipeline(ctx) {
       retryDelayMs: settings.stageRetryDelayMs,
       timeoutMs: settings.stageTimeoutMs,
       onAttempt: attempt => {
+        // 先把宿主报的真实用量喂进去，再让预算器判断。
+        // 顺序不能反：反了的话这次判断用的还是上一次的估算，而 Codex 那边
+        // 实报能比估算大 50 倍——差一步就等于白控。
+        if (typeof ctx?.usage === 'function') watchdog?.syncUsage(ctx.usage())
         // 每次 API 调用前查一次预算；超了直接抛，runStage 不会重试。
         watchdog?.beforeAttempt(extra.prompt)
         bumpAttempt(extra.stageKey, attempt)
@@ -187,6 +193,9 @@ export function createPipeline(ctx) {
             totalTokens: snap.totalTokens,
             tokens: snap.tokens,
             breakdown: snap.breakdown,
+            // 预算的三个数：估的、实报的、最后拿哪个卡的。
+            // 只有第一个数的时候，事后没法判断「这轮到底控住没有」。
+            budget: watchdog.budget,
             updatedAt: nowIso(),
           },
         })
@@ -261,6 +270,8 @@ export function createPipeline(ctx) {
             acceptableRisks: fromFile.length > 0 ? fromFile : acceptableRisks,
           },
           assumptions: confirmation?.assumptions ?? [],
+          // 预算这块交给证据包：限多少、估了多少、实报多少、最后拿哪个卡的。
+          budget: watchdog?.budget,
           // 这一轮是在什么环境里跑出来的。只写 project 和 timestamp 不够——
           // 别人拿到证据包要能复现，就得知道宿主、版本、模型、沙箱。
           execution: {
@@ -668,18 +679,27 @@ export function createPipeline(ctx) {
 
           // 用户主动叫停的例外：那是人叫的停，自动把它「修好」再跑起来等于不听人话。
           const userStopped = signal?.aborted === true && watchdog?.fault === undefined
+          // 预算超限也不复核。
+          //
+          // 复核问的是「活干完了没有」，预算超限问的是「还能不能再花」——两件事。
+          // 产物刚好达标就按完成继续往下走，等于用「这一步做完了」回答「还能不能花」，
+          // 下一阶的开销照走，上限白设。0.14.0 之前预算按字符估，几乎不可能真超，
+          // 这个洞一直没暴露；实报接进来之后它会变成常态。
+          const budgetStopped = watchdog?.fault?.code === FAULT.BUDGET
           // 这一轮到底写了没有。光跑 check 会漏掉「什么都没干、但旧状态就满足
           // 判据」那种情况——2026-12-06 的 hello-demo2 就是这么拿到假 PASS 的。
           // 快照关了（before 为空）就传 undefined，让它沿用老行为，别凭猜误杀。
           const touched = before === '' ? undefined : await attemptFiles(cwd, project, before, [])
           const reconciled = userStopped
             ? { ok: false, verdict: 'CANCELLED', reason: '用户取消，不做复核' }
-            : await reconcileAfterFault({
-              requirementText: (await readArtifact(cwd, project, ARTIFACT.requirement)) ?? '',
-              cwd,
-              settings,
-              changedFiles: touched,
-            })
+            : budgetStopped
+              ? { ok: false, verdict: 'BUDGET_EXCEEDED', reason: '预算超限，不做复核——产物就算达标，也不再花下一次' }
+              : await reconcileAfterFault({
+                requirementText: (await readArtifact(cwd, project, ARTIFACT.requirement)) ?? '',
+                cwd,
+                settings,
+                changedFiles: touched,
+              })
 
           if (reconciled.ok === true) {
             // 产物达标：按「实施已完成」继续往下走，进质检。

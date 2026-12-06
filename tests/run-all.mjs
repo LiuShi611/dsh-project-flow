@@ -37,6 +37,8 @@ const SUITES = [
   ['codex 自动发现', 'codex-discovery.test.mjs'],
   ['CLI 入口：doctor / init / run', 'flow-cli.test.mjs'],
   ['账单与退出码', 'receipt.test.mjs'],
+  ['预算熔断（估算 + 实报）', 'budget.test.mjs'],
+  ['报告渲染', 'report-render.test.mjs'],
   ['summary 与返工上限', 'pipeline-summary.test.mjs'],
   ['状态栏看哪个目录', 'watch-root.test.mjs'],
   ['质检读预览图的路径', 'preview-path.test.mjs'],

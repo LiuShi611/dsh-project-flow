@@ -428,7 +428,7 @@ export async function buildEvidence(input) {
   const {
     project, artifacts, startedAt,
     intent, requirements,
-    test, cost, counters, files, qa, assumptions, execution,
+    test, cost, counters, files, qa, assumptions, execution, budget,
   } = input
 
   const risks = [...new Set([
@@ -483,6 +483,28 @@ export async function buildEvidence(input) {
       // 两种情况的说法不一样，见上面 usageNote 的注释。
       method: 'estimated_from_characters',
       precision_note: usageNote,
+
+      /**
+       * 预算这块单独说清楚。
+       *
+       * 三个数分开摆，因为它们经常不是一回事：
+       *   estimated_usd  插件按字符估的（会明显偏低）
+       *   actual_usd     宿主报的真账，宿主不报就是 null
+       *   enforced_usd   熔断时真正拿来比的那个数 —— 取上面两个里大的
+       *
+       * basis 说明这次卡在哪一边。只有 estimated_usd 一个数的时候，
+       * 读者没法判断「这轮到底控住没有」，所以这一格必须有。
+       */
+      budget: budget === null || budget === undefined ? null : {
+        limit_usd: numOr(budget.limit_usd, 0),
+        estimated_usd: numOr(budget.estimated_usd, 0),
+        actual_usd: budget.actual_usd === null || budget.actual_usd === undefined
+          ? null
+          : numOr(budget.actual_usd, 0),
+        enforced_usd: numOr(budget.enforced_usd, 0),
+        basis: typeof budget.basis === 'string' ? budget.basis : 'estimated',
+        exceeded: budget.exceeded === true,
+      },
     },
 
     // 3
@@ -577,6 +599,11 @@ function sumOf(list, key) {
     if (typeof value === 'number' && Number.isFinite(value)) total += value
   }
   return total
+}
+
+/** 是数就用，不是就用兜底。JSON 里出现 NaN / Infinity 会让整份证据包读不了。 */
+function numOr(value, fallback) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
 
 /**

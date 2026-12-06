@@ -442,6 +442,16 @@ export class BudgetBreaker {
    */
   #byModel = new Map()
   #current = ''
+  /**
+   * 宿主实报的累计用量。
+   *
+   * 这一格是 0.14.0 加的核心：以前预算只看按字符估出来的 token，而宿主
+   * （Codex）每个 turn 结束都在 `turn.completed` 里报真账。两个数量级差 50 倍
+   * ——估 2200、实报 11 万——预算就成了摆设：插件觉得还很宽裕，实际早超了。
+   *
+   * 现在两边都记，判断时取大的那个。宁可早停，也不要在超支之后才发现。
+   */
+  #actual = { input: 0, output: 0, cached: 0, turns: 0, seen: false }
 
   constructor({ limitUsd, priceTable, cnyRate }) {
     this.#limitUsd = limitUsd
@@ -560,13 +570,102 @@ export class BudgetBreaker {
     return { input: this.#input, output: this.#output }
   }
 
+  /**
+   * 收下宿主报的真实用量。
+   *
+   * 传进来的是**累计值**（codex 的 turn.completed 每轮带一份累计 usage），
+   * 所以这里覆盖，不累加——累加会把它越算越大，第二次就熔断了。
+   *
+   * 拿不到就返回 false，让调用方知道这条信息没进来；返回 true 才说明这一格可用。
+   */
+  syncActual(usage) {
+    if (usage === null || usage === undefined || typeof usage !== 'object') return false
+    const num = value => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0)
+    const input = num(usage.input ?? usage.input_tokens)
+    const output = num(usage.output ?? usage.output_tokens)
+    const cached = num(usage.cached ?? usage.cached_input_tokens)
+    const turns = num(usage.turns)
+    // 一个字都没报过，就是没数据。别拿全 0 覆盖掉之前记下来的真账。
+    if (input === 0 && output === 0 && turns === 0) return false
+    this.#actual = { input, output, cached, turns, seen: true }
+    return true
+  }
+
+  /** 宿主到底报过用量没有。报告里要区分「0 消耗」和「不知道」。 */
+  get hasActual() {
+    return this.#actual.seen
+  }
+
+  /**
+   * 实报换算成钱。
+   *
+   * 缓存命中那部分按输入价的一半算。各家对 cached input 的折扣不一样
+   * （有的九折、有的一折），取一半是个折中——这个数只用来和预算比，
+   * 真要精确账单还得看宿主自己的账单页。
+   */
+  get actualUsd() {
+    if (!this.#actual.seen) return 0
+    const price = this.#effective()
+    const fresh = Math.max(0, this.#actual.input - this.#actual.cached)
+    return (fresh / 1e6) * price.input
+      + (this.#actual.cached / 1e6) * price.input * 0.5
+      + (this.#actual.output / 1e6) * price.output
+  }
+
+  /**
+   * 预算判断用的那个数：估算和实报取大的。
+   *
+   * 取大而不是取某一个：估算漏掉了系统提示词和工具往返（实测差 50 倍），
+   * 实报则是滞后的（当前这一轮还在飞的时候它还没更新）。任何一个单独用都有洞。
+   */
+  get enforcedUsd() {
+    return Math.max(this.spentUsd, this.actualUsd)
+  }
+
+  /** 这次判断依据的是哪一边，报告里要写清楚。 */
+  get basis() {
+    if (!this.#actual.seen) return 'estimated'
+    return this.actualUsd > this.spentUsd ? 'actual' : 'estimated'
+  }
+
+  /**
+   * 预算这块的完整说法，给证据包用。
+   *
+   * 三个数分开摆：估了多少、实报多少、最后拿哪个去卡的。混成一个数就说不清了。
+   */
+  get report() {
+    return {
+      limit_usd: this.#limitUsd,
+      estimated_usd: Number(this.spentUsd.toFixed(6)),
+      actual_usd: this.#actual.seen ? Number(this.actualUsd.toFixed(6)) : null,
+      enforced_usd: Number(this.enforcedUsd.toFixed(6)),
+      basis: this.basis,
+      estimated_tokens: { input: this.#input, output: this.#output },
+      actual_tokens: this.#actual.seen
+        ? {
+          input: this.#actual.input,
+          output: this.#actual.output,
+          cached: this.#actual.cached,
+          turns: this.#actual.turns,
+        }
+        : null,
+      exceeded: this.enforcedUsd >= this.#limitUsd,
+    }
+  }
+
   /** 超了就抛。onAttempt 里调用，等于每次 API 调用前查一次。 */
   assert() {
-    const spent = this.spentUsd
-    if (spent >= this.#limitUsd) {
+    const enforced = this.enforcedUsd
+    if (enforced >= this.#limitUsd) {
+      const spent = `累计约 $${enforced.toFixed(4)}（¥${(enforced * this.#cnyRate).toFixed(2)}），已到上限 $${this.#limitUsd}`
+      const why = this.basis === 'actual'
+        ? `按宿主实报的 ${this.#actual.input + this.#actual.output} token（${this.#actual.turns} 轮）算的`
+        : this.#actual.seen
+          ? `按字符估算的 ${this.#input + this.#output} token 算的（实报那边更便宜）`
+          : `按字符估算的 ${this.#input + this.#output} token 算的——宿主没报真实用量，只能估`
       throw new WatchdogFault(
         FAULT.BUDGET,
-        `累计约 $${spent.toFixed(4)}（¥${this.spentCny.toFixed(2)}），已到上限 $${this.#limitUsd}（按字符估算，不是账单精确值）`,
+        `${spent}。这次是${why}。估算和实报取大的那个，宁可早停。`,
       )
     }
   }
@@ -654,6 +753,26 @@ export class Watchdog {
   /** 逐模型账单。收尾时写进 state.json，也是 /flow-cost 的输出。 */
   get breakdown() {
     return this.#budget.breakdown
+  }
+
+  /**
+   * 把宿主报的真实用量喂给预算器。
+   *
+   * 谁调：pipeline 在每次 attempt 之前。宿主不报用量（DSH 那条路）时
+   * 这个方法什么都不会发生，预算退回纯估算，跟以前一样。
+   */
+  syncUsage(usage) {
+    return this.#budget.syncActual(usage)
+  }
+
+  /** 预算这块的完整说法：估了多少、实报多少、拿哪个卡的。证据包用。 */
+  get budget() {
+    return this.#budget.report
+  }
+
+  /** 这次判断依据的是估算还是实报。 */
+  get budgetBasis() {
+    return this.#budget.basis
   }
 
   /** 累计 token 估算，完成证据包用。 */

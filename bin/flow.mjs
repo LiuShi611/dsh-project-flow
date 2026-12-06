@@ -33,7 +33,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { configure, settingsOf } from '../config/settings.mjs'
@@ -41,6 +41,7 @@ import { createPipeline } from '../runner/pipeline.mjs'
 import { createCodexCtx, findCodexBinary } from '../host/codex.mjs'
 import { Watchdog } from '../watchdog.mjs'
 import { exitCodeOf, report } from './receipt.mjs'
+import { renderHtml, renderMarkdown } from './report.mjs'
 import { stateDir, stripBom } from '../shared/util.mjs'
 
 const SANDBOX_MODES = ['read-only', 'workspace-write', 'danger-full-access']
@@ -68,6 +69,7 @@ function usage(code = 0) {
   flow doctor                     检查环境：node / codex / 依赖 / 目录 / 配置
   flow init                       写一份能直接跑的任务书模板
   flow run [选项]                  跑一次
+  flow report [选项]               把证据包渲染成 md / html / json
 
 run 的选项
   --spec <文件>      任务书 JSON。不给就在工作目录里找 task.json
@@ -80,10 +82,23 @@ run 的选项
   --max-rework <n>   最多返工几次，默认 2
   --allow-unverified 一条 check 都没有时，允许按质检的判断算过
                      默认不许：没有可执行判据就不判 PASS，停机等补判据
+  --strict-verification
+                     只认「外部测试真跑过且过」。没有外部测试也算失败（退出码 1）。
+                     默认不严格：那种情况退出码 0，但报告上写明「外部测试没验」。
+                     CI 里跑、或者要把结论当门禁用时打开这个。
   --dry-run          只检查环境，不起子会话、不花钱
   -h, --help         看这个
 
-退出码：0 = 验收通过（含「过但没跑外部测试」），1 = 没过或出错，2 = 用法错误
+退出码：0 = 验收通过（含「过但没跑外部测试」，严格模式下不给 0），
+        1 = 没过或出错，2 = 用法错误
+
+report 的选项
+  --project <名字>   不给就按工作目录名找，只有一个项目时自动取它
+  --format <格式>    md（默认）/ html / json
+  --out <文件>       写到文件而不是打到终端
+  --cwd <目录>       工作目录，默认当前目录
+
+report 只读证据包（Completion_Evidence.json）和 state.json，不改任何东西。
 `
   process.stdout.write(text)
   process.exit(code)
@@ -98,7 +113,8 @@ function parseArgs(argv) {
       continue
     }
     const key = token.slice(2)
-    if (key === 'dry-run' || key === 'help' || key === 'force' || key === 'allow-unverified') {
+    if (key === 'dry-run' || key === 'help' || key === 'force' || key === 'allow-unverified'
+      || key === 'strict-verification') {
       out[key] = true
       continue
     }
@@ -521,9 +537,11 @@ async function cmdRun(args) {
   // 只有没跑到第 4 阶、拿不到那份清单时，才退回数工作区——这时候口径不一样，
   // 报告里会标出来，免得人以为两个数是一回事。
   const fromRun = Number.isInteger(result?.filesChanged) ? result.filesChanged : undefined
+  const strict = args['strict-verification'] === true || settings.strictVerification === true
   process.stdout.write(report(result, {
     files: fromRun === undefined ? filesChangedOf(cwd) : fromRun,
     filesFromRun: fromRun !== undefined,
+    strict,
     rollback: rollbackOf(cwd, project),
   }))
 
@@ -540,7 +558,90 @@ async function cmdRun(args) {
   }
   process.stdout.write(`\n产物：${stateDir(cwd, project)}\n`)
   // 三态验收：只有「测试跑过且挂」算失败（见 receipt.mjs 的 exitCodeOf）。
-  process.exit(exitCodeOf(result))
+  // 严格模式把「没验外部测试」也算失败。
+  process.exit(exitCodeOf(result, { strict }))
+}
+
+// ── report ────────────────────────────────────────────────
+
+const REPORT_FORMATS = new Set(['md', 'markdown', 'html', 'json'])
+
+function readJsonFile(path) {
+  try {
+    return JSON.parse(stripBom(readFileSync(path, 'utf8')))
+  } catch {
+    // 文件不在、或者半截 JSON（写的时候被杀）——两种情况都当「没有」
+    return undefined
+  }
+}
+
+/**
+ * 猜用户要看哪个项目。
+ *
+ * 顺序：--project → 工作目录同名 → 只有一个项目就用它。
+ * 有多个又没指名时不猜，列出来让他自己挑——猜错了会渲染出别人那份报告，
+ * 那种错误比报错难发现得多。
+ */
+function pickProject(cwd, args) {
+  if (typeof args.project === 'string' && args.project !== '') return { project: args.project, dirs: [] }
+  const base = join(cwd, '.project-flow')
+  if (!existsSync(base)) return { project: '', dirs: [] }
+  const dirs = readdirSync(base, { withFileTypes: true })
+    .filter(entry => entry.isDirectory())
+    .map(entry => entry.name)
+  const named = basename(cwd)
+  if (dirs.includes(named)) return { project: named, dirs }
+  if (dirs.length === 1) return { project: dirs[0], dirs }
+  return { project: '', dirs }
+}
+
+function cmdReport(args) {
+  const cwd = resolve(typeof args.cwd === 'string' ? args.cwd : process.cwd())
+  const formatRaw = typeof args.format === 'string' ? args.format.toLowerCase() : 'md'
+  if (!REPORT_FORMATS.has(formatRaw)) {
+    process.stderr.write(`不认识的格式：${formatRaw}。可用的：md / html / json\n`)
+    process.exit(2)
+  }
+
+  const picked = pickProject(cwd, args)
+  if (picked.project === '') {
+    const list = picked.dirs.length === 0
+      ? `（${join(cwd, '.project-flow')} 不存在，或者里面没有项目）`
+      : `现有的：${picked.dirs.join('、')}`
+    process.stderr.write(`不知道要看哪个项目。用 --project <名字> 指定。\n${list}\n`)
+    process.exit(2)
+  }
+
+  const dir = stateDir(cwd, picked.project)
+  const evidence = readJsonFile(join(dir, 'Completion_Evidence.json'))
+  if (evidence === undefined) {
+    process.stderr.write(
+      `这个项目还没有证据包：${dir}\n`
+      + '证据包只在质检通过之后才生成，跑到验收再来看。\n'
+      + '（中途停下的情况看 Next_Step.md，那里写着停在哪、为什么停。）\n',
+    )
+    process.exit(2)
+  }
+  const meta = { state: readJsonFile(join(dir, 'state.json')) ?? {} }
+
+  let text
+  if (formatRaw === 'json') text = `${JSON.stringify(evidence, null, 2)}\n`
+  else if (formatRaw === 'html') text = renderHtml(evidence, meta)
+  else text = renderMarkdown(evidence, meta)
+
+  if (typeof args.out === 'string' && args.out !== '') {
+    const target = resolve(cwd, args.out)
+    try {
+      writeFileSync(target, text, 'utf8')
+    } catch (error) {
+      const { kind, next } = classifyError(error)
+      process.stderr.write(`写不了 ${target}（${kind}）：${error?.message ?? error}\n下一步：${next}\n`)
+      process.exit(2)
+    }
+    process.stdout.write(`${target} 写好了（${formatRaw}，${text.length} 字符）\n`)
+    return
+  }
+  process.stdout.write(text)
 }
 
 async function main() {
@@ -551,7 +652,8 @@ async function main() {
   if (command === 'doctor') return cmdDoctor(args)
   if (command === 'init') return cmdInit(args)
   if (command === 'run') return cmdRun(args)
-  process.stderr.write(`不认识的子命令：${command}\n\n可用的：doctor、init、run\n`)
+  if (command === 'report') return cmdReport(args)
+  process.stderr.write(`不认识的子命令：${command}\n\n可用的：doctor、init、run、report\n`)
   usage(2)
 }
 

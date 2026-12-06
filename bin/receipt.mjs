@@ -52,10 +52,14 @@ export function verificationLine(result) {
  * 原来只有 PASS 和「其他一律 toUpperCase」两档，于是「质检过了但测试挂了」
  * 会被印成一个 PASS，报告里同时写着「测试 未通过」——同一个屏幕两种说法。
  */
-export function badgeOf(outcome) {
+export function badgeOf(outcome, options = {}) {
   const text = String(outcome ?? '?')
   if (text === 'passed') return 'PASS'
-  if (text === 'passed_unverified') return 'PASS｜外部测试没验'
+  // 严格模式下「没验外部测试」不再是「过但没验」，就是没过。
+  // 抬头也得跟着变，否则退出码 1 配一个 PASS 开头，CI 日志里更糊涂。
+  if (text === 'passed_unverified') {
+    return options.strict === true ? 'FAIL｜没有外部测试（严格模式）' : 'PASS｜外部测试没验'
+  }
   if (text === 'test_failed') return 'FAIL｜质检过了但测试没过'
   return text.toUpperCase()
 }
@@ -63,13 +67,19 @@ export function badgeOf(outcome) {
 /**
  * 退出码。
  *
- * 只有「测试真跑过且挂了」算失败。`passed_unverified` 给 0：判据层确实验过了
- * （能走到 PASS 说明没有 unverified 的断言），缺的只是项目级测试——那是证据
- * 不完整，不是这次改动有问题。把它也算成 1，纯文档项目就永远返回失败。
+ * 只有「测试真跑过且挂了」算失败。`passed_unverified` 默认给 0：判据层确实
+ * 验过了（能走到 PASS 说明没有 unverified 的断言），缺的只是项目级测试——
+ * 那是证据不完整，不是这次改动有问题。把它也算成 1，纯文档项目就永远返回失败。
+ *
+ * 但 CI 和评审看的不是这个语境：一个 exit 0 在他们眼里就是「验证通过」。
+ * 所以给一个严格模式（`--strict-verification` / `strictVerification` 配置），
+ * 只认「外部测试真跑过且过」，其余一律 1。普通模式不受影响。
  */
-export function exitCodeOf(result) {
+export function exitCodeOf(result, options = {}) {
   const outcome = result?.outcome
-  return outcome === 'passed' || outcome === 'passed_unverified' ? 0 : 1
+  if (outcome === 'passed') return 0
+  if (outcome === 'passed_unverified') return options.strict === true ? 1 : 0
+  return 1
 }
 
 /**
@@ -95,7 +105,7 @@ export function filesLine(extras = {}) {
 export function report(result, extras = {}) {
   const lines = []
   const outcome = String(result.outcome ?? '?')
-  const badge = badgeOf(outcome)
+  const badge = badgeOf(outcome, { strict: extras.strict === true })
   lines.push('')
   lines.push(`${badge}｜停在第 ${result.stage ?? '?'} 阶`)
 

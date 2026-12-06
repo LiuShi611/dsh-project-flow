@@ -178,4 +178,14 @@ export const Config = z.object({
    * --allow-unverified）就回到老行为。但那是明示的例外，不是默认的宽松。
    */
   allowUnverified: z.boolean().default(false),
+  /**
+   * 严格验收：只认「外部测试真跑过且过」。
+   *
+   * 默认 false —— 没跑外部测试时退出码给 0，报告上写明「外部测试没验」。
+   * 打开之后那种情况退出码 1，抬头也从 PASS 变成 FAIL。
+   *
+   * 给两种场合用：CI 里拿退出码当门禁，或者评审要把结论当合同看的时候。
+   * 平时开着它会让纯文档项目永远红，所以默认关。
+   */
+  strictVerification: z.boolean().default(false),
 })

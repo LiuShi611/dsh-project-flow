@@ -11,7 +11,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -187,5 +187,99 @@ test('doctor 在结论里给出下一步，而不是只列问题', () => {
   scratch(dir => {
     const result = run(['doctor', '--cwd', dir], dir)
     assert.match(result.out, /下一步/u)
+  })
+})
+
+// ── report ──────────────────────────────────────────────
+//
+// 渲染逻辑本身在 report-render.test.mjs 里验；这里验的是「命令这条路」：
+// 找不到项目说什么、格式写错怎么办、--out 真的落盘。
+
+const EV = {
+  schema_version: 2,
+  project: 'demo',
+  generated_at: '2026-12-06T00:00:00.000Z',
+  requirement_met: false,
+  requirement_source: { kind: 'external_test', ran: true, command: 'npm test', exit_code: 1, duration_ms: 10 },
+  cost_incurred: { total_tokens: 100, estimated_usd: 0.001, estimated_cny: 0.007 },
+  retry_count: { total: 0, reworks: 0 },
+  files_modified: [],
+  remaining_risks: [],
+  context: { intent: '改一下', requirement_count: 1 },
+  execution: { host: 'codex', mode: 'safe', usage: null },
+}
+
+function writeEvidence(dir, project, evidence) {
+  const projectDir = join(dir, '.project-flow', project)
+  mkdirSync(projectDir, { recursive: true })
+  writeFileSync(join(projectDir, 'Completion_Evidence.json'), JSON.stringify(evidence, null, 2), 'utf8')
+}
+
+test('report：没有 .project-flow 时说清要指定哪个项目', () => {
+  scratch(dir => {
+    const result = run(['report'], dir)
+    assert.equal(result.code, 2)
+    assert.match(result.err, /--project/u)
+  })
+})
+
+test('report：默认输出 markdown，结论在第一行', () => {
+  scratch(dir => {
+    writeEvidence(dir, 'demo', EV)
+    const result = run(['report', '--project', 'demo'], dir)
+    assert.equal(result.code, 0)
+    assert.match(result.out, /^# 交付报告：demo/mu)
+    assert.match(result.out, /测试未通过/u)
+  })
+})
+
+test('report --format json 吐的就是证据包本身', () => {
+  scratch(dir => {
+    writeEvidence(dir, 'demo', EV)
+    const result = run(['report', '--project', 'demo', '--format', 'json'], dir)
+    assert.equal(result.code, 0)
+    const parsed = JSON.parse(result.out)
+    assert.equal(parsed.project, 'demo')
+    assert.equal(parsed.requirement_met, false)
+  })
+})
+
+test('report --format html --out 真的落盘', () => {
+  scratch(dir => {
+    writeEvidence(dir, 'demo', EV)
+    const result = run(['report', '--project', 'demo', '--format', 'html', '--out', 'r.html'], dir)
+    assert.equal(result.code, 0)
+    const html = readFileSync(join(dir, 'r.html'), 'utf8')
+    assert.match(html, /^<!doctype html>/u)
+    assert.match(result.out, /写好了/u)
+  })
+})
+
+test('report：有多个项目又没指定时报错，并把名字列出来', () => {
+  scratch(dir => {
+    writeEvidence(dir, 'aaa', EV)
+    writeEvidence(dir, 'bbb', EV)
+    const result = run(['report'], dir)
+    assert.equal(result.code, 2)
+    assert.match(result.err, /aaa/u)
+    assert.match(result.err, /bbb/u)
+  })
+})
+
+test('report：项目还没证据包时说清证据包什么时候才生成', () => {
+  scratch(dir => {
+    mkdirSync(join(dir, '.project-flow', 'empty'), { recursive: true })
+    const result = run(['report', '--project', 'empty'], dir)
+    assert.equal(result.code, 2)
+    assert.match(result.err, /质检通过之后/u)
+  })
+})
+
+test('report：不认识的格式当场拒，别默默输出别的', () => {
+  scratch(dir => {
+    writeEvidence(dir, 'demo', EV)
+    const result = run(['report', '--project', 'demo', '--format', 'pdf'], dir)
+    assert.equal(result.code, 2)
+    assert.match(result.err, /md \/ html \/ json/u)
   })
 })

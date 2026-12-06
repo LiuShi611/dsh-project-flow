@@ -40,6 +40,30 @@ test('什么都没有也算失败，不能默认成功', () => {
   assert.equal(exitCodeOf({}), 1)
 })
 
+// ── 严格模式 ──────────────────────────────────────────────
+//
+// CI 和评审看的是退出码：一个 exit 0 在他们眼里就是「验证通过」。
+// passed_unverified 默认给 0 是为了不误伤纯文档项目，但门禁场合需要另一套。
+
+test('严格模式：没有外部测试就算失败', () => {
+  assert.equal(exitCodeOf({ outcome: 'passed_unverified' }), 0)
+  assert.equal(exitCodeOf({ outcome: 'passed_unverified' }, { strict: true }), 1)
+})
+
+test('严格模式不影响另外两种结论', () => {
+  assert.equal(exitCodeOf({ outcome: 'passed' }, { strict: true }), 0)
+  assert.equal(exitCodeOf({ outcome: 'test_failed' }, { strict: true }), 1)
+})
+
+test('严格模式的抬头也换成失败，不能 exit 1 配一个 PASS 开头', () => {
+  const normal = badgeOf('passed_unverified')
+  const strict = badgeOf('passed_unverified', { strict: true })
+  assert.match(normal, /^PASS/u)
+  assert.match(strict, /^FAIL/u)
+  assert.match(strict, /严格模式/u)
+  assert.doesNotMatch(strict, /^PASS/u)
+})
+
 // ── 抬头 ──────────────────────────────────────────────────
 
 test('三种结论的抬头互不相同，且 test_failed 里没有 PASS 字样', () => {

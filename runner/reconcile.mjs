@@ -125,6 +125,12 @@ export function describeReconcile(result, { faultCode } = {}) {
     return `守护器熔断（${faultCode ?? '未知'}）后复核：产物已达标——${result.reason}。`
       + '按「实施已完成」处理，继续进质检；子会话没来得及收尾而已，活是真的干完了。'
   }
+  if (result?.verdict === 'BUDGET_EXCEEDED') {
+    // 复核问「活干完了没有」，预算超限问「还能不能再花」。产物达标也不续跑：
+    // 继续往下走就是下一阶的开销，那正是这个上限要拦住的东西。
+    return `预算超限，不作复核：${result.reason}。`
+      + '这一轮的产物先留着——回滚或继续由你决定，但流水不会再自己往下花钱。'
+  }
   if (result?.verdict === 'NO_CHANGE') {
     return `守护器熔断（${faultCode ?? '未知'}）后复核：${result.reason}。`
       + '不按「完成」放行——要么这活之前就干过了，要么判据验的是状态不是变化。'
