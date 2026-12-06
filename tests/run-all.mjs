@@ -99,7 +99,11 @@ if (bad.length > 0) {
   console.log('')
   for (const item of bad) {
     console.log(`── ${item.label}（${item.file}）失败片段 ──`)
-    console.log(item.text.split(/\r?\n/u).filter(line => /✖|Error|错误|失败|→/u.test(line)).slice(0, 12).join('\n'))
+    // 以前这里按关键词过滤、只留 12 行，结果只剩一排 `name: 'AssertionError'`——
+    // 真正有用的 actual / expected 全被滤掉了，在 CI 里等于没输出。
+    // node --test 把失败详情放在输出末尾，直接取尾部。
+    const lines = item.text.split(/\r?\n/u)
+    console.log(lines.slice(-40).join('\n'))
     console.log('')
   }
 }
