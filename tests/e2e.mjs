@@ -224,6 +224,10 @@ check('context.started_at 不是 null', () => r1.evidence?.context?.started_at !
 check('cost_incurred 有 method 说明', () => typeof r1.evidence?.cost_incurred?.method === 'string')
 check('返回值带了 evidence 路径', () => typeof r1.value.evidence === 'string' && r1.value.evidence !== '')
 check('evidenceDigest 不是空', () => typeof r1.value.evidenceDigest === 'string' && r1.value.evidenceDigest !== '')
+// 账单那行「改动文件」用这个数，跟证据包的 files_modified 同源。
+// 以前 CLI 自己跑 git status，会把开跑之前就没提交的改动算进去。
+check('返回值带上这轮改了几个文件（账单用这个数）', () =>
+  r1.value.filesChanged === 1)
 
 // ── 场景 2：测试命令返回非零 ──────────────────────────────
 

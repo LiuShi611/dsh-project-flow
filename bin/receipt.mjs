@@ -72,6 +72,25 @@ export function exitCodeOf(result) {
   return outcome === 'passed' || outcome === 'passed_unverified' ? 0 : 1
 }
 
+/**
+ * 「改动文件」那一行。
+ *
+ * 两个口径不能混：
+ *
+ *   filesFromRun  跑到第 4 阶了，数的是「这轮快照之间真的变了什么」，
+ *                 跟证据包 files_modified 同源。跑之前就没提交的改动不算。
+ *   extras.files  没跑到验收，只能数工作区当前脏文件——那个数包含开跑前
+ *                 就存在的改动，得在报告里说清楚，别让人以为是这轮改的。
+ *
+ * 都不是（不是 git 仓库）就说数不出来，不印 0 假装没改。
+ */
+export function filesLine(extras = {}) {
+  const count = extras.files
+  if (count === undefined || count === null) return '数不出来（工作目录不是 git 仓库）'
+  if (extras.filesFromRun === true) return `${count} 个（这轮）`
+  return `${count} 个（工作区当前，这轮没跑到验收）`
+}
+
 /** 把 pipeline 返回的东西压成给人看的一段。 */
 export function report(result, extras = {}) {
   const lines = []
@@ -88,7 +107,7 @@ export function report(result, extras = {}) {
   lines.push(`  判据：${checks.passed ?? dash}${checks.total === undefined ? '' : `/${checks.total}`} 条过`
     + (checks.failed === undefined ? '' : `（未过 ${checks.failed}，判不了 ${checks.unverified ?? 0}）`))
   lines.push(`  外部测试：${verificationLine(result)}`)
-  lines.push(`  改动文件：${extras.files === undefined ? '数不出来（工作目录不是 git 仓库）' : `${extras.files} 个`}`)
+  lines.push(`  改动文件：${filesLine(extras)}`)
   lines.push(`  返工：${result.rework ?? 0} 次`)
   lines.push(`  证据：${result.evidence === '' || result.evidence === undefined ? '（这一轮没生成）' : result.evidence}`)
   lines.push(`  回滚：${extras.rollback?.detail ?? '不知道'}`)

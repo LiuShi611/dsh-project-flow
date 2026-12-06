@@ -286,7 +286,10 @@ export function createPipeline(ctx) {
           ? (test.exitCode === 0 ? 'verified' : 'test_failed')
           : 'unverified'
         await logLine(cwd, project, `验收：${verification}（外部测试 ${test?.ran === true ? `退出码 ${test.exitCode}` : '没跑起来'}）`)
-        return { path, digest: evidenceSummary(built, path), verification, test }
+        // files 一起带出去：账单要的「改动文件」用这个，别让它自己去跑 git status。
+        // git status 数的是「工作区当前脏文件」，会把开跑之前就没提交的改动算进来；
+        // 这个数的是「这轮快照之间真的变了什么」，跟证据包 files_modified 同源。
+        return { path, digest: evidenceSummary(built, path), verification, test, files }
       } catch (error) {
         // 证据包生成失败不该把已经通过的验收打回去，但必须在日志里留痕
         await logLine(cwd, project, `证据包生成失败：${messageOf(error)}`)
@@ -296,6 +299,7 @@ export function createPipeline(ctx) {
           // 证据都没有，就没法声称验过。
           verification: 'unverified',
           test: undefined,
+          files: undefined,
         }
       }
     }
@@ -1394,6 +1398,9 @@ export function createPipeline(ctx) {
           issues,
           evidence: evidence?.path ?? '',
           evidenceDigest: evidence?.digest ?? '',
+          // 账单那一行「改动文件」用这个数。undefined 表示「这轮没算出文件清单」
+          // （证据包没落盘），跟「确实改了 0 个」是两件事，账单那边要分开说。
+          filesChanged: Array.isArray(evidence?.files) ? evidence.files.length : undefined,
           test: evidence?.test === undefined
             ? undefined
             : {

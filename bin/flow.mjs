@@ -517,8 +517,13 @@ async function cmdRun(args) {
     watchdog.dispose()
   }
 
+  // 「改动文件」优先用这轮快照之间算出来的数（跟证据包同源）。
+  // 只有没跑到第 4 阶、拿不到那份清单时，才退回数工作区——这时候口径不一样，
+  // 报告里会标出来，免得人以为两个数是一回事。
+  const fromRun = Number.isInteger(result?.filesChanged) ? result.filesChanged : undefined
   process.stdout.write(report(result, {
-    files: filesChangedOf(cwd),
+    files: fromRun === undefined ? filesChangedOf(cwd) : fromRun,
+    filesFromRun: fromRun !== undefined,
     rollback: rollbackOf(cwd, project),
   }))
 

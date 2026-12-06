@@ -17,7 +17,7 @@ import { sibling } from './paths.mjs'
 const mod = await import(
   pathToFileURL(sibling('bin/receipt.mjs')).href + `?t=${Date.now()}`
 )
-const { badgeOf, exitCodeOf, nextStepOf, report, verificationLine } = mod
+const { badgeOf, exitCodeOf, filesLine, nextStepOf, report, verificationLine } = mod
 
 // ── 退出码 ────────────────────────────────────────────────
 
@@ -128,4 +128,31 @@ test('提示里的下一步跟结论对得上', () => {
   assert.match(nextStepOf('passed_unverified'), /外部测试|testCommand/u)
   assert.match(nextStepOf('passed'), /收工/u)
   assert.notEqual(nextStepOf('test_failed'), nextStepOf('passed'))
+})
+
+// ── 改动文件那一行 ────────────────────────────────────────
+//
+// 两个口径混过：账单数 `git status`（工作区当前脏文件），证据包数这轮快照
+// 之间真的变了什么。一个项目如果开跑前就有未提交的改动，两个数就对不上——
+// 2026-12-06 真跑 codex 那次就是「2 个」对「1 个」，多出来的是 task.json
+// 那个本来就没跟踪的文件。
+
+test('跑到验收了：数的是这轮，标出来', () => {
+  assert.equal(filesLine({ files: 1, filesFromRun: true }), '1 个（这轮）')
+  assert.equal(filesLine({ files: 0, filesFromRun: true }), '0 个（这轮）')
+})
+
+test('没跑到验收：退回数工作区，口径要写明', () => {
+  const line = filesLine({ files: 3 })
+  assert.match(line, /^3 个/u)
+  assert.match(line, /工作区当前/u)
+  assert.match(line, /这轮没跑到验收/u)
+  // 不能让人以为这 3 个都是这轮改的
+  assert.doesNotMatch(line, /这轮）/u)
+})
+
+test('不是 git 仓库：说数不出来，不印 0', () => {
+  assert.match(filesLine({}), /数不出来/u)
+  assert.match(filesLine({ files: undefined, filesFromRun: false }), /数不出来/u)
+  assert.doesNotMatch(filesLine({}), /0 个/u)
 })
