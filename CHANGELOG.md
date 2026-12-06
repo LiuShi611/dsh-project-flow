@@ -6,6 +6,64 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
 ---
 
+## [0.14.1] - 2026-12-06
+
+加了 CI 之后跑出来的三个真 bug。它们都有同一个特点：**只有换个环境才现形**，本机永远不会碰到。
+
+### 1. `flow run` 的检查顺序错了
+
+codex 检查写在最前面。没装 codex 的机器上，任务书写错的真实原因会被「找不到 codex」盖住——用户按提示去装 codex，装完再跑，才发现真正的问题是第 3 条要求没写 check。
+
+这跟测试无关，是路径问题：本机装着 codex，这一行永远不触发。
+
+现在改成：
+
+```
+读任务书 → 读配置 → 查判据覆盖 → 查 codex → dry-run
+```
+
+谁的问题先说谁。任务书缺判据跟装没装 codex 无关，装 codex 也不是改任务书能解决的。
+
+### 2. `doctor` 有 blocker 时只列问题，不给下一步
+
+```diff
+  结论：还有 1 件要处理：
+    - 装 Codex CLI，或者用环境变量 CODEX_CLI_PATH 指到 codex 可执行文件。
++
++ 下一步 —— 按上面几条逐个解决，再跑一次 flow doctor 确认；只缺 codex 的话，
++ 装完 Codex CLI 或者用 CODEX_CLI_PATH 指过去就行，DSH 插件本身不依赖它。
+```
+
+只有全绿那条分支写了「下一步」，有缺项的那条反而没有。反了。
+
+### 3. `run-all` 把失败详情滤掉了
+
+失败片段按关键词过滤、只留 12 行，结果只剩一排 `name: 'AssertionError'`，`actual` / `expected` 全被滤掉。在 CI 里等于没有输出——看得出红，看不出为什么红。
+
+现在先打 TAP 的 `not ok` 用例名，再给尾部 40 行上下文。
+
+### 测试：五处 Windows 路径断言改成按平台造样本
+
+CI 第一轮在 Linux 上红了 6 套。其中 5 套不是代码问题，是断言里的路径样本只有 Windows 上有意义——`isAbsolute('C:\\work')` 在 Linux 上是 `false`，同一份断言会走去验「相对路径」那条分支，验的东西已经变了。
+
+| 文件 | 原来的样本 | 现在 |
+|---|---|---|
+| `flow-gate` | `C:\work`、`C:\Users\someone\流向` | 过一层 `P()`，盘符换根、反斜杠换正斜杠 |
+| `codex-discovery` | `%LOCALAPPDATA%\OpenAI\Codex\bin` | Windows 那套；其它平台用 `~/.codex/bin` |
+| `command-whitelist` | `D:/evil/node.exe`、`C:node.exe` | 加 `needWin`（这个变量早就定义了，只是三条断言一直没接上） |
+| `flow-create` | `C:\我就要这里` | 按平台造，两个平台验同一件事 |
+| `qa-assertions` | `C:\tools\node.exe` | Windows 用盘符路径，其它用 `/opt/evil/node` |
+
+没有一条是靠 skip 变绿的。
+
+`flow-cli` 的 `run()` 也改成注入假 codex（`CODEX_CLI_PATH` 指一个空文件）：CI 机器上没有 codex，所有走 `run` 的测试都会停在「找不到 codex」，那验的是环境不是代码。顺带把 `--dry-run` 那条的 `t.skip` 去掉了——以前本机没 codex 就跳过，等于这条路从来没在 Linux 上验过。
+
+### 结果
+
+45 套在 `ubuntu-latest` 和 `windows-latest` 上、node 20 和 22 下全过。共跑了 5 轮 CI 才全绿，前四轮每轮都揪出新的平台假设。
+
+---
+
 ## 持续集成（2026-12-06，不属于任何版本）
 
 `.github/workflows/test.yml`：ubuntu 和 windows 各跑 node 20 / 22，四个组合，每个都执行 `node tests/run-all.mjs`。
