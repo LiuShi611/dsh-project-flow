@@ -37,6 +37,7 @@ import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'no
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { configure, settingsOf } from '../config/settings.mjs'
+import { buildCheckEntries } from '../checks/requirement.mjs'
 import { createPipeline } from '../runner/pipeline.mjs'
 import { createCodexCtx, findCodexBinary } from '../host/codex.mjs'
 import { Watchdog } from '../watchdog.mjs'
@@ -442,22 +443,9 @@ async function cmdRun(args) {
 
   process.stdout.write(`宿主：codex（${bin}）\n`)
   process.stdout.write(`工作目录：${cwd}\n项目：${project}\n`)
-  process.stdout.write(`模型：${args.model ?? '（用 codex 自己的配置）'}\n`)
-  process.stdout.write(`沙箱：${args.sandbox ?? 'workspace-write'}\n`)
-  process.stdout.write(`模式：${args.mode ?? spec.mode ?? 'safe'}\n`)
-  process.stdout.write(`要求 ${spec.requirements.length} 条，判据 ${spec.checks.length} 条\n`)
 
-  if (args['dry-run'] === true) {
-    const dep = await dependencyOk()
-    if (!dep.ok) {
-      process.stderr.write(`\n依赖没装好：${dep.detail}\n`)
-      process.exit(2)
-    }
-    process.stdout.write('\n环境没问题（--dry-run：没起子会话，没花钱）\n')
-    return
-  }
-
-  // 读配置时别去碰 DSH 家的那一份：CLI 有自己的工作区，
+  // 配置先读：预检要用它（allowUnverified 可能写在配置文件里，不只在命令行），
+  // dry-run 也要把它算进去。读的时候别去碰 DSH 家的那一份——CLI 有自己的工作区，
   // 用户为 DSH 配的 flowRoot、模型路由在这里全无意义。
   process.env.DSH_HOME = join(cwd, '.flow-home')
   configure({
@@ -473,6 +461,55 @@ async function cmdRun(args) {
   // 于是 `--allow-unverified` 在「文件里写了 false」时就悄悄失效了——
   // 一个只对这一次生效的开关，被一份持久配置压掉，说不通。
   if (args['allow-unverified'] === true) settings.allowUnverified = true
+
+  process.stdout.write(`模型：${args.model ?? '（用 codex 自己的配置）'}\n`)
+  process.stdout.write(`沙箱：${args.sandbox ?? 'workspace-write'}\n`)
+  process.stdout.write(`模式：${args.mode ?? spec.mode ?? 'safe'}\n`)
+
+  /**
+   * 判据够不够，起子会话之前就要知道。
+   *
+   * 这个检查以前只住在第 4 阶：三条要求只写了两条判据，得等规划、实施、质检
+   * 三次子会话全烧完，才被告知「第 3 条没判据，判不了 PASS」。能提前发现的事
+   * 拖到最后，代价是整轮的钱。
+   */
+  const entries = buildCheckEntries(spec.requirements, spec.checks)
+  const covered = entries.filter(entry => entry.cmd !== '')
+  const uncovered = entries
+    .filter(entry => entry.cmd === '')
+    .map(entry => ({
+      req: entry.req,
+      text: String(spec.requirements[entry.req - 1] ?? '').split(/\r?\n/u)[0],
+    }))
+
+  process.stdout.write(`要求 ${spec.requirements.length} 条，有判据 ${covered.length} 条\n`)
+
+  if (uncovered.length > 0 && settings.allowUnverified !== true) {
+    process.stderr.write(
+      `\n有 ${uncovered.length} 条要求没写 check，跑下去也判不了 PASS：\n`
+      + uncovered.map(item => `  第 ${item.req} 条：${item.text === '' ? '（空）' : item.text}`).join('\n')
+      + '\n\n没有可执行判据的要求，质检只能判「unverified」，整条流水会卡在第 4 阶——'
+      + '而那时前三阶的钱已经花掉了。\n'
+      + '\n两条路：\n'
+      + '  1. 给这几条补上 check（task.json 的 checks 里加 { "req": 3, "check": "…" }，'
+      + '也可以直接写在 requirements 那一行后面：`要求文本 || check: 命令`）\n'
+      + '  2. 确实写不出命令的活（纯文档、纯汇报），加 --allow-unverified 明说这次按模型判断算过\n',
+    )
+    process.exit(2)
+  }
+  if (uncovered.length > 0) {
+    process.stdout.write(`\n注意：${uncovered.length} 条要求没写 check，按 --allow-unverified 放行，结论会是「没验外部判据」。\n`)
+  }
+
+  if (args['dry-run'] === true) {
+    const dep = await dependencyOk()
+    if (!dep.ok) {
+      process.stderr.write(`\n依赖没装好：${dep.detail}\n`)
+      process.exit(2)
+    }
+    process.stdout.write('\n环境没问题（--dry-run：没起子会话，没花钱）\n')
+    return
+  }
 
   const watchdog = new Watchdog({
     cwd,

@@ -95,21 +95,51 @@ function testOf(evidence) {
   }
 }
 
-/** 消耗那一段：估算、实报、预算三件事分开说。 */
+/**
+ * 消耗那一段：估算、实报、预算三件事分开说。
+ *
+ * 字段名读两套：v3 起叫 usd_from_estimated_tokens（说清了金额是折算的），
+ * v2 那份叫 estimated_usd。旧文件也得能渲染——报告是观察者，不该要求
+ * 调用方先把历史证据升级一遍。
+ *
+ * 输出形状统一成 camelCase，模板只认这一套，免得每个分支各写一遍兼容。
+ */
+function moneyOf(cost, key, legacy) {
+  const value = cost?.[key] ?? cost?.[legacy]
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function budgetOf(cost) {
+  const raw = cost?.budget
+  if (raw === null || raw === undefined || typeof raw !== 'object') return null
+  const actualRaw = raw.usd_from_actual_tokens ?? raw.actual_usd
+  const num = value => (typeof value === 'number' && Number.isFinite(value) ? value : null)
+  return {
+    limitUsd: num(raw.limit_usd),
+    estimatedUsd: num(raw.usd_from_estimated_tokens ?? raw.estimated_usd),
+    actualUsd: actualRaw === null || actualRaw === undefined ? null : num(actualRaw),
+    enforcedUsd: num(raw.enforced_usd),
+    basis: typeof raw.enforced_basis === 'string'
+      ? raw.enforced_basis
+      : (typeof raw.basis === 'string' ? raw.basis : 'estimated'),
+    exceeded: raw.exceeded === true,
+    enforcementNote: typeof raw.enforcement_note === 'string' ? raw.enforcement_note : '',
+  }
+}
+
 function spendOf(evidence) {
   const cost = evidence?.cost_incurred ?? {}
-  const budget = cost.budget ?? null
   const usage = evidence?.execution?.usage ?? null
   return {
     estimatedTokens: typeof cost.total_tokens === 'number' ? cost.total_tokens : null,
-    estimatedUsd: typeof cost.estimated_usd === 'number' ? cost.estimated_usd : null,
-    estimatedCny: typeof cost.estimated_cny === 'number' ? cost.estimated_cny : null,
+    estimatedUsd: moneyOf(cost, 'usd_from_estimated_tokens', 'estimated_usd'),
+    estimatedCny: moneyOf(cost, 'cny_from_estimated_tokens', 'estimated_cny'),
     actualTokens: usage === null
       ? null
       : (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0),
     cachedTokens: usage === null ? null : (usage.cached_tokens ?? 0),
     turns: usage === null ? null : (usage.turns ?? 0),
-    budget,
+    budget: budgetOf(cost),
   }
 }
 
@@ -195,12 +225,17 @@ export function renderMarkdown(evidence, meta = {}) {
 
   lines.push('## 消耗')
   lines.push('')
-  lines.push('| | token | 折算 |')
+  lines.push('| | token | 折算金额 |')
   lines.push('|---|---|---|')
   lines.push(`| 宿主实报 | ${spend.actualTokens === null ? '未报' : num(spend.actualTokens)}`
-    + `${spend.cachedTokens === null ? '' : `（缓存命中 ${num(spend.cachedTokens)}）`} | 见宿主账单 |`)
+    + `${spend.cachedTokens === null ? '' : `（缓存命中 ${num(spend.cachedTokens)}）`} | 宿主不报金额 |`)
   lines.push(`| 插件估算 | ${spend.estimatedTokens === null ? '—' : num(spend.estimatedTokens)}`
     + ` | ${usd(spend.estimatedUsd)} / ${cny(spend.estimatedCny)} |`)
+  lines.push('')
+  // 这一句必须写：所有金额都是 token × 价目表折算的，宿主从来没报过钱。
+  // 不写的话，那两个数字看起来像账单。
+  lines.push('金额一栏是 **token × 插件价目表** 折算出来的，不是宿主给的账单。'
+    + '宿主只报 token 数，收了多少钱它不报。')
   lines.push('')
   if (spend.actualTokens !== null && spend.estimatedTokens !== null && spend.actualTokens > 0) {
     const pct = Math.round((spend.estimatedTokens / spend.actualTokens) * 100)
@@ -209,9 +244,13 @@ export function renderMarkdown(evidence, meta = {}) {
   }
   if (spend.budget !== null) {
     const b = spend.budget
-    lines.push(`预算上限 ${usd(b.limit_usd)}，熔断时用的是`
-      + `${b.basis === 'actual' ? '宿主实报' : '插件估算'}那一侧（${usd(b.enforced_usd)}）`
+    lines.push(`预算上限 ${usd(b.limitUsd)}，熔断时用的是`
+      + `${b.basis === 'actual' ? '宿主实报' : '插件估算'}那一侧（${usd(b.enforcedUsd)}）`
       + `${b.exceeded === true ? '，**这一轮超了**' : '，没超'}。`)
+    lines.push('')
+    lines.push(b.enforcementNote === ''
+      ? '这个上限是**调用前**熔断：超了不再起新的子会话，正在跑的那一轮会跑完。'
+      : b.enforcementNote)
     lines.push('')
   }
 
@@ -318,9 +357,12 @@ export function renderHtml(evidence, meta = {}) {
 
   const budgetLine = spend.budget === null
     ? '<p class="muted">证据包里没有预算记录（这一轮没开守护器，或者用的是旧版）。</p>'
-    : `<p>预算上限 ${usd(spend.budget.limit_usd)}，熔断时用的是`
-      + `<strong>${spend.budget.basis === 'actual' ? '宿主实报' : '插件估算'}</strong>那一侧（${usd(spend.budget.enforced_usd)}）`
+    : `<p>预算上限 ${usd(spend.budget.limitUsd)}，熔断时用的是`
+      + `<strong>${spend.budget.basis === 'actual' ? '宿主实报' : '插件估算'}</strong>那一侧（${usd(spend.budget.enforcedUsd)}）`
       + `${spend.budget.exceeded === true ? '，<span class="ratio">这一轮超了</span>' : '，没超'}。</p>`
+      + `<p class="muted">${esc(spend.budget.enforcementNote === ''
+        ? '这个上限是调用前熔断：超了不再起新的子会话，正在跑的那一轮会跑完。'
+        : spend.budget.enforcementNote)}</p>`
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -371,13 +413,14 @@ export function renderHtml(evidence, meta = {}) {
   <section>
     <h2>消耗</h2>
     <table>
-      <thead><tr><th></th><th class="n">token</th><th class="n">折算</th></tr></thead>
+      <thead><tr><th></th><th class="n">token</th><th class="n">折算金额</th></tr></thead>
       <tbody>
-        <tr><td>宿主实报</td><td class="n">${spend.actualTokens === null ? '<span class="muted">未报</span>' : num(spend.actualTokens)}</td><td class="n muted">见宿主账单</td></tr>
+        <tr><td>宿主实报</td><td class="n">${spend.actualTokens === null ? '<span class="muted">未报</span>' : num(spend.actualTokens)}</td><td class="n muted">宿主不报金额</td></tr>
         ${spend.cachedTokens === null ? '' : `<tr><td class="muted">　其中缓存命中</td><td class="n muted">${num(spend.cachedTokens)}</td><td></td></tr>`}
         <tr><td>插件估算</td><td class="n">${spend.estimatedTokens === null ? '—' : num(spend.estimatedTokens)}</td><td class="n">${usd(spend.estimatedUsd)} / ${cny(spend.estimatedCny)}</td></tr>
       </tbody>
     </table>
+    <p class="muted">金额一栏是 token × 插件价目表折算出来的，不是宿主给的账单——宿主只报 token 数，收了多少钱它不报。</p>
     ${ratio}
     ${budgetLine}
   </section>

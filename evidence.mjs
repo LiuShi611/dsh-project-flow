@@ -22,8 +22,11 @@ import { stripBom } from './shared/util.mjs'
 
 export const EVIDENCE_FILE = 'Completion_Evidence.json'
 // v2：加了 execution 段（宿主 / 版本 / 模型 / 沙箱 / 真实用量）。
-// 只加字段不改旧字段，读 v1 的代码拿到 v2 也只会多看到一格。
-export const EVIDENCE_SCHEMA_VERSION = 2
+// v3：cost_incurred 里的金额字段改名 —— estimated_usd → usd_from_estimated_tokens，
+//     budget 里的 actual_usd → usd_from_actual_tokens。宿主从没报过钱，
+//     所有金额都是插件按价目表折算的，名字里必须带出来。
+//     旧字段一律不保留：留着两套叫法，读者永远分不清哪个是真的。
+export const EVIDENCE_SCHEMA_VERSION = 3
 
 /** 默认汇率。真要参赛就按当天牌价配，别用默认值。 */
 const DEFAULT_CNY_RATE = 7.2
@@ -473,37 +476,53 @@ export async function buildEvidence(input) {
 
     // 2
     cost_incurred: {
+      // token 是「数」出来的，金额是「折算」出来的——两者来源不同，别混着叫。
+      //
+      // 宿主（Codex）只报 token，从来没报过它收了多少钱。这里所有 usd / cny
+      // 都是拿 token 乘插件内置或用户配置的价目表算出来的。叫 actual_usd 会让人
+      // 以为那是账单，所以字段名一律写成 usd_from_xxx_tokens。
       input_tokens: cost?.inputTokens ?? 0,
       output_tokens: cost?.outputTokens ?? 0,
       total_tokens: (cost?.inputTokens ?? 0) + (cost?.outputTokens ?? 0),
-      estimated_usd: cost?.estimated_usd ?? 0,
-      estimated_cny: cost?.estimated_cny ?? 0,
+      usd_from_estimated_tokens: cost?.estimated_usd ?? 0,
+      cny_from_estimated_tokens: cost?.estimated_cny ?? 0,
       cny_rate: cost?.cny_rate ?? DEFAULT_CNY_RATE,
       // 子会话不返回 token 用量时这是按字符估的；宿主报了真账时它是对照组。
       // 两种情况的说法不一样，见上面 usageNote 的注释。
       method: 'estimated_from_characters',
+      usd_basis: 'plugin_price_table',
+      usd_note: '金额 = token × 插件价目表折算。宿主只报 token，不报钱；这一格不是宿主编单。',
       precision_note: usageNote,
 
       /**
        * 预算这块单独说清楚。
        *
-       * 三个数分开摆，因为它们经常不是一回事：
-       *   estimated_usd  插件按字符估的（会明显偏低）
-       *   actual_usd     宿主报的真账，宿主不报就是 null
-       *   enforced_usd   熔断时真正拿来比的那个数 —— 取上面两个里大的
+       * 四个数分开摆，因为它们经常不是一回事：
+       *   usd_from_estimated_tokens  按字符估的 token 折算出来（会明显偏低）
+       *   usd_from_actual_tokens     宿主报的真 token 折算出来（宿主不报就是 null）
+       *   enforced_usd               熔断时真正拿来比的那个 —— 取上面两个里大的
+       *   enforced_basis             这次卡在哪一边
        *
-       * basis 说明这次卡在哪一边。只有 estimated_usd 一个数的时候，
-       * 读者没法判断「这轮到底控住没有」，所以这一格必须有。
+       * 光给一个数看不出「这轮到底控住没有」，所以四个一起给。
        */
       budget: budget === null || budget === undefined ? null : {
         limit_usd: numOr(budget.limit_usd, 0),
-        estimated_usd: numOr(budget.estimated_usd, 0),
-        actual_usd: budget.actual_usd === null || budget.actual_usd === undefined
+        usd_from_estimated_tokens: numOr(budget.estimated_usd, 0),
+        usd_from_actual_tokens: budget.actual_usd === null || budget.actual_usd === undefined
           ? null
           : numOr(budget.actual_usd, 0),
         enforced_usd: numOr(budget.enforced_usd, 0),
-        basis: typeof budget.basis === 'string' ? budget.basis : 'estimated',
+        enforced_basis: typeof budget.basis === 'string' ? budget.basis : 'estimated',
         exceeded: budget.exceeded === true,
+        /**
+         * 这个上限管到哪儿、管不到哪儿。
+         *
+         * 它是**调用前**熔断：每次起子会话之前查一次，超了就不起。所以正在
+         * 执行的那一轮收不回来，实际花掉的钱可能比上限多一点。写成
+         * 「绝对封顶」是不诚实的，写清楚反而更可信。
+         */
+        enforcement: 'before_each_stage',
+        enforcement_note: '调用前熔断：超限后不再起新的子会话，但正在跑的那一轮会跑完，所以实际可能略超上限。',
       },
     },
 
@@ -667,7 +686,8 @@ export function evidenceSummary(evidence, path) {
     testLine,
     // 这个数是插件按字符估的，子会话拿不到 token 用量；必须写明白，
     // 否则会和下面 codex 自己实报的用量并排出现、被当成同一份账单。
-    `· 消耗约 ${cost.total_tokens} token ≈ ¥${cost.estimated_cny}（插件侧按字符估算，不含子会话上下文，非实报账单）`,
+    `· 消耗约 ${cost.total_tokens} token ≈ ¥${cost.cny_from_estimated_tokens}`
+      + '（插件按字符估算，金额按价目表折算；不是宿主账单）',
     `· 重试 ${retry.total} 次（阶内 ${retry.stage_retries ?? 0}，返工 ${retry.reworks}，回滚 ${retry.rollbacks}）`,
     `· 改动 ${evidence.files_summary.count} 个文件 +${evidence.files_summary.added_lines}/-${evidence.files_summary.deleted_lines} 行`,
     `· 残留风险 ${evidence.remaining_risks.length} 条`,

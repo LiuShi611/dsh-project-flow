@@ -206,3 +206,54 @@ test('没有预算记录时明说没有，不编一个上限', () => {
   assert.doesNotMatch(text, /预算上限/u)
   assert.doesNotMatch(text, /超了/u)
 })
+
+// ── 金额来源 ──────────────────────────────────────────────
+
+test('报告里写明金额是折算的，不是宿主账单', () => {
+  const text = renderMarkdown(BASE)
+  assert.match(text, /token × 插件价目表/u)
+  assert.match(text, /不是宿主给的账单/u)
+  const html = renderHtml(BASE)
+  assert.match(html, /不是宿主给的账单/u)
+  assert.doesNotMatch(html, /见宿主账单/u)
+})
+
+test('预算那行带出「调用前熔断」的说明', () => {
+  const withNote = over({
+    cost_incurred: {
+      ...BASE.cost_incurred,
+      budget: {
+        ...BASE.cost_incurred.budget,
+        enforcement_note: '调用前熔断：超限后不再起新的子会话，但正在跑的那一轮会跑完，所以实际可能略超上限。',
+      },
+    },
+  })
+  assert.match(renderMarkdown(withNote), /正在跑的那一轮会跑完/u)
+  assert.match(renderHtml(withNote), /正在跑的那一轮会跑完/u)
+})
+
+test('v3 的新字段名能读，结果和旧名一致', () => {
+  const v3 = over({
+    cost_incurred: {
+      total_tokens: 2213,
+      usd_from_estimated_tokens: 0.0022,
+      cny_from_estimated_tokens: 0.02,
+      budget: {
+        limit_usd: 10,
+        usd_from_estimated_tokens: 0.0022,
+        usd_from_actual_tokens: 0.16,
+        enforced_usd: 0.16,
+        enforced_basis: 'actual',
+        exceeded: false,
+        enforcement_note: '调用前熔断。',
+      },
+    },
+  })
+  const text = renderMarkdown(v3)
+  assert.match(text, /\$0\.0022/u)
+  assert.match(text, /宿主实报那一侧/u)
+  // 旧名那份也该出同样的数
+  const legacy = renderMarkdown(BASE)
+  assert.match(legacy, /\$0\.0022/u)
+  assert.match(legacy, /宿主实报那一侧/u)
+})

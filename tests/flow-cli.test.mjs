@@ -165,7 +165,7 @@ test('--dry-run 只检查环境：不花钱、不起会话', t => {
     const dry = run(['run', '--dry-run'], dir)
     assert.equal(dry.code, 0)
     assert.match(dry.out, /没花钱/u)
-    assert.match(dry.out, /要求 \d+ 条，判据 \d+ 条/u)
+    assert.match(dry.out, /要求 \d+ 条，有判据 \d+ 条/u)
   })
 })
 
@@ -281,5 +281,70 @@ test('report：不认识的格式当场拒，别默默输出别的', () => {
     const result = run(['report', '--project', 'demo', '--format', 'pdf'], dir)
     assert.equal(result.code, 2)
     assert.match(result.err, /md \/ html \/ json/u)
+  })
+})
+
+// ── 判据覆盖预检 ────────────────────────────────────────
+//
+// 三条要求只写一条判据，以前要跑到第 4 阶才说「第 3 条判不了」——那时前三阶
+// 的钱已经花了。现在起子会话之前就拦。
+
+test('判据没覆盖全：起子会话之前就拒，并把缺的列出来', () => {
+  scratch(dir => {
+    writeJson(dir, 'task.json', {
+      intent: '改个接口',
+      requirements: ['返回 JSON', '状态码 200', '不引入依赖'],
+      checks: [{ req: 1, check: 'git --version', checkExit: 0 }],
+    })
+    const result = run(['run', '--dry-run'], dir)
+    assert.equal(result.code, 2)
+    assert.match(result.err, /第 2 条：状态码 200/u)
+    assert.match(result.err, /第 3 条：不引入依赖/u)
+    // 得给出路，不能只说不行
+    assert.match(result.err, /--allow-unverified/u)
+    assert.match(result.err, /check: 命令/u)
+  })
+})
+
+test('--allow-unverified 放行，但要明说这次没判据', () => {
+  scratch(dir => {
+    writeJson(dir, 'task.json', {
+      intent: '写份文档',
+      requirements: ['文档读得通', '没有错别字'],
+      checks: [],
+    })
+    const result = run(['run', '--dry-run', '--allow-unverified'], dir)
+    assert.equal(result.code, 0)
+    assert.match(result.out, /2 条要求没写 check/u)
+    assert.match(result.out, /没验外部判据/u)
+  })
+})
+
+test('判据写全了就正常放行', () => {
+  scratch(dir => {
+    writeJson(dir, 'task.json', {
+      intent: '改个接口',
+      requirements: ['返回 JSON', '状态码 200'],
+      checks: [
+        { req: 1, check: 'git --version', checkExit: 0 },
+        { req: 2, check: 'git --version', checkExit: 0 },
+      ],
+    })
+    const result = run(['run', '--dry-run'], dir)
+    assert.equal(result.code, 0)
+    assert.match(result.out, /有判据 2 条/u)
+  })
+})
+
+test('判据写在 requirements 行里也算数', () => {
+  scratch(dir => {
+    writeJson(dir, 'task.json', {
+      intent: '改个接口',
+      requirements: ['返回 JSON || check: git --version'],
+      checks: [],
+    })
+    const result = run(['run', '--dry-run'], dir)
+    assert.equal(result.code, 0, result.err)
+    assert.match(result.out, /有判据 1 条/u)
   })
 })

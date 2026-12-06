@@ -319,6 +319,55 @@ test('用量全是 0 时当成没数据，不伪造一份 0 消耗', async () =>
   assert.equal(ev.execution.usage, null)
 })
 
+// ── 金额字段的命名（2026-12-06 评审提的）────────────────────
+//
+// 宿主（Codex）只报 token，从来没报过它收了多少钱。所有 usd / cny 都是
+// token 乘插件价目表算出来的。叫 estimated_usd / actual_usd 会让人以为
+// 后者是账单，所以一律写成 usd_from_xxx_tokens，并标出 usd_basis。
+
+const BUDGET = {
+  limit_usd: 10,
+  estimated_usd: 0.01,
+  actual_usd: 0.5,
+  enforced_usd: 0.5,
+  basis: 'actual',
+  exceeded: false,
+}
+
+test('金额字段名带出来源：没有 estimated_usd / actual_usd 这种叫法', async () => {
+  const c = (await buildEvidence(sample({ budget: BUDGET }))).cost_incurred
+  assert.equal(c.estimated_usd, undefined, '不该再有 estimated_usd')
+  assert.equal(c.actual_usd, undefined, '不该再有 actual_usd')
+  assert.equal(typeof c.usd_from_estimated_tokens, 'number')
+  assert.equal(typeof c.cny_from_estimated_tokens, 'number')
+  assert.equal(c.usd_basis, 'plugin_price_table')
+  assert.match(c.usd_note, /不是宿主编单/u)
+})
+
+test('预算那三个数也换成带来源的名字', async () => {
+  const b = (await buildEvidence(sample({ budget: BUDGET }))).cost_incurred.budget
+  assert.equal(b.actual_usd, undefined)
+  assert.equal(b.usd_from_actual_tokens, 0.5)
+  assert.equal(b.usd_from_estimated_tokens, 0.01)
+  assert.equal(b.enforced_usd, 0.5)
+  assert.equal(b.enforced_basis, 'actual')
+})
+
+test('预算那格写明是调用前熔断，不是绝对封顶', async () => {
+  const b = (await buildEvidence(sample({ budget: BUDGET }))).cost_incurred.budget
+  assert.equal(b.enforcement, 'before_each_stage')
+  assert.match(b.enforcement_note, /正在跑/u)
+  assert.match(b.enforcement_note, /可能略超/u)
+})
+
+test('宿主没报用量时，usd_from_actual_tokens 是 null 不是 0', async () => {
+  const b = (await buildEvidence(sample({
+    budget: { ...BUDGET, actual_usd: null, basis: 'estimated' },
+  }))).cost_incurred.budget
+  assert.equal(b.usd_from_actual_tokens, null)
+  assert.equal(b.enforced_basis, 'estimated')
+})
+
 test('retry_count 拆开三来源', async () => {
   const ev = await buildEvidence(sample())
   assert.equal(ev.retry_count.stage_retries, 2)
@@ -564,13 +613,14 @@ test('摘要：没有 note 时兜底写「没有配置 testCommand」', async ()
   assert.match(line, /测试 未跑（原因：没有配置 testCommand）/u)
 })
 
-test('摘要：消耗行标明是插件侧按字符估算，不含子会话上下文', async () => {
+test('摘要：消耗行标明 token 是估的、金额是折算的，都不是宿主账单', async () => {
   const ev = await buildEvidence(sample())
   const line = evidenceSummary(ev, '/tmp/x.json')
-  assert.match(line, /插件侧按字符估算/u)
-  assert.match(line, /不含子会话上下文/u)
+  assert.match(line, /插件按字符估算/u)
+  assert.match(line, /按价目表折算/u)
+  assert.match(line, /不是宿主账单/u)
   // 数值来源不变，还是 cost_incurred 那两个数
   assert.equal(ev.cost_incurred.total_tokens, 300_000)
   assert.equal(ev.cost_incurred.method, 'estimated_from_characters')
-  assert.match(line, new RegExp(`¥${ev.cost_incurred.estimated_cny}`, 'u'))
+  assert.match(line, new RegExp(`¥${ev.cost_incurred.cny_from_estimated_tokens}`, 'u'))
 })

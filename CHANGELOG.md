@@ -91,6 +91,62 @@ HTML 是单文件：样式内联、不引外部资源、离线可看、带「复
 - `receipt.test.mjs` 15 条加到 18 条：严格模式退出码与抬头。
 - `flow-cli.test.mjs` 11 条加到 18 条：`flow report` 的路由、多项目歧义、格式写错、`--out` 落盘。
 
+### 4. 金额字段改名，预算说清管到哪儿
+
+评审提了一句对的：`actual_usd` 这个名字在撒谎。
+
+宿主（Codex）只报 token，**从来没报过它收了多少钱**。所有 usd / cny 都是 token 乘插件价目表算出来的。叫 `actual_usd`，读的人会以为那是账单。
+
+现在一律写成带来源的名字：
+
+| 旧 | 新 |
+|---|---|
+| `cost_incurred.estimated_usd` | `cost_incurred.usd_from_estimated_tokens` |
+| `cost_incurred.estimated_cny` | `cost_incurred.cny_from_estimated_tokens` |
+| `budget.estimated_usd` | `budget.usd_from_estimated_tokens` |
+| `budget.actual_usd` | `budget.usd_from_actual_tokens` |
+| `budget.basis` | `budget.enforced_basis` |
+
+另加 `usd_basis: 'plugin_price_table'` 和一句 `usd_note`。旧字段一个不留——留着两套叫法，读者永远分不清哪个是真的。`EVIDENCE_SCHEMA_VERSION` 升到 3。
+
+`flow report` 读旧文件时走兼容映射，输出永远是新的。
+
+同时补了预算的边界：它是**调用前**熔断，不是绝对封顶。
+
+```json
+"budget": {
+  "enforcement": "before_each_stage",
+  "enforcement_note": "调用前熔断：超限后不再起新的子会话，但正在跑的那一轮会跑完，所以实际可能略超上限。"
+}
+```
+
+正在执行的那一轮收不回来。写成「绝对封顶」是不诚实的，写清楚反而更可信。
+
+### 5. 判据没覆盖全，起子会话之前就拦
+
+三条要求只写了一条判据，以前要等规划、实施、质检三次子会话全烧完，才在第 4 阶被告知「第 2、3 条没判据，判不了 PASS」。
+
+现在 `flow run` 一启动就查，缺哪条、该怎么补、不想补该加什么参数，一次说清，退出码 2。`--dry-run` 也查——可以当 lint 用。
+
+```
+有 2 条要求没写 check，跑下去也判不了 PASS：
+  第 2 条：状态码 200
+  第 3 条：不引入依赖
+
+两条路：
+  1. 给这几条补上 check（task.json 的 checks 里加 { "req": 3, "check": "…" }，
+     也可以直接写在 requirements 那一行后面：`要求文本 || check: 命令`）
+  2. 确实写不出命令的活（纯文档、纯汇报），加 --allow-unverified 明说这次按模型判断算过
+```
+
+顺序也调了：配置在 `--dry-run` 之前读，这样 `allowUnverified` 写在配置文件里也认。
+
+### 测试（补充）
+
+`flow-cli.test.mjs` 18 条加到 22 条：判据没覆盖全时拦下来并列出缺的、`--allow-unverified` 放行但明说、写全了正常放行、判据写在 requirements 行里也算数。
+`evidence.test.mjs` 48 条加到 52 条：金额字段名带来源、旧名不该存在、预算说明写明「调用前熔断」、没实报时 `usd_from_actual_tokens` 是 null。
+`report-render.test.mjs` 15 条加到 18 条：报告里写明金额是折算的、预算那行带出熔断说明、v3 新字段名和旧名出同样的数。
+
 ---
 
 ## [0.13.9] - 未单独发布（并入 0.14.0）
