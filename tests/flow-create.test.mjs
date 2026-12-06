@@ -156,8 +156,11 @@ test('cwd 本来就在别的盘上，就在它下面建', () => {
 })
 
 test('配了 flowRoot 就听配置的，不管在哪个盘', () => {
-  const root = flowRootOf('C:\\whatever', settingsOf({ flowRoot: 'C:\\我就要这里' }))
-  assert.equal(root, join('C:\\我就要这里'))
+  // 「哪个盘」是 Windows 的说法；Linux 上对应的是「和 cwd 不在同一棵树」。
+  // 验的语义一样：配了绝对路径就以它为准，不再按 cwd 推算。
+  const cwd = process.platform === 'win32' ? 'C:\\whatever' : '/srv/whatever'
+  const root = process.platform === 'win32' ? 'C:\\我就要这里' : '/srv/我就要这里'
+  assert.equal(flowRootOf(cwd, settingsOf({ flowRoot: root })), join(root))
 })
 
 test('flowRootOf 不配且不是系统盘，就是 cwd 下的「工作流」', () => {

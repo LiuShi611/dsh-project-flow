@@ -26,7 +26,11 @@ const needWin = { skip: win32 ? false : '这条只在 Windows 上成立' }
 
 // ── a 带路径的命令 ───────────────────────────────────────────
 
-test('带路径的命令：PATH 外的写法一律拒，理由里说清是路径问题', () => {
+// 这三条验的是 Windows 的路径语法：盘符、`.\`、`..\`。放进白名单之前要先认出
+// 「这不是一条命令名，是一段路径」——而「什么叫路径」两个平台不一样。
+// Linux 上 `D:/evil/node.exe` 根本不是绝对路径，硬跑验的是另一条分支。
+// needWin 早就定义在这里，只是这三条一直没接上去。
+test('带路径的命令：PATH 外的写法一律拒，理由里说清是路径问题', needWin, () => {
   for (const cmd of ['D:/evil/node.exe -v', '.\\node.exe -v', '..\\node.exe -v']) {
     const denial = checkDenial(cmd, allowed)
     assert.equal(denial.denied, true, `${cmd} 该被拒`)
@@ -34,7 +38,7 @@ test('带路径的命令：PATH 外的写法一律拒，理由里说清是路径
   }
 })
 
-test('带路径的命令：盘符相对写法 C:node.exe 也算路径，不按名字放行', () => {
+test('带路径的命令：盘符相对写法 C:node.exe 也算路径，不按名字放行', needWin, () => {
   // `C:node.exe` 一个分隔符都没有，跑起来是 C 盘当前目录下的同名二进制，
   // 不是 PATH 里那份 node。按名字放行就等于在上面那条规则上又开了个口子。
   const denial = checkDenial('C:node.exe -v', allowed)
@@ -42,7 +46,7 @@ test('带路径的命令：盘符相对写法 C:node.exe 也算路径，不按�
   assert.match(denial.reason, /路径/u, `理由没说路径：${denial.reason}`)
 })
 
-test('带路径的命令：理由区分「找不到」和「不在 PATH 里」，都不退化成按名字放行', () => {
+test('带路径的命令：理由区分「找不到」和「不在 PATH 里」，都不退化成按名字放行', needWin, () => {
   const missing = checkDenial('D:\\nope\\node.exe -v', allowed)
   assert.equal(missing.denied, true)
   assert.match(missing.reason, /找不到/u)
