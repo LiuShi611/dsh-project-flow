@@ -333,6 +333,9 @@ export function createPipeline(ctx) {
     let buildSummary = seed?.buildSummary ?? ''
     let rework = seed?.rework ?? 0
     let verdict = seed?.verdict ?? ''
+  // 「这一次有要求没写判据，结论只能算自评」。跟「判据没过」是两件事：
+  // 前者是没验，后者是验了没过。混在一起会把「没验」说成「不合格」。
+  let unmetCheck = false
     const fromStage = seed?.startStage ?? 2
     let needBuild = fromStage <= 3
     const attempts = Array.isArray(seed?.attempts) ? [...seed.attempts] : []
@@ -1199,9 +1202,23 @@ export function createPipeline(ctx) {
         passed = false
         verdict = `FAIL（断言未过 ${gate.failed.length} 条）`
       } else if (gateActive && gate.verdict === 'UNVERIFIED' && passed) {
-        // 判不了不等于判过了。
-        passed = false
-        verdict = 'FAIL（有要求没有 check，判不了）'
+        // 判不了不等于判过了——但也不等于没做完。这两种要分开处理。
+        //
+        //   · 一条 check 都没有 → 放行，标「未验证」。这种活通常是
+        //     「帮我修一下登录问题」，用户不会写 check，也不知道该写什么，
+        //     在第一步就把人拦住，等于这个工具只服务已经懂它的人。
+        //   · 一部分有、一部分没有 → 仍然判不合格。用户已经会写判据了，
+        //     漏掉的那条是真漏，这时候放行就是他自己的判据被当摆设。
+        //
+        // 放行那条也不装：verdict 明写「未验证」，outcome 走 passed_unverified，
+        // 证据包里 requirement_met 仍然是 false。三件事一起说，才不算骗人。
+        if (criteriaInPlay(assertions) === false) {
+          unmetCheck = true
+          verdict = 'PASS（未验证：一条 check 都没写，结论来自质检自评）'
+        } else {
+          passed = false
+          verdict = 'FAIL（有要求没有 check，判不了）'
+        }
       }
 
       // ── 问题台账：这一轮到底还剩几条没闭环 ──────────────────
@@ -1316,9 +1333,14 @@ export function createPipeline(ctx) {
         ].filter(part => part !== '').join('\n\n'),
       )}`)
 
-      // 判据没定义导致的 FAIL，返工修不了：命令是第 1 阶定的，第 3 阶改不了考题。
-      // 这种情况直接停，说清要补什么，别让它白跑一轮返工。
-      if (gateActive && gate.verdict === 'UNVERIFIED' && gate.failed.length === 0) {
+      // 判据没定义导致的停机，只在「一部分有、一部分没有」时发生：
+// 那种情况用户已经会写判据了，漏掉的那条是真漏，返工也修不了（命令是第 1 阶
+// 定的，第 3 阶改不了考题），所以直接停、说清要补哪条。
+//
+// 「一条 check 都没有」不放这里——那是「帮我修一下登录问题」这种活，
+// 用户不会写判据。放它走完，结论标成未验证（passed_unverified），
+// 比在第一步把人拦住有用。
+if (gateActive && gate.verdict === 'UNVERIFIED' && gate.failed.length === 0 && criteriaInPlay(assertions) === true) {
         await writeState(cwd, project, { stage: 4, status: 'qa-unverified', rework, verdict })
         await logLine(cwd, project, `质检：${gate.unverified.length + gate.uncovered.length} 条要求没有 check，判不了 PASS，停机等补判据`)
         return craft({
@@ -1397,6 +1419,22 @@ export function createPipeline(ctx) {
         const outcome = verification === 'test_failed'
           ? 'test_failed'
           : verification === 'unverified' ? 'passed_unverified' : 'passed'
+
+        // 没写判据时给一条能照着用的草案。
+        //
+        // 不是替用户决定该验什么——是把「该验什么」从一道填空题变成一道选择题。
+        // 填空题没人答，选择题有人选。探测结果只写进 note 和日志，不动 Requirement.md：
+        // 那是契约文件，改它要跟判据的 sha256 打架。
+        let checkHint = ''
+        if (unmetCheck === true) {
+          const guess = await detectTestCommand(cwd, { flowRoot: settings.flowRoot }).catch(() => null)
+          if (guess !== null && typeof guess.command === 'string' && guess.command !== '') {
+            checkHint = `这次没有可执行判据，结论来自质检自评。想让它可验证，下次给那条要求加 check：\`${guess.command}\`（${guess.why}）`
+          } else {
+            checkHint = '这次没有可执行判据，结论来自质检自评。这个目录里也没探测到现成的测试命令——判据得你写一条，写「跑什么能看到结果」就行。'
+          }
+          await logLine(cwd, project, checkHint)
+        }
         await writeState(cwd, project, {
           stage: 4,
           status: 'passed',
@@ -1429,9 +1467,15 @@ export function createPipeline(ctx) {
               exitCode: evidence.test.exitCode ?? null,
               reason: evidence.test.reason ?? '',
             },
-          note: rework === 0
-            ? `一次质检通过。产物在 ${artifacts}。\n${evidence?.digest ?? ''}`
-            : `返工 ${rework} 次后通过。\n${evidence?.digest ?? ''}`
+          // checkHint 单独一段拼在后面：这次没判据的话，用户最想知道的就是
+          // 「下次怎么让它可验证」，那句话不能挤在产物路径后面被忽略。
+          note: [
+            rework === 0
+              ? `一次质检通过。产物在 ${artifacts}。`
+              : `返工 ${rework} 次后通过。`,
+            evidence?.digest ?? '',
+            checkHint,
+          ].filter(part => typeof part === 'string' && part !== '').join('\n')
         })
       }
 

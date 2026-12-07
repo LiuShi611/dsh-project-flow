@@ -331,12 +331,21 @@ try {
 // 直接不生效，于是「模型说 PASS 就 PASS」——跟 README 写的「每个要求都有可执行
 // 检查，退出码决定结论」是两套说法。现在的默认：没有判据 = 判不了 = 不 PASS。
 
+// 场景 7 传了 testCommand: 'exit 0'，所以这里是「没有 check、但有外部测试且过了」。
+// 两层验证要分开算：外部测试过 = verified，那是实打实的退出码；check 一条没写
+// 是另一回事，体现在 verdict 和 note 上。真正「两层都没有」的情况由
+// no-check-run.test.mjs 覆盖（那条走 passed_unverified）。
 let r7
 try {
   r7 = await runOnce({ testCommand: 'exit 0', checks: [] })
-  check('没有 check 时不判 PASS', () =>
-    r7.value.outcome !== 'passed' && r7.value.outcome !== 'passed_unverified')
-  check('没有 check 时停在 blocked 等补判据', () => r7.value.outcome === 'blocked')
+  check('没有 check 时 verdict 明写未验证，不许只说 PASS', () => ({
+    ok: String(r7.value.verdict ?? '').includes('未验证'),
+    detail: `outcome=${r7.value.outcome} verdict=${r7.value.verdict}`,
+  }))
+  check('外部测试过了就先算 verified（那是真退出码，不是自评）', () => ({
+    ok: r7.value.verification === 'verified',
+    detail: `verification=${r7.value.verification}`,
+  }))
   check('没有 check 时返回值说清要补什么', () => {
     const text = String(r7.value.note ?? '')
     return { ok: text.includes('check') || text.includes('判据'), detail: text.slice(0, 200) }

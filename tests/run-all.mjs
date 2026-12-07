@@ -65,6 +65,9 @@ const SUITES = [
   ['完成契约', 'contract.test.mjs'],
   ['回归语料', 'bench-check.mjs'],
   ['工作流目录自动创建', 'flow-create.test.mjs'],
+  // 「不写判据也能跑」那半边门：一条 check 都没有时放行但降级，
+  // 一部分有、一部分没有时仍然拦。两种情形分开验。
+  ['不写判据也能跑', 'no-check-run.test.mjs'],
   // 放在最后：它读 README / CONTRIBUTING / KNOWN_ISSUES 里的套数，
   // 必须拿上面这一整份清单算出来的数字去比，所以自己也得在清单里
   // ——读自己的时候顺手把「我加进来了」也算上。
