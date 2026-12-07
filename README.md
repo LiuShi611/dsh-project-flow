@@ -491,6 +491,7 @@ ui/           注入给模型的系统提示
 | 补丁台账与回滚 | [anchors/patch-ledger.md](docs/anchors/patch-ledger.md) |
 | 守护器三道闸 | [anchors/watchdog.md](docs/anchors/watchdog.md) |
 | 钱怎么算的 | [anchors/cost-accounting.md](docs/anchors/cost-accounting.md) |
+| 分档到底省多少（三组数字） | [docs/COST.md](docs/COST.md) |
 | 审美体系、桌面工具、换行当 | [docs/FEATURES.md](docs/FEATURES.md) |
 | 完整用法 | [docs/USAGE.md](docs/USAGE.md) |
 | 原生 Codex 与这套流程的对比实验 | [docs/BENCHMARK.md](docs/BENCHMARK.md) |

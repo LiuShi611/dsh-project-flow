@@ -25,6 +25,7 @@ const {
   previewRules,
   buildRules,
   checkRules,
+  WRITING_PATTERNS,
 } = await import(pathToFileURL(sibling('aesthetic.mjs')).href + `?t=${Date.now()}`)
 
 const results = []
@@ -589,11 +590,29 @@ check('规划阶要问出读者是谁和一句话的重心', () => {
   }
 })
 
-check('质检的检查项里有能直接搜的标志词', () => {
+// 这一条原来断言「检查项里有能直接搜的标志词」，那是自己造词表的时代的写法。
+// 现在规则来自 humanizer-zh 的 31 类模式——它明确说「清单是线索不是词表」，
+// 所以自造词表反而是错的。改成验三件事：模式在、约束在、模式数对得上。
+check('质检引的是 31 类模式，不是自造词表', () => {
   const text = checkRules(['writing'])
-  const markers = ['值得注意的是', '不难看出', '众所周知', '诚实地说', '总的来说']
-  const miss = markers.filter((m) => !text.includes(m))
+  const sample = ['起跑式铺垫', '套话收尾', '意义拔高', '强凑三段式']
+  const miss = sample.filter((m) => !text.includes(m))
   return { ok: miss.length === 0, detail: miss.join(',') }
+})
+
+check('31 类模式一条不差地写进了检查项', () => {
+  const writing = CARRIERS.find((c) => c.id === 'writing')
+  const joined = writing.checks.join('')
+  const miss = WRITING_PATTERNS.filter((p) => !joined.includes(p))
+  return { ok: miss.length === 0, detail: `${WRITING_PATTERNS.length} 条里缺 ${miss.length}：${miss.slice(0, 3).join(',')}` }
+})
+
+check('把「线索不是词表」这条约束写进去了', () => {
+  const text = checkRules(['writing'])
+  return {
+    ok: text.includes('检查线索') && text.includes('不是词语黑名单'),
+    detail: text.includes('检查线索') ? 'ok' : 'missing',
+  }
 })
 
 check('质检被明确要求不评分', () => {
