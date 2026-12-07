@@ -92,6 +92,7 @@
     "cordis.patch.yml",
     "locale/*.json",
     "docs/*.md",
+    "!docs/CHANGELOG_ARCHIVE.md",
     "docs/anchors/*.md",
     "docs/adr/*.md",
     "icon.svg",
