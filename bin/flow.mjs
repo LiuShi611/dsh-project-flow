@@ -466,13 +466,17 @@ async function cmdRun(args) {
       text: String(spec.requirements[entry.req - 1] ?? '').split(/\r?\n/u)[0],
     }))
 
-  if (uncovered.length > 0 && settings.allowUnverified !== true) {
+  // 拦不拦，跟 DSH 那条路保持一致：一条 check 都没有的活放行，
+// 一部分有、一部分没有才拦。理由写在 pipeline 里同一处决策旁边——
+// 「帮我修一下登录问题」这种活用户写不出 check，在第一步拦住等于只服务熟手；
+// 但已经在写判据的人漏了一条，那就是真漏。
+const noneAtAll = covered.length === 0
+
+  if (uncovered.length > 0 && settings.allowUnverified !== true && !noneAtAll) {
     process.stderr.write(
-      `\n有 ${uncovered.length} 条要求没写 check，跑下去也判不了 PASS：\n`
+      `\n有 ${uncovered.length} 条要求没写 check，而另外 ${covered.length} 条写了——差的那几条是真漏：\n`
       + uncovered.map(item => `  第 ${item.req} 条：${item.text === '' ? '（空）' : item.text}`).join('\n')
-      + '\n\n没有可执行判据的要求，质检只能判「unverified」，整条流水会卡在第 4 阶——'
-      + '而那时前三阶的钱已经花掉了。\n'
-      + '\n两条路：\n'
+      + '\n\n补齐了再跑，或者按下面的第二条路明说这次不验：\n'
       + '  1. 给这几条补上 check（task.json 的 checks 里加 { "req": 3, "check": "…" }，'
       + '也可以直接写在 requirements 那一行后面：`要求文本 || check: 命令`）\n'
       + '  2. 确实写不出命令的活（纯文档、纯汇报），加 --allow-unverified 明说这次按模型判断算过\n',
@@ -511,7 +515,13 @@ async function cmdRun(args) {
   process.stdout.write(`模式：${args.mode ?? spec.mode ?? 'safe'}\n`)
   process.stdout.write(`要求 ${spec.requirements.length} 条，有判据 ${covered.length} 条\n`)
   if (uncovered.length > 0) {
-    process.stdout.write(`\n注意：${uncovered.length} 条要求没写 check，按 --allow-unverified 放行，结论会是「没验外部判据」。\n`)
+    process.stdout.write(
+      noneAtAll
+        ? `\n注意：这次一条 check 都没写。放行，但结论只会是「未验证」——`
+          + `质检说过了也标 passed_unverified，证据包里 requirement_met 仍是 false。\n`
+          + `想让它可验证，下次给要求加一条 check（写「跑什么能看到结果」就行）。\n`
+        : `\n注意：${uncovered.length} 条要求没写 check，按 --allow-unverified 放行，结论会是「没验外部判据」。\n`,
+    )
   }
 
   if (args['dry-run'] === true) {

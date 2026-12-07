@@ -315,7 +315,10 @@ test('判据没覆盖全：起子会话之前就拒，并把缺的列出来', ()
   })
 })
 
-test('--allow-unverified 放行，但要明说这次没判据', () => {
+// 0.14.4 起「一条 check 都没有」本身就放行了，`--allow-unverified` 不再是放行的
+// 前提条件，只是把这件事说得更明确。所以这里验的是「话必须说清楚」，不是「必须
+// 加参数才让跑」——加不加都跑，但都得告诉用户这次没验。
+test('一条判据都没有就放行，但必须明说这次没验', () => {
   scratch(dir => {
     writeJson(dir, 'task.json', {
       intent: '写份文档',
@@ -324,8 +327,9 @@ test('--allow-unverified 放行，但要明说这次没判据', () => {
     })
     const result = run(['run', '--dry-run', '--allow-unverified'], dir)
     assert.equal(result.code, 0)
-    assert.match(result.out, /2 条要求没写 check/u)
-    assert.match(result.out, /没验外部判据/u)
+    assert.match(result.out, /一条 check 都没写|没写 check/u)
+    assert.match(result.out, /未验证|没验/u)
+    assert.match(result.out, /passed_unverified/u)
   })
 })
 
