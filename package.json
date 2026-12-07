@@ -95,6 +95,7 @@
     "locale/*.json",
     "docs/*.md",
     "!docs/CHANGELOG_ARCHIVE.md",
+    "!docs/ARTICLE.md",
     "docs/anchors/*.md",
     "docs/adr/*.md",
     "icon.svg",
