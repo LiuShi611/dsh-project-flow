@@ -480,6 +480,7 @@ ui/           注入给模型的系统提示
 | 有哪些已知的洞和取舍 | [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) |
 | 想提 issue 或 PR | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | 能投入多少、什么条件下会停更 | [docs/MAINTAINERS.md](docs/MAINTAINERS.md) |
+| 第三方目录的提交文案 | [docs/LISTINGS.md](docs/LISTINGS.md) |
 | 发现安全问题 | [SECURITY.md](SECURITY.md) |
 
 ## 用过之后
