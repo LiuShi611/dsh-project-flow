@@ -383,6 +383,20 @@ phases:
 - **判据白名单挡的是手滑，不是刻意。** 它只放行 9 类命令名，`rm`/`curl`/`ssh` 一律拒；但 `node -e "<代码>"` 默认放行（写轻量判据的常用写法）。真要做坏事的人不会绕经判据这条路。要更紧就开 `checkStrictEval`。
 - 快照截断会真的丢掉更老的历史（保留最近 `snapshotKeep` 张）。
 
+## 往哪走
+
+现在 0.14.x。发 1.0 不看功能多少，看能不能承诺「口径不再随便改」。
+
+三条同时满足才发：
+
+1. **判定逻辑连续 4 周无回归**——没有新的「假通过」或「误伤」报告。修 bug 不算回归，改口径算。
+2. **soak test 通过**——`npm run soak` 连续 8 小时、2 项目并行、中断率 25%，锁残留 0、`state.json` 损坏 0。脚本已经有了，还没人真跑过一次完整的 8 小时。
+3. **文档口径冻结**——`docs/anchors/` 八篇和实现对得上，连续两个版本不用改文档追代码。
+
+第 3 条难在「不用改」：0.14.4 刚改了六处文档和实现对不上，说明前面没对齐。从这一版起算。
+
+维护边界、什么情况下会停更，写在 [docs/MAINTAINERS.md](docs/MAINTAINERS.md)。
+
 ## 自己验一遍
 
 测试随包发布，解压后两步：
@@ -397,6 +411,18 @@ npm test     # 45 套，一条命令跑完
 只想看某一处：`node tests/watchdog-busy.test.mjs`。不 import `index.js` 的那几套，没装依赖也能单跑。
 
 `npm run bench` 是 9 份回归语料，验的是判定逻辑有没有漂。
+
+**`npm run soak` 是长时间压力测试**，专门补「没有长期运行样本」这个缺口：连续跑几小时、两个项目并行、按概率把流水打断再续跑，看锁会不会残留、`state.json` 会不会坏、内存会不会爬。子会话由脚本回放，不调模型、不花钱，但一轮要七八秒（时间都花在快照上）。
+
+```sh
+npm run soak                                  # 默认 8 小时、2 项目、25% 中断
+node scripts/soak.mjs --hours 0.05            # 3 分钟试跑，先确认这机器上跑得起来
+node scripts/soak.mjs --interrupt-rate 1      # 每轮都打断，专门压 stop → resume 那条路
+```
+
+报告写成 markdown + JSON 落在 `soak-reports/`，不入库。最后会打印「锁残留几次、状态文件坏几次」，有硬问题就非零退出。
+
+并行数默认 2 是插件的上限（`maxConcurrentProjects`），传 3 会被拒——那是设计，脚本里单独记成 `throttled`，不算失败。
 
 测试验的是「这个包本身」——`tests/paths.mjs` 默认把被验对象指向包根。想验别处的副本用 `PF_LIVE_DIR` 点名：
 
@@ -453,6 +479,7 @@ ui/           注入给模型的系统提示
 | 装不上 / 跑不起来 / 结果不对 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
 | 有哪些已知的洞和取舍 | [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) |
 | 想提 issue 或 PR | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| 能投入多少、什么条件下会停更 | [docs/MAINTAINERS.md](docs/MAINTAINERS.md) |
 | 发现安全问题 | [SECURITY.md](SECURITY.md) |
 
 ## 用过之后

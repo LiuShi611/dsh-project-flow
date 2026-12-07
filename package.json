@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "bench": "node bench/run.mjs",
+    "soak": "node scripts/soak.mjs",
     "test": "node tests/run-all.mjs"
   },
   "main": "index.js",
@@ -61,6 +62,7 @@
     "bench/corpus/",
     "bench/e2e/run.mjs",
     "bench/e2e/tasks/",
+    "scripts/soak.mjs",
     "tests/*.mjs",
     "index.js",
     "client.js",
