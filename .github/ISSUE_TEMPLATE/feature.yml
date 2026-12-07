@@ -1,0 +1,57 @@
+name: 功能建议
+description: 你希望它能做什么，或者现在这件事太别扭了。
+title: "[想法] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提之前先看 [已知问题](../../blob/main/docs/KNOWN_ISSUES.md) 第一节「明确的限制」——
+        里面写的都是刻意做成这样的，不是没做。
+
+        这个插件刻意不做的事：不拦你（只事后对账）、不替你判断代码逻辑对不对、
+        不承诺模型一定做对。如果建议是往这几个方向加，先说清为什么现在的方式不够用。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 现在卡在哪
+      description: 说具体场景，不用说解决方案。「上次跑 XX 的时候，我不得不手动做 YY」比「希望能自动化」有用得多
+      placeholder: |
+        跑到第 4 阶才发现要求写错了，想停下来改任务书接着跑，但 project_resume
+        只能从停机的那一阶续，不会回到第 1 阶。只能整个重来。
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: 你想让它怎么变
+      description: 一句话就行。不确定怎么实现也没关系
+    validations:
+      required: false
+
+  - type: textarea
+    id: workaround
+    attributes:
+      label: 现在你怎么绕过去的
+      description: 有绕法说明这件事没那么急；没有绕法说明它真的挡路
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 大概在哪一块
+      options:
+        - 四阶流水本身
+        - 判据 / 断言
+        - 问题闭环与返工
+        - 快照与回滚
+        - 守护器与预算
+        - 状态栏 / 面板
+        - flow CLI
+        - 文档
+        - 说不好
+    validations:
+      required: false

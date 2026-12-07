@@ -1,0 +1,100 @@
+name: Bug 报告
+description: 它没按预期工作。判定结论不对、跑到一半停了、装不上，都算。
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        报之前先看两页，能省一轮来回：
+
+        - [排错手册](../../blob/main/docs/TROUBLESHOOTING.md)——按症状查，一半的问题上面有
+        - [已知问题](../../blob/main/docs/KNOWN_ISSUES.md)——里面写过的取舍不算 bug
+
+        **最值得报的两种**：假通过（说过了其实没做完）、误伤（说没过其实做对了）。
+        这两种有一条就够改一版。
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 是哪一类
+      options:
+        - 假通过——说验收过了，其实没做完
+        - 误伤——说没过，其实做对了
+        - 装不上 / 起不来
+        - 跑到一半停了（熔断、报错、卡住）
+        - 判定结论不对（判据没跑、跑了但结论怪）
+        - 文档写错了（跟实际行为对不上）
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: 版本
+      description: 插件版本 + DSH 版本（+ Codex 版本，如果用的是 flow CLI）。`flow doctor` 会把能报的都打出来，直接贴那一行
+      placeholder: "插件 0.14.3 / DSH 0.2.2-rc.3"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: env
+    attributes:
+      label: 环境
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: flow doctor 输出
+      description: 在终端跑 `flow doctor`（DSH 里是 `/flow-doctor`），整段贴过来
+      render: shell
+    validations:
+      required: false
+
+  - type: textarea
+    id: what
+    attributes:
+      label: 你让它干什么，它干了什么
+      description: 说实际看到的，不用说你觉得原因是什么。两句话讲清就够
+      placeholder: |
+        要求是「改完 npm test 全绿」，它说验收过了。
+        我自己跑 npm test 红了三条，都是 multiply 的断言。
+    validations:
+      required: true
+
+  - type: textarea
+    id: artifacts
+    attributes:
+      label: 产物（贴关键的几行就够）
+      description: |
+        出错那一阶的 `Execution_Log.md` 尾部、`state.json` 里的 `status` 和 `verification`。
+        判定结论不对的话再附 `Completion_Evidence.json`——里面没有代码内容，只有路径、退出码、计数。
+      render: shell
+    validations:
+      required: false
+
+  - type: textarea
+    id: taskjson
+    attributes:
+      label: 任务书（脱敏后）
+      description: 要求那几条是怎么写的，尤其 `check` 那几行。判定结论的问题基本都能从这里看出来
+      render: json
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 确认
+      options:
+        - label: 我查过排错手册和已知问题，上面没有
+          required: true
+        - label: 这段日志里没有 API key、内网地址、客户代码
+          required: true

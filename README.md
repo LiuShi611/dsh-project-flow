@@ -1,8 +1,14 @@
 # dsh-project-flow
 
+[![npm version](https://img.shields.io/npm/v/dsh-project-flow)](https://www.npmjs.com/package/dsh-project-flow)
+[![npm downloads](https://img.shields.io/npm/dm/dsh-project-flow)](https://www.npmjs.com/package/dsh-project-flow)
 [![tests](https://github.com/LiuShi611/dsh-project-flow/actions/workflows/test.yml/badge.svg)](https://github.com/LiuShi611/dsh-project-flow/actions/workflows/test.yml)
+[![node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](https://nodejs.org)
+[![license](https://img.shields.io/badge/license-PolyForm%20Small%20Business%201.0.0-blue)](LICENSE)
 
 给 AI Agent 加一层交付控制：**让长任务可验证、可审计、可回滚**。
+
+纯本地运行，不起外部请求、不上传代码或数据。许可：100 人以下且上一财年收入低于 100 万美元的公司与个人可免费商用，超出见 [docs/COMMERCIAL.md](docs/COMMERCIAL.md)。
 
 多数 agent 干完活只说一句「好了」。你没法知道它改了哪些文件、有没有漏掉你提的要求、
 出事了能不能退回去。这个插件把这些变成硬事实：
@@ -21,6 +27,19 @@ dsh plugin --profile <你的 profile> add dsh-project-flow
 装完重启 dsh，输入 `/flow-doctor`。它逐项报 node / 依赖 / 目录 / 配置，只读不写，不起子会话，不花钱。
 
 跑通了再往下看。跑不通就把那段输出贴到 [#2 收集帖](https://github.com/LiuShi611/dsh-project-flow/issues/2)——贴输出比描述症状有用得多。
+
+## 别装错包
+
+npm 和几个第三方目录里有名字相近的东西，不是同一个：
+
+| 包名 | 是什么 |
+|---|---|
+| `dsh-project-flow` | 这个。四阶交付控制：判据定结论、补丁台账、快照回滚、预算熔断 |
+| `@yitian951012/dsh-project-dev-flow` | 另一个人的包，证据驱动的项目开发流程，DSH bundle + agent preset |
+
+两个都能挂进 DSH，管的事不一样：那个偏「开发流程怎么组织」，这个偏「活干完了怎么证明、出事了怎么退回去」。可以同时装，撞不上。
+
+第三方目录里如果看到 `dsh-projectflow`（没有连字符）——npm 上没有这个包名，按 `dsh-project-flow` 装。
 
 ## 两种节奏
 
@@ -95,6 +114,17 @@ PASS｜停在第 4 阶
 ## 环境要求
 
 Node 20+、DSH 0.2.0+。本机开发用 `file:` 装的要注意：pnpm 落地时是**复制**不是软链，改完源码得同步到 `node_modules` 副本再重载插件。
+
+| | 状态 |
+|---|---|
+| Node 20 / 22 | 支持，CI 在 Windows 和 Linux 上都跑 45 套测试 |
+| Node 24 | 没验过 |
+| DSH 0.2.0+ | 支持 |
+| Windows | 主力开发环境，中文路径 / 长路径 / 盘符 / 尾随分隔符都有回归 |
+| Linux | CI 覆盖 |
+| macOS | 只有一个外部数据点（issue #1，已修），没做完整实测 |
+| git | 回滚需要；没有也能跑，只是结论里写「快照不可用」 |
+| Codex CLI | 只在用 `flow` 命令时需要（DSH 插件模式不用） |
 
 ## 在 DSH 之外跑（Codex CLI）
 
@@ -342,6 +372,8 @@ phases:
 
 ## 限制
 
+下面是最常被问到的几条。**完整清单——明确的取舍、已知的洞、没验过的——见 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)。**
+
 - **没有长期运行样本。** 有 45 套测试（单元、端到端、CLI、打包内容），也在真 Codex 上跑通过两条完整的四阶流水；但没跑过连续多小时、多项目并行、反复中断续跑那种生产级样本。长时间跑下来会不会在锁、状态文件、快照仓上出问题，现在没法打包票。碰到就报 issue，附 `flow doctor` 的输出。
 - 回滚需要 git。没有 git 时流水照跑，只是每次结论里写「快照不可用」。
 - 自愈只管「没跑完」，管不了「跑完了但做错了」。后者是回滚和质检的事。
@@ -357,7 +389,7 @@ phases:
 
 ```sh
 npm i        # 装 peer 依赖 @deepseek-ai/schemastery（公共 registry 有，约 1 MB）
-npm test     # 43 套，一条命令跑完
+npm test     # 45 套，一条命令跑完
 ```
 
 `npm i` 不能省。`index.js` 要从仓库里 import schemastery，缺它会有二十几套报 `ERR_MODULE_NOT_FOUND`——那个报错长得像代码坏了，实际只是没装。`tests/run-all.mjs` 开头会先按 Node 的解析规则试着解析一次，缺就直接告诉你下一步，不用等二十套各报一遍。
@@ -372,7 +404,7 @@ npm test     # 43 套，一条命令跑完
 PF_LIVE_DIR=D:\path\to\installed\dsh-project-flow node tests/run-all.mjs
 ```
 
-**43 套只有一个来源。** 早先包内一份、开发仓库根又一份（多几套验补丁链一致性的），那套补丁脚手架已经删了，现在只有 `tests/run-all.mjs` 这个入口——包里和仓库里跑出来的是同一份。
+**45 套只有一个来源。** 早先包内一份、开发仓库根又一份（多几套验补丁链一致性的），那套补丁脚手架已经删了，现在只有 `tests/run-all.mjs` 这个入口——包里和仓库里跑出来的是同一份。
 
 ## 改代码时怎么验
 
@@ -418,6 +450,10 @@ ui/           注入给模型的系统提示
 | 审美体系、桌面工具、换行当 | [docs/FEATURES.md](docs/FEATURES.md) |
 | 完整用法 | [docs/USAGE.md](docs/USAGE.md) |
 | 原生 Codex 与这套流程的对比实验 | [docs/BENCHMARK.md](docs/BENCHMARK.md) |
+| 装不上 / 跑不起来 / 结果不对 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
+| 有哪些已知的洞和取舍 | [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) |
+| 想提 issue 或 PR | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| 发现安全问题 | [SECURITY.md](SECURITY.md) |
 
 ## 用过之后
 
