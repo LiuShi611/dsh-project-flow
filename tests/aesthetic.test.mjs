@@ -519,6 +519,108 @@ check('打包清单带上了库模块', () => ({
   detail: JSON.stringify(pkg.files),
 }))
 
+// ── 写文章这一维 ────────────────────────────────────────
+//
+// 视觉那套核的是「看起来怎么样」，这套核的是「读进去有没有东西」。
+// 两者共用载体机制，但判断的东西完全不一样：写文章没有预览图，核的是文本本身。
+
+check('文章任务认得出，且只认 writing', () => {
+  const ids = detectCarriers('写一篇技术文章，讲这次误伤的复盘')
+  return { ok: JSON.stringify(ids) === '["writing"]', detail: JSON.stringify(ids) }
+})
+
+check('发布说明、公众号推文也算文字产物', () => {
+  const a = detectCarriers('帮我写个发布说明')
+  const b = detectCarriers('给公众号写篇推文')
+  return {
+    ok: a.includes('writing') && b.includes('writing'),
+    detail: `${JSON.stringify(a)} / ${JSON.stringify(b)}`,
+  }
+})
+
+check('纯代码任务不注入叙述规矩', () => {
+  const ids = detectCarriers('重构认证模块，把 JWT 校验抽出来')
+  return { ok: ids.length === 0, detail: JSON.stringify(ids) }
+})
+
+check('写作任务不要求预览图', () => ({
+  ok: previewRules(['writing']) === '',
+  detail: JSON.stringify(previewRules(['writing'])),
+}))
+
+check('写作任务的实施规矩是叙述，不是排版', () => {
+  const text = buildRules(['writing'])
+  return {
+    ok: text.includes('叙述硬规矩') && !text.includes('中文排版') && !text.includes('留白'),
+    detail: text.slice(0, 120),
+  }
+})
+
+check('写作任务的质检走文本那一维，不走预览图那一维', () => {
+  const text = checkRules(['writing'])
+  return {
+    ok: text.includes('叙述这一维') && !text.includes(PREVIEW_DIR) && !text.includes('缩到 30%'),
+    detail: text.slice(0, 120),
+  }
+})
+
+check('视觉任务的规矩没被叙述那一套污染', () => {
+  const build = buildRules(['ppt'])
+  const qa = checkRules(['ppt'])
+  return {
+    ok: !build.includes('叙述硬规矩') && !qa.includes('叙述这一维') && qa.includes(PREVIEW_DIR),
+    detail: `build=${build.includes('叙述硬规矩')} qa=${qa.includes('叙述这一维')}`,
+  }
+})
+
+check('公众号推文这种混合任务两套都给', () => {
+  const build = buildRules(['card', 'writing'])
+  return {
+    ok: build.includes('审美硬规矩') && build.includes('叙述硬规矩'),
+    detail: build.includes('审美硬规矩') ? 'both' : 'missing visual',
+  }
+})
+
+check('规划阶要问出读者是谁和一句话的重心', () => {
+  const text = planNote(['writing'])
+  return {
+    ok: text.includes('读者是谁') && text.includes('一句话的重心') && text.includes('从哪儿进'),
+    detail: text.slice(0, 160),
+  }
+})
+
+check('质检的检查项里有能直接搜的标志词', () => {
+  const text = checkRules(['writing'])
+  const markers = ['值得注意的是', '不难看出', '众所周知', '诚实地说', '总的来说']
+  const miss = markers.filter((m) => !text.includes(m))
+  return { ok: miss.length === 0, detail: miss.join(',') }
+})
+
+check('质检被明确要求不评分', () => {
+  const text = checkRules(['writing'])
+  return {
+    ok: text.includes('不评分') && text.includes('要么指出具体那一句有问题'),
+    detail: text.includes('不评分') ? 'ok' : 'missing',
+  }
+})
+
+// 规则数量是硬约束，不是审美偏好：条目越多，互相打架的概率越高，
+// 而打架这件事已经在「或做多了」那三个字上演出过一次（整条流水空转 28 分钟）。
+check('叙述规矩的数量压在 8 条以内', () => {
+  const writing = CARRIERS.find((c) => c.id === 'writing')
+  return {
+    ok: writing.rules.length <= 8 && writing.checks.length <= 8,
+    detail: `rules=${writing.rules.length} checks=${writing.checks.length}`,
+  }
+})
+
+check('每条叙述检查都指得出「违反了会怎样」', () => {
+  const writing = CARRIERS.find((c) => c.id === 'writing')
+  // 空话的特征：只描述愿望，不说怎么核。要么带动作动词，要么是个「有没有」式的可答问题。
+  const weak = writing.checks.filter((c) => c.length < 20 || !/(搜|读|指出|数|找|删|换|记|有没有|核)/u.test(c))
+  return { ok: weak.length === 0, detail: weak.join(' | ') }
+})
+
 for (const item of pending) {
   let ok = false
   let detail = ''

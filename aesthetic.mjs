@@ -83,7 +83,32 @@ export const CARRIERS = [
       '表格是否带竖线',
     ],
   },
+  {
+    id: 'writing',
+    label: '文章 / 长文 / 发布稿',
+    // 跟上面四个不是一个东西：那几个是「看起来怎么样」，这个是「读进去有没有东西」。
+    // 所以它没有预览图，判断落在文本本身。
+    keywords: /(文章|长文|博文|博客|推文|公众号|知乎|专栏|复盘|发帖|帖子|文案|稿件|投稿|演讲|讲稿|新闻稿|发布说明|article|blog post|essay|newsletter)/iu,
+    rules: [
+      '第一句就要有信息。不写「随着……的发展」「在当今……」这类垫场，也不写「我盯着屏幕看了很久」这种替读者演反应。读者读完第一句该知道这篇在讲什么具体的矛盾。',
+      '一篇只有一个重心，其余段落都是给它垫的。垫不动的那段删掉，不要留在那儿凑字数。',
+      '不替读者下结论。「值得注意的是」「这很重要」「不难看出」「这大概是……的部分」——出现一次删一次。让事实自己站住，读者自己会想。',
+      '具体压过概括。能写「1682 秒」就不写「很长时间」，能写「三个字」就不写「一句话」。换成别的数字还成立的话，说明不够具体。',
+      '结论不放在最后一段。要说的在前文已经说完了，最后一段不该再抛新转折，也不该补一句总结陈词。',
+      '不用「首先/其次/最后」和编号小标题。段落靠内容推进，编号是给检查表用的，不是给文章用的。',
+    ],
+    checks: [
+      '读第一句：把这一句换到任何一篇同类文章上都成立吗？成立就是垫场，记一条。',
+      '搜这几处，出现即记：「值得注意的是」「值得一提的是」「不难看出」「可以看出」「众所周知」「这很重要」「不得不说」「诚实地说」「说实话」「坦白讲」「客观地说」「总的来说」「某种意义上」。这些都是替读者下结论的标志词，逐个数，别放过。',
+      '有没有一段删掉之后主线完全不受影响？有就指出是哪一段。',
+      '有没有一句是这篇存在的理由（删了它，这篇就没必要写）？找不到，说明这篇只记录了过程，没有观点。',
+      '有没有「首先」「其次」「最后」这类序数词在推进论述？文章靠前一段的结尾引出后一段，不靠序数。注意别误伤：列举事实（「三个任务：1 修 bug，2 修 bug，3 加函数」）不算，那是在报清单；用编号把论点一段段排开才算。',
+    ],
+  },
 ]
+
+/** 需要看渲染结果的载体。写文章不在里面——它没有预览图，核的是文本。 */
+export const VISUAL_CARRIERS = ['ppt', 'page', 'card', 'doc']
 
 /**
  * 通用硬规矩。任何载体都适用，尤其是中文排版——这是中文 AI 生成页面最容易露馅的地方。
@@ -162,9 +187,9 @@ export function ceilingPlanNote(carriers) {
   ].join('\n')
 }
 
-/** 实施阶用：预览图是交付的一部分，不是可选步骤。 */
+/** 实施阶用：预览图是交付的一部分，不是可选步骤。写文章没这一节。 */
 export function previewRules(carriers) {
-  const list = carriersOf(carriers)
+  const list = carriersOf(carriers).filter(carrier => VISUAL_CARRIERS.includes(carrier.id))
   if (list.length === 0) return ''
   return [
     '',
@@ -178,16 +203,33 @@ export function previewRules(carriers) {
   ].join('\n')
 }
 export function planNote(carriers) {
-  const list = carriersOf(carriers)
-  if (list.length === 0) return ''
-  return [
-    '',
-    '## 这次有视觉产出，任务书里必须给出这些（没有就是任务书没写完）',
-    `载体：${list.map(carrier => carrier.label).join('、')}`,
-    '- 版式骨架：分几段、每段放什么、视觉重心在哪里',
-    '- 硬上限：主色最多两种（写明具体色值）、字号最多四级（写明具体数值）',
-    '- 禁止事项：把下面「审美硬规矩」里与本次载体相关的几条抄进禁止清单',
-  ].join('\n')
+  const all = carriersOf(carriers)
+  if (all.length === 0) return ''
+  const visual = all.filter(carrier => VISUAL_CARRIERS.includes(carrier.id))
+  const writing = all.filter(carrier => carrier.id === 'writing')
+  const lines = []
+  if (visual.length > 0) {
+    lines.push(
+      '',
+      '## 这次有视觉产出，任务书里必须给出这些（没有就是任务书没写完）',
+      `载体：${visual.map(carrier => carrier.label).join('、')}`,
+      '- 版式骨架：分几段、每段放什么、视觉重心在哪里',
+      '- 硬上限：主色最多两种（写明具体色值）、字号最多四级（写明具体数值）',
+      '- 禁止事项：把下面「审美硬规矩」里与本次载体相关的几条抄进禁止清单',
+    )
+  }
+  if (writing.length > 0) {
+    lines.push(
+      '',
+      '## 这次要交的是文字，任务书里必须给出这些（没有就是任务书没写完）',
+      `载体：${writing.map(carrier => carrier.label).join('、')}`,
+      '- 读者是谁：写给谁看的，他关心什么、已经知道什么。写不出具体的读者，就是还没想清楚。',
+      '- 一句话的重心：这篇存在的理由是什么。删掉它这篇就没必要写的那一句。',
+      '- 从哪儿进：打算用哪个具体场景/事实开头，不要从背景和意义开头。',
+      '- 禁止事项：把下面「叙述硬规矩」抄进禁止清单。',
+    )
+  }
+  return lines.join('\n')
 }
 
 /**
@@ -195,17 +237,31 @@ export function planNote(carriers) {
  * 只给命中的载体 + 通用中文排版，不给全文——prompt 越长，真正被执行的越少。
  */
 export function buildRules(carriers) {
-  const list = carriersOf(carriers)
-  if (list.length === 0) return ''
-  const lines = ['', '## 审美硬规矩（不是建议，做完逐条自查）']
-  for (const carrier of list) {
-    lines.push('', `### ${carrier.label}`)
-    for (const rule of carrier.rules) lines.push(`- ${rule}`)
+  const all = carriersOf(carriers)
+  if (all.length === 0) return ''
+  const visual = all.filter(carrier => VISUAL_CARRIERS.includes(carrier.id))
+  const writing = all.filter(carrier => carrier.id === 'writing')
+  const lines = []
+  if (visual.length > 0) {
+    lines.push('', '## 审美硬规矩（不是建议，做完逐条自查）')
+    for (const carrier of visual) {
+      lines.push('', `### ${carrier.label}`)
+      for (const rule of carrier.rules) lines.push(`- ${rule}`)
+    }
+    lines.push('', '### 通用（中文排版，最容易露馅的地方）')
+    for (const rule of UNIVERSAL_RULES) lines.push(`- ${rule}`)
+    lines.push('', '这些条目会被质检逐条核。做不到就写进 unresolved，不要装作做到了。')
+    lines.push(previewRules(carriers))
   }
-  lines.push('', '### 通用（中文排版，最容易露馅的地方）')
-  for (const rule of UNIVERSAL_RULES) lines.push(`- ${rule}`)
-  lines.push('', '这些条目会被质检逐条核。做不到就写进 unresolved，不要装作做到了。')
-  lines.push(previewRules(carriers))
+  if (writing.length > 0) {
+    lines.push('', '## 叙述硬规矩（不是建议，写完逐条自查）')
+    for (const carrier of writing) {
+      lines.push('', `### ${carrier.label}`)
+      for (const rule of carrier.rules) lines.push(`- ${rule}`)
+    }
+    lines.push('', '这些条目会被质检逐条核。做不到就写进 unresolved，不要装作做到了。')
+    lines.push('', '写完之后，把稿子当别人的文章读一遍：第一句想不想往下看？读到最后记住了什么？两个都答不上来就是没写好。')
+  }
   return lines.join('\n')
 }
 
@@ -214,29 +270,57 @@ export function buildRules(carriers) {
  * 每一项都能落到「看渲染结果 / 数一数 / 量一量」，而不是「够不够高级」。
  */
 export function checkRules(carriers) {
-  const list = carriersOf(carriers)
-  if (list.length === 0) return ''
-  const lines = [
-    '',
-    '## 审美这一维（本次有视觉产出，必须核）',
-    '',
-    `**先看 \`${PREVIEW_DIR}/\` 里的渲染结果，再评。** 有图就看图：一张张看完再写结论。`,
-    '没有预览图，就在 reasons 里写「没有预览图，审美未核」——这是 FAIL 的理由之一，不是放行的理由。',
-    '凭代码或描述想象出来的样子，评的都不是那个东西。',
-    '',
-    '三个不用工具的土办法，比任何检测器都灵：',
-    '1. 缩到 30% 看：缩略图还成立说明结构对；糊成一团灰说明没有视觉重心。',
-    '2. 眯眼看：看不清字时第一眼落在哪一块？不是你想让人看的就重排。',
-    '3. 转灰度看：层次全塌说明你在靠颜色撑结构，这个结构本身是空的。',
-    '',
-    '逐条核这些（命中即 FAIL，写进 reasons）：',
-  ]
-  for (const carrier of list) {
-    lines.push('', `### ${carrier.label}`)
-    for (const check of carrier.checks) lines.push(`- ${check}`)
+  const all = carriersOf(carriers)
+  if (all.length === 0) return ''
+  const visual = all.filter(carrier => VISUAL_CARRIERS.includes(carrier.id))
+  const writing = all.filter(carrier => carrier.id === 'writing')
+  const lines = []
+  if (visual.length > 0) {
+    lines.push(
+      '',
+      '## 审美这一维（本次有视觉产出，必须核）',
+      '',
+      `**先看 \`${PREVIEW_DIR}/\` 里的渲染结果，再评。** 有图就看图：一张张看完再写结论。`,
+      '没有预览图，就在 reasons 里写「没有预览图，审美未核」——这是 FAIL 的理由之一，不是放行的理由。',
+      '凭代码或描述想象出来的样子，评的都不是那个东西。',
+      '',
+      '三个不用工具的土办法，比任何检测器都灵：',
+      '1. 缩到 30% 看：缩略图还成立说明结构对；糊成一团灰说明没有视觉重心。',
+      '2. 眯眼看：看不清字时第一眼落在哪一块？不是你想让人看的就重排。',
+      '3. 转灰度看：层次全塌说明你在靠颜色撑结构，这个结构本身是空的。',
+      '',
+      '逐条核这些（命中即 FAIL，写进 reasons）：',
+    )
+    for (const carrier of visual) {
+      lines.push('', `### ${carrier.label}`)
+      for (const check of carrier.checks) lines.push(`- ${check}`)
+    }
+    lines.push('', '### 通用中文排版')
+    for (const rule of UNIVERSAL_RULES) lines.push(`- ${rule}`)
   }
-  lines.push('', '### 通用中文排版')
-  for (const rule of UNIVERSAL_RULES) lines.push(`- ${rule}`)
+  if (writing.length > 0) {
+    lines.push(
+      '',
+      '## 叙述这一维（本次交的是文字，必须核）',
+      '',
+      '**没有预览图可看，核的是稿子本身。** 把稿子从头读一遍，边读边做下面几件事——',
+      '每一件都能当场做，不需要工具，也不需要感觉。',
+      '',
+      '逐条核这些（命中即 FAIL，写进 reasons，并指出具体是哪一句/哪一段）：',
+    )
+    for (const carrier of writing) {
+      lines.push('', `### ${carrier.label}`)
+      for (const check of carrier.checks) lines.push(`- ${check}`)
+    }
+    lines.push(
+      '',
+      '### 两条兜底',
+      '- 全文读完，能不能用一句话说出它讲了什么？说不出说明没有重心。',
+      '- 有没有哪一段是「为了显得完整」加的（背景介绍、意义阐述、展望未来）？有就指出来。',
+      '',
+      '**不评分。** 不说「语言流畅」「逻辑清晰」这种放之四海皆准的话——要么指出具体那一句有问题，要么说它没问题，不给中间态。',
+    )
+  }
   return lines.join('\n')
 }
 

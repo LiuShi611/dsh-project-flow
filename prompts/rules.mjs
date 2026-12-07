@@ -207,7 +207,7 @@ ${known === '' ? '' : `\n${known}\n`}`
 }
 
 export function AESTHETIC_CARRIER_LABELS(carriers) {
-  const labels = { ppt: 'PPT / 演示文稿', page: '网页 / 落地页', card: '图文卡片 / 封面', doc: '文档 / 报告' }
+  const labels = { ppt: 'PPT / 演示文稿', page: '网页 / 落地页', card: '图文卡片 / 封面', doc: '文档 / 报告', writing: '文章 / 长文 / 发布稿' }
   const list = (Array.isArray(carriers) ? carriers : []).map(id => labels[id] ?? id)
   return list.length === 0 ? '通用' : list.join('、')
 }
