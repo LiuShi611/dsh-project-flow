@@ -34,7 +34,7 @@ body:
     attributes:
       label: 版本
       description: 插件版本 + DSH 版本（+ Codex 版本，如果用的是 flow CLI）。`flow doctor` 会把能报的都打出来，直接贴那一行
-      placeholder: "插件 0.14.3 / DSH 0.2.2-rc.3"
+      placeholder: "插件 0.14.4 / DSH 0.2.2-rc.3"
     validations:
       required: true
 
