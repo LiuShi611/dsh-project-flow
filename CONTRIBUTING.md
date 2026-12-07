@@ -43,7 +43,7 @@
 
 ```sh
 npm i                       # 装 peer 依赖 @deepseek-ai/schemastery，不能省
-npm test                    # 47 套，一条命令跑完
+npm test                    # 48 套，一条命令跑完
 npm run bench               # 9 份回归语料
 ```
 
@@ -90,7 +90,7 @@ PF_LIVE_DIR=/path/to/installed/dsh-project-flow node tests/run-all.mjs
 发版前必须做的：
 
 ```sh
-npm test                    # 47 套全绿
+npm test                    # 48 套全绿
 node bin/flow.mjs --help    # 冒烟
 ```
 

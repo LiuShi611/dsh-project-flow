@@ -24,6 +24,10 @@ export const BUILTIN_PRICE = {
   'deepseek-v4.1-flash': { input: 0.14, output: 0.28 },
   'hy4flash': { input: 0.20, output: 0.80 },
   'kimi-k3.1-pro': { input: 0.60, output: 2.40 },
+  // glm-5.3 也放进内置：靠族规则猜的话，`kimi-k3.1-pro` 这种以 `-pro` 结尾的
+  // 名字会先被「pro 级」那条抓走，拿到 0.51/1.02 的通用档价——差 2.4 倍。
+  // 知道确切型号就别猜。
+  'glm-5.3': { input: 0.69, output: 2.76 },
 }
 
 /**
@@ -126,17 +130,47 @@ export function familyPrice(model) {
  *
  * @returns {{ input:number, output:number, confidence:'exact'|'builtin'|'family'|'fallback', label:string }}
  */
+/**
+ * 剥掉 provider 前缀，只留模型本体。
+ *
+ * 为什么需要：族规则的锚点是 `^`——`^glm` 要求开头就是 glm。但用户配置里
+ * 常见的写法带 provider 前缀：
+ *
+ *   workbuddy glm-5.3         ← 空格分隔（2026-12-07 实测，用户就是这么配的）
+ *   openai/gpt-4o             ← 斜杠
+ *   spawn:kimi-k3.1-pro       ← 冒号
+ *
+ * 不剥的后果不是「估不准」，是「估错档」：
+ *   · `workbuddy kimi-k3.1-pro` 里 `-pro` 结尾，被 pro 级规则抓走 → 0.51/1.02，
+ *     而 kimi 族是 0.60/2.40，低估 2.4 倍
+ *   · `workbuddy glm-5.3` 一条族规则都不匹配，落到最贵兜底 → 0.60/2.40，
+ *     而 glm 族是 0.69/2.76
+ *
+ * 估错的价会同时污染「预估」和「预算熔断」——后者是真金白银，按低估的数
+ * 卡上限，等发现的时候已经超支了。
+ */
+export function bareModelId(model) {
+  const s = String(model ?? '').trim()
+  if (s === '') return s
+  const parts = s.split(/[\s/:]+/u).filter(part => part !== '')
+  if (parts.length <= 1) return s
+  return parts[parts.length - 1]
+}
+
 export function priceFor(model, overrides = {}) {
   const id = String(model ?? '')
   const override = overrides[id]
   if (override !== undefined) {
     return { ...override, confidence: 'exact', label: '配置里写的' }
   }
-  const builtin = BUILTIN_PRICE[id]
+  const builtin = BUILTIN_PRICE[id] ?? BUILTIN_PRICE[bareModelId(id)]
   if (builtin !== undefined) {
     return { ...builtin, confidence: 'builtin', label: '内置已知价' }
   }
-  const family = familyPrice(id)
+  // 原串认不出就剥掉 provider 前缀再认一次。用户写 `workbuddy glm-5.3`
+  // 和写 `glm-5.3` 是同一个模型，价也该是同一个。
+  const bare = bareModelId(id)
+  const family = familyPrice(bare) ?? (bare === id ? undefined : familyPrice(id))
   if (family !== undefined) {
     return {
       input: family.input,
