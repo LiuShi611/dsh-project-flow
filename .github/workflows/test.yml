@@ -1,3 +1,15 @@
+# 这里没有 macOS，原因见下：
+#
+#   macOS 从矩阵里挪出去了，单独一份 workflow（macos.yml）。
+#   原因不是「省成本」，是**它排不到机器**：GitHub 的 macOS 免费池常年枯竭，
+#   job 会卡在 queued 直到 15 分钟超时被取消——三次实测都是精确的 901 秒、
+#   `steps: 0`、`runner_name` 为空，一行日志都没有。那种失败跟代码无关，
+#   但只要它在矩阵里，整个 push 的 CI 结论就永远是 failure，人会开始
+#   忽略真正的失败。
+#
+#   macOS 的覆盖不能丢（唯一的真实外部用户在上面报过 issue #1），所以
+#   它改成 macos.yml 里按周定时跑 + 手动触发。定时跑的时候排队不可怕，
+#   可怕的是把「排队失败」和「代码失败」混成一个信号。
 name: tests
 
 on:
@@ -36,11 +48,7 @@ jobs:
             node: 22
           - os: windows-latest
             node: 24
-          # macOS 单独一个组合：唯一的真实外部用户在这上面报过 issue #1，
-          # 而此前一次都没在 macOS 上跑过——这是补上一个真实缺口，不是凑矩阵。
-          # 只跑一个 Node 版本，macOS runner 起得慢，多跑成本高收益低。
-          - os: macos-latest
-            node: 22
+          # macOS 不在这里——见文件开头那段说明，它在 macos.yml。
     steps:
       - uses: actions/checkout@v4
 

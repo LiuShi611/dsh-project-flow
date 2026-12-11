@@ -1,0 +1,77 @@
+# macOS 单独一份 workflow，不跟 push 绑在一起。
+#
+# 为什么从 tests.yml 里拆出来：
+#
+#   GitHub 的 macOS 免费 runner 池常年枯竭，job 会在 queued 卡到
+#   15 分钟超时被取消。三次实测（0.15.0 / 0.16.0 / 0.16.1）都是精确的
+#   901 秒、`steps: 0`、`runner_name` 为空、一行日志都没有——那不是代码
+#   失败，是没分到机器。
+#
+#   问题在于它跟真失败长得一模一样。只要 macOS 还在 push 的矩阵里，
+#   每次推代码整个 CI 结论就永远是 failure，GitHub 还会发一封
+#   "Run failed" 的邮件。多了人就学会忽略那个红叉，而那正是
+#   「真正的失败被淹掉」的起点。
+#
+#   macOS 的覆盖不能丢：唯一的真实外部用户在这上面报过 issue #1，
+#   而此前这个项目一次都没在 macOS 上跑过。所以留着，但换个位置——
+#   按周定时 + 手动触发。定时跑排队就排队，它不影响 push 的信号。
+#
+# 想立刻验一次：Actions 页面选 macOS，点 Run workflow。
+name: macOS
+
+on:
+  schedule:
+    # 每周一 03:17 UTC（北京时间 11:17）。挑这个点是因为没人抢机器。
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: macos-latest · node ${{ matrix.node }}
+    runs-on: macos-latest
+    # 排队本身就可能吃掉十几分钟，这里放宽到 40 分钟：
+    # 超时是为了拦住跑飞的测试，不是为了拦住排队。
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 只跑一个 Node 版本。macOS runner 起得慢，多跑成本高收益低；
+          # 这个组合要覆盖的是「这套东西在 macOS 上到底能不能跑」，
+          # 不是「哪个 Node 版本行」——后者由 ubuntu 那三个组合回答。
+          - node: 22
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: 装依赖
+        run: npm install --no-audit --no-fund --no-package-lock
+
+      # 这一条是给 Unix 用的，验的是 .gitattributes 里那条 *.mjs eol=lf。
+      # bin/flow.mjs 带 shebang，CRLF 会让她在 Unix 上直接报
+      # `/usr/bin/env: 'node\r': No such file or directory`，
+      # 而且 npm publish 会被硬拒（ERR_PNPM_BIN_CRLF）。
+      - name: 行尾与 shebang
+        run: |
+          if grep -q $'\r' bin/flow.mjs; then
+            echo "::error file=bin/flow.mjs::文件里还有 CR，.gitattributes 的 *.mjs eol=lf 没生效"
+            exit 1
+          fi
+          node bin/flow.mjs --help > /dev/null
+          echo "shebang 与行尾正常"
+
+      - name: 全部测试
+        run: node tests/run-all.mjs
+
+      - name: 静态门禁
+        run: |
+          npm run lint
+          npm run format:check
+          npm run typecheck
