@@ -86,9 +86,26 @@ const subs = subsections()
 /** 逐条检查只针对「改了什么」那些小节；末尾那块汇总是收口清单，不是一条改动。 */
 const entries = subs.filter(sub => !/^测试$/u.test(sub.title))
 
-test('最新那一节至少有 10 个小节（本次改动远不止十条）', () => {
+/**
+ * 这一节是补丁版还是功能版。
+ *
+ * 「至少 10 个小节」那条门槛原本是硬编码的，因为写它的时候 0.16.0 是个
+ * 攒了十一条的大版本。但补丁版本（x.y.Z，Z > 0）按定义就是小改动——
+ * 0.16.1 只有一条修，硬按 10 条卡，唯一出路是注水凑数，那比不写更糟。
+ *
+ * 所以门槛按版本位分档：功能版（Z = 0）守 10 条，补丁版守 1 条。
+ * 四个小节都得有、实锤都得带真输出、都得点真存在的测试——这些一条不放松。
+ */
+const version = target === undefined ? null : /^\[(\d+)\.(\d+)\.(\d+)\]/u.exec(target.title)
+const isPatch = version !== null && Number(version[3]) > 0
+const floor = isPatch ? 1 : 10
+
+test(`最新那一节的小节数够（${isPatch ? '补丁版至少 1 条' : '功能版至少 10 条'}）`, () => {
   assert.ok(target !== undefined)
-  assert.ok(entries.length >= 10, `只有 ${entries.length} 条改动小节：${entries.map(s => s.title).join(' | ')}`)
+  assert.ok(
+    entries.length >= floor,
+    `只有 ${entries.length} 条改动小节，门槛是 ${floor}：${entries.map(s => s.title).join(' | ')}`,
+  )
 })
 
 test('每个小节都有「为什么」和「改了什么」', () => {
@@ -134,7 +151,12 @@ test('每个小节点到的测试文件都真的存在', () => {
   assert.ok(target !== undefined)
   const named = new Set()
   for (const matched of target.body.matchAll(/tests\/([A-Za-z0-9_.-]+\.mjs)/gu)) named.add(matched[1])
-  assert.ok(named.size >= 10, `未发版那一节只提到 ${named.size} 个测试文件，太少了：${[...named].join('、')}`)
+  // 补丁版只改一处，点一两个测试文件就够了；要求十个会逼人硬凑引用。
+  const minNamed = isPatch ? 1 : 10
+  assert.ok(
+    named.size >= minNamed,
+    `未发版那一节只提到 ${named.size} 个测试文件（门槛 ${minNamed}），太少了：${[...named].join('、')}`,
+  )
   const missing = []
   for (const file of named) {
     try {

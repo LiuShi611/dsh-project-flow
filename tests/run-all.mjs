@@ -129,6 +129,11 @@ const SUITES = [
   ['二战 S0 六处根修', 'red2-guards.test.mjs'],
   ['三战 S1 安全收口', 'red3-guards.test.mjs'],
   ['三战封板 S0 收口', 'red4-guards.test.mjs'],
+  // 0.16.1 补的：0.15.0 / 0.16.0 两版 CI 静态门禁一直是红的，本机一直是绿的。
+  // 根因是 `commands/steer.mjs` 动态 import 了一个既不在 package.json、
+  // 也没在 types/ 里声明的宿主模块——本机 node_modules 里碰巧有，CI 没有。
+  // 这条测的不是「tsc 过不过」（那要看环境），是「依赖有没有靠环境凑」。
+  ['依赖必须能装上或声明', 'host-module-types.test.mjs'],
   // 放在最后：它读 README / CONTRIBUTING / KNOWN_ISSUES 里的套数，
   // 必须拿上面这一整份清单算出来的数字去比，所以自己也得在清单里
   // ——读自己的时候顺手把「我加进来了」也算上。

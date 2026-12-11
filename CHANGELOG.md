@@ -4,6 +4,45 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
 这里放当前主版本线（0.16.x）的完整记录。上一代往下的 28 个版本在 [docs/CHANGELOG_ARCHIVE.md](docs/CHANGELOG_ARCHIVE.md)，按版本号搜。
 
+## [0.16.1] - 2026-12-11
+
+### 一、本机全绿、CI 全红：`tsc` 的绿灯是环境凑出来的
+
+**为什么**：`commands/steer.mjs` 第 22 行 `await import('@deepseek-ai/dsh-llm')`，这个包从来没进过 `package.json` 的任何一个字段，也从来没在 `types/` 里声明过。它本来就该这样——那是宿主在运行时才提供的东西，代码里也包着 `try/catch`，拿不到就手搓一份兜底。
+
+问题在别处：本机 `node_modules/@deepseek-ai/` 底下有 338 个包（DSH 的 profile 把整套铺进来了），`tsc --noEmit` 顺着 `allowJs` 摸到 `lib/index.js` 就放过了。CI 干净克隆下来只有 `package.json` 写的那四个 devDependency，同一个 import 立刻变成 TS2307。**0.15.0 和 0.16.0 两版的静态门禁一直是红的，而本机每次跑都是绿的。**
+
+**实锤**：拿掉本机那一整套宿主包，一个命令就复现：
+
+```
+$ mv node_modules/@deepseek-ai/{dsh-llm,...} ../hold     # 只留 schemastery
+$ node scripts/typecheck.mjs
+config/schema.mjs(18,15): error TS2307: Cannot find module '@deepseek-ai/schemastery'
+commands/steer.mjs(22,32): error TS2307: Cannot find module '@deepseek-ai/dsh-llm'
+exit=1
+```
+
+CI 上同一处，五个矩阵组合全挂在同一个用例上（ubuntu 20/22/24、windows 20/22/24），macos 那个是 runner 池没分到机器（`steps: 0`、`runner_name` 空、排了 901 秒被取消），跟代码无关：
+
+```
+✖ 发布包的门禁自洽         pack-types.test.mjs      失败
+ not ok 5 - 源码仓库里 typecheck 真跑 tsc（缺输入那条降级不会把真错误吞掉）
+```
+
+**改了什么**：补一份 `types/host.d.ts`，把宿主在运行时提供的模块 declare 成有形状的东西——跟 `types/client.d.ts` 里那条 `declare module 'react'` 同一个道理。顺带发现 `react-dom` 是同一类漏网（它也被 `try/catch` 包着，也从来没声明过），一并补上。
+
+但光补声明不够：下次再有人写一个 `import '@deepseek-ai/dsh-fs'`，同样的坑会再踩一遍，而且照样是本机绿。所以真正修的是**判据本身**——加一套 `tests/host-module-types.test.mjs`，判的不是「tsc 过不过」（那要看环境），是静态可见的事实：
+
+> 源码 import 的每个包 → 要么能在 `package.json` 里装上，要么能在 `types/` 里找到一条 `declare module`。两者都占不到，就是依赖靠环境凑，换台机器就红。
+
+扫描器自己也踩过一个坑：第一版直接正则扫 `from '...'`，把注释里的 `import { SCORE_FLOOR } from '../gate.mjs'` 和报错模板字符串里的 `import from '${spec}'` 全当成了真 import，一上来报五条假阳性。现在先剥注释和模板字符串再匹配，并把这件事写成了一条测试——`注释和模板字符串里的 from 不算 import（扫描器别被自己的说明文字骗了）`。
+
+**测试**：`tests/host-module-types.test.mjs`，6 条：依赖无孤儿、声明不发霉、宿主声明集中在 `host.d.ts`、`tsconfig` 的 `include` 覆盖 `types/`、动态 `import()` 也认得出、注释不算 import。前四条在补 `host.d.ts` 之前是红的（`react-dom` 那条直到补完 `client.d.ts` 才转绿）。
+
+`tests/changelog-format.test.mjs` 也跟着改了：「至少 10 个小节」和「至少点 10 个测试文件」两处硬编码门槛，原本是按 0.16.0 那个攒了十一条的大版本定的。补丁版本按定义就是小改动，硬按 10 条卡，唯一出路是注水凑数。现在按版本位分档：功能版（Z = 0）守 10 条，补丁版守 1 条，其余要求一条不放松。
+
+---
+
 ## 先说这一版
 
 **最新的已发布版本是 0.16.0**（2026-12-11）—— 三战封板收口，不改产品形态。

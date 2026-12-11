@@ -1,6 +1,6 @@
 {
   "name": "dsh-project-flow",
-  "version": "0.16.0",
+  "version": "0.16.1",
   "private": false,
   "description": "Delivery control for AI agents: exit-code checks decide the verdict, exact rollback, spend capped before each call.",
   "type": "module",
