@@ -86,12 +86,37 @@ test('strictEval 下只读子命令照旧放行（不能为了堵洞把 git 整�
     'git show HEAD',
     'git ls-files',
     'git rev-parse HEAD',
-    // 全局选项要在子命令识别时被吞掉，否则会被读成子命令 `sub`
-    'git -C sub status',
     'git --no-pager log -1',
   ]) {
     assert.equal(strict(cmd), true, `严格模式下 ${cmd} 被误杀`)
   }
+})
+
+test('★ 严格模式下 `-C` 这类全局选项一律拒（三战 RT-059①）', () => {
+  // 三战改口：T8 那时 `-C` 只需要「被吞掉、别读成子命令」，于是
+  // `git -C sub status` 是放行的。但 `-C` 的作用就是「不在当前工作区跑」，
+  // `git -C ../outside status` 能读到工作区外那个仓库的状态——子命令名
+  // 照样是白名单里的 `status`，白名单一个字节都没被违反。
+  //
+  // 严格模式本来就不该有「换地方」这件事，所以现在一律拒。
+  const allowed = commandMod.allowedCommandsOf({})
+  const strict = cmd => commandMod.checkDenial(cmd, allowed, { strictEval: true }).denied === true
+  for (const cmd of [
+    'git -C sub status',
+    'git -C ../outside status',
+    'git --git-dir ../outside/.git log',
+    'git --work-tree ../outside status',
+    'git --git-dir=../outside/.git status',
+  ]) {
+    assert.equal(strict(cmd), true, `严格模式下 ${cmd} 没有被拦下`)
+  }
+})
+
+test('非严格档不受全局选项那条影响（-C 在轻量判据里照跑）', () => {
+  // 分层要保住：非严格档原本就不卡 eval，也不卡 git 的用法。这条闸只在
+  // checkStrictEval 打开时生效。
+  const allowed = commandMod.allowedCommandsOf({})
+  assert.equal(commandMod.checkDenial('git -C sub status', allowed).denied, false)
 })
 
 test('非严格档的 git 行为没变（那是写轻量判据的默认档）', () => {

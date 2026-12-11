@@ -113,13 +113,18 @@ export function gitConfigSubcommandVerdict(args) {
  * 只在 `checkStrictEval: true` 时执行。非严格档不动——那里 `node -e` 都是
  * 放行的，单独卡 git 只是让人写不成判据（docs/CHECKS.md 里说清了这个分层）。
  *
- * 认的写法：全局选项（含带取值的 `-C` / `--git-dir` 等）之后第一个非选项
- * 参数就是子命令。`--version` 单独当子命令算（它没有子命令）。
+ * 三战 S1-A 补的三处，都是「子命令名合法，但跑的地方/写的东西不合法」：
  *
- * 为什么连参数也查：`git status -c core.pager=x` 这种把危险开关放在子命令
- * 后面的写法，`GIT_ESCAPE_FLAGS` 那条循环其实已经扫了全部 args，所以这里
- * 再扫一遍是冗余的——但 `-x` / `--extcmd` / `--exec` 三个只在子命令语境里
- * 有意义，白名单已经把它们排除在外，不必再加规则。
+ *   1. **全局选项改的是「在哪跑」**：`-C`、`--git-dir`、`--work-tree`、
+ *      `--namespace`、`--super-prefix`。子命令名照样是白名单里的 `status`，
+ *      但工作目录或仓库已经被换到工作区外——`git -C ../outside status` 就能
+ *      读到外面那个仓库的状态。严格模式本来就不该有「换地方」这件事，
+ *      所以它们一律拒，不是「跳过值继续判子命令」。
+ *   2. **`diff --no-index`**：这个模式不受仓库约束，能拿两个任意路径比，
+ *      于是 `git diff --no-index /etc/hosts a.txt` 变成一台任意文件读取器。
+ *   3. **`hash-object -w`**：往对象库里写任意内容。只读白名单放行
+ *      `hash-object` 是因为「算个 blob 哈希」是只读的，但 `-w` 不是。
+ *      `cat-file --batch-all-objects` 同理——批量导出整个对象库。
  *
  * @returns {{escaped: boolean, reason?: string}}
  */
@@ -130,10 +135,18 @@ export function gitStrictSubcommandVerdict(args) {
   for (let i = 0; i < list.length; i += 1) {
     const arg = list[i]
     if (arg === '') continue
-    if (GIT_GLOBAL_VALUE_FLAGS.includes(arg)) {
-      // 带取值的全局选项：就地吞掉它的值，不参与子命令判定
-      i += 1
-      continue
+    // 全局选项一律拒：它们的作用就是「不在当前工作区跑」。
+    //
+    // 顺序要放在「跳过它的值」之前——以前这里只是 `i += 1; continue`，
+    // 于是值被吞掉、子命令识别正确、白名单通过，等于给越界开了绿灯。
+    const globalHit = GIT_GLOBAL_VALUE_FLAGS.find(flag => arg === flag || arg.startsWith(`${flag}=`))
+    if (globalHit !== undefined) {
+      return {
+        escaped: true,
+        reason:
+          `git ${globalHit} 会改工作目录或换仓库，严格模式下不允许——` +
+          '它的子命令名可以照样是白名单里的那个，但跑的地方已经不在工作区里了',
+      }
     }
     if (arg.startsWith('-')) {
       if (arg === '--version' || arg === '-v') {
@@ -170,6 +183,24 @@ export function gitStrictSubcommandVerdict(args) {
     const head = arg.split('=')[0]
     if (head === '-x' || head === '--exec' || head === '--extcmd') {
       return { escaped: true, reason: `git ${sub} ${head} 会执行外部命令，严格模式下不允许` }
+    }
+    // `diff --no-index`：不受仓库约束，能拿任意两个路径比，等于任意文件读取。
+    if (lowered === 'diff' && head === '--no-index') {
+      return {
+        escaped: true,
+        reason: 'git diff --no-index 不受仓库约束，能读工作区外的任意文件，严格模式下不允许',
+      }
+    }
+    // `hash-object -w`：往对象库里写任意内容。只读的 hash-object 放行，写的不放。
+    if (lowered === 'hash-object' && (head === '-w' || head === '--stdin' || head === '--stdin-paths')) {
+      return {
+        escaped: true,
+        reason: `git hash-object ${head} 会往对象库写内容（或从标准输入读路径），严格模式下不允许`,
+      }
+    }
+    // `cat-file --batch-all-objects`：把整个对象库批量导出来。
+    if (lowered === 'cat-file' && head === '--batch-all-objects') {
+      return { escaped: true, reason: 'git cat-file --batch-all-objects 会批量导出整个对象库，严格模式下不允许' }
     }
   }
   return { escaped: false }

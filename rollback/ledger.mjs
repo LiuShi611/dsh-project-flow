@@ -2,10 +2,17 @@
  * 补丁台账：逐行 JSON 追加写；回滚按台账精确还原，只动 agent 真写过的路径。
  */
 import { join, isAbsolute, relative, resolve } from 'node:path'
-import { mkdirSync, appendFileSync, readFileSync, existsSync, writeFileSync } from 'node:fs'
+import { mkdirSync, appendFileSync, readFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { fileSha256, messageOf, nowIso, stateDir, stripBom } from '../shared/util.mjs'
-import { anySignedEntry, signLedgerEntry, verifyLedgerEntry } from '../shared/ledger-sign.mjs'
+import {
+  anySignedEntry,
+  sealMark,
+  sealMarkExists,
+  sealMarkPath,
+  signLedgerEntry,
+  verifyLedgerEntry,
+} from '../shared/ledger-sign.mjs'
 import { createLogger } from '../shared/logger.mjs'
 import { isMissingError } from '../shared/fs.mjs'
 import { pruneEmptyParents, readSnapshotExcludes, snapshotCommand } from '../snapshot/repo.mjs'
@@ -57,27 +64,18 @@ export function appendLedgerEntry(cwd, project, entry) {
   }
 }
 
-/** 哨兵路径：和台账同目录，只是一个空文件。 */
+/**
+ * 哨兵路径。
+ *
+ * 三战之前它住在 `.project-flow/<项目>/ledger/patch-ledger.sealed`——工作区里，
+ * 和台账同一个目录。那等于把锁和钥匙放在同一个抽屉里：删掉哨兵、再把台账
+ * 整份重写，`sealed` 就变成 false，签名层整体退化成无签名兼容模式（RT-061③）。
+ *
+ * 现在它跟着密钥走 `DSH_HOME`（见 shared/ledger-sign.mjs 的 sealMarkPath）。
+ * 这个函数留着只是为了给测试和老调用点一个稳定的名字。
+ */
 export function ledgerSealMarkPath(cwd, project) {
-  return join(ledgerDir(cwd, project), 'patch-ledger.sealed')
-}
-
-function sealMark(cwd, project) {
-  const file = ledgerSealMarkPath(cwd, project)
-  try {
-    if (existsSync(file)) return
-    writeFileSync(file, `${nowIso()}\n`, 'utf8')
-  } catch {
-    // 哨兵写不出来不影响台账本身
-  }
-}
-
-function sealMarkExists(cwd, project) {
-  try {
-    return existsSync(ledgerSealMarkPath(cwd, project))
-  } catch {
-    return false
-  }
+  return sealMarkPath(cwd, project)
 }
 
 export function readLedger(cwd, project) {
@@ -282,8 +280,27 @@ export async function rollbackByLedger(cwd, project, { dryRun = true, batchId = 
   // excludes 现读一次：回滚判断「写入前是否存在」要靠它把「快照按规则不看这里」
   // 和「快照里确实没有」分开。读不到时退回默认清单（见 readSnapshotExcludes）。
   const excludes = await readSnapshotExcludes(cwd, project)
+  // 这一批的条目得先过签名。
+  //
+  // 三战 S0-E：`checkLedgerCoverage` 那边一直在验签，而删文件这条路
+  // （就是这里）一次都没调过。于是同一条伪造行在越界检测那边被拒、在回滚
+  // 这边照样生效——而回滚这边的后果是**删掉用户的文件**。
+  //
+  // 不可信的条目一律 `blocked`，不是「跳过」也不是「删掉再继续」：
+  // 回滚没做成可以再试一次，文件被删掉是补不回来的。这条方向和
+  // deleteVerdict 里那四条与门是同一个原则——判不出来就不动手。
+  const sealed = sealMarkExists(cwd, project) || anySignedEntry(applied)
   const plans = []
   for (const entry of batchEntries) {
+    const trust = rollbackEntryTrusted(entry, { sealed })
+    if (trust.ok !== true) {
+      plans.push({
+        entry,
+        action: 'blocked',
+        note: `台账条目不可信（${trust.reason}），拒绝按它删改文件。要回滚请先修台账，或自己确认后手删`,
+      })
+      continue
+    }
     const abs = join(cwd, entry.path)
     if (!isInsideCwd(cwd, abs)) {
       plans.push({ entry, action: 'blocked', note: '台账路径越出工作区，拒绝操作' })
@@ -447,15 +464,19 @@ export async function rollbackByLedger(cwd, project, { dryRun = true, batchId = 
  * `{"status":"applied","batchId":"x","index":1,"stage":3,"path":"secret/keep.txt","ts":"2026-01-01"}`
  * 就能让越界文件消失。签名补的是这一层：密钥在 DSH_HOME，不在工作区里。
  *
+ * **这个函数是给越界检测用的**（`checkLedgerCoverage`）：它要回答「这个文件
+ * 是不是我们写的」，所以形状那道必须在——你写着「这条记录像我们写的」，
+ * 就得先长得像。回滚那条路用的是 `rollbackEntryTrusted`，理由见那里。
+ *
  * 「没有签名」怎么算——这是整套里最需要想清的一处，因为两种成因性质相反：
  *
  *   · 老版本写的条目（升级前就有台账）：那时根本没签名机制，不能因此判停机，
  *     否则升级后每个老项目一跑就炸。
  *   · 刚刚被伪造的条目：把签名一删就想混成「老格式」。
  *
- * 区分办法是哨兵文件（`patch-ledger.sealed`）：只要这个项目**曾经**落过
- * 一条带签名的条目，哨兵就在；此后任何无签名条目一律判不可信。老项目在
- * 第一次写新条目之前没有哨兵，仍然按老格式处理——升级路径不受影响。
+ * 区分办法是封存标记（见 shared/ledger-sign.mjs 的 sealMarkPath）：只要这个
+ * 项目**曾经**落过一条带签名的条目，标记就在；此后任何无签名条目一律判不可信。
+ * 老项目在第一次写新条目之前没有标记，仍然按老格式处理——升级路径不受影响。
  *
  * 拿不到密钥时（DSH_HOME 读不动）：验不了签名，退回只看形状，并在返回里
  * 标 `signed:false`，让调用方把这件事写进日志——不静默降级。
@@ -466,6 +487,46 @@ export async function rollbackByLedger(cwd, project, { dryRun = true, batchId = 
  */
 export function ledgerEntryTrusted(entry, ctx = {}) {
   if (!entryShapeOk(entry)) return { ok: false, reason: '缺必需字段（不是我们写的条目）' }
+  return signatureVerdict(entry, ctx)
+}
+
+/**
+ * 回滚那条路用的判定：**只看签名，不看形状**。
+ *
+ * 三战 S0-E 给 `rollbackByLedger` 接上验签时，第一版直接复用了
+ * `ledgerEntryTrusted`，结果 RT-039 从 4/4 掉到 2/4——那是回归，不是修复。
+ *
+ * 原因是两条路问的不是同一个问题：
+ *
+ *   · 越界检测问「这个文件是不是我们写的」。答错一次，一个真越界文件就从
+ *     报告里消失，所以形状那道必须在——你声称手里的记录是我们写的，那就
+ *     得先长得像我们的记录。
+ *   · 回滚问「这条记录可不可信，能不能按它删改文件」。答错一次，用户的文件
+ *     被删掉，所以**签名**那道必须在。而形状呢？老条目（0.14.x 及以前）本来
+ *     就缺 `ts` 之类后来才加的字段——它们是真实的历史数据，不是伪造的。
+ *     拿形状拒掉它们，等于「升级之后老项目的回滚全部失效」。
+ *
+ * 所以这里只判签名：签名对 → 可信；没签名但封过章 → 伪造；没签名也没封过章
+ * → 老格式，可信。伪造者想混成老格式，就必须让整个项目从来没签过名——
+ * 而封存标记在工作区外，它删不掉（RT-061③）。
+ *
+ * @param {Record<string, unknown>} entry
+ * @param {{sealed?: boolean}} [ctx]
+ * @returns {{ok: boolean, reason: string}}
+ */
+export function rollbackEntryTrusted(entry, ctx = {}) {
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+    return { ok: false, reason: '这一行不是对象，读不成条目' }
+  }
+  // 连 path 都没有就无从操作——这不是形状洁癖，是连「要动哪个文件」都不知道。
+  if (typeof entry.path !== 'string' || normalizedPatchPath(entry.path) === '') {
+    return { ok: false, reason: '这条没有记录路径，不知道该动哪个文件' }
+  }
+  return signatureVerdict(entry, ctx)
+}
+
+/** 两道判定共用的签名部分。 */
+function signatureVerdict(entry, ctx) {
   const verdict = verifyLedgerEntry(entry)
   if (verdict.ok) return { ok: true, reason: '' }
   const sig = typeof entry?.sig === 'string' ? entry.sig.trim() : ''

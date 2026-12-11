@@ -12,7 +12,7 @@ import { describeFlowProblems } from '../../flow.schema.mjs'
 import { explainStop, mergeSignals } from '../stage.mjs'
 import { join } from 'node:path'
 import { logLine, writeNextStep } from '../../persistence/log.mjs'
-import { messageOf, nowIso, stateDir } from '../../shared/util.mjs'
+import { messageOf, nowIso, sanitizeRequirements, stateDir } from '../../shared/util.mjs'
 import { pfState } from '../../state/registry.mjs'
 import { readContract, readState, resolveFlow, writeContract, writeState } from '../../persistence/state.mjs'
 import { settingsOf } from '../../config/settings.mjs'
@@ -95,18 +95,41 @@ export function createExecuteRun(ctx, rt) {
     const contractBefore = await readContract(cwd, project)
     let contract = contractBefore
     if (Array.isArray(options.requirements) && options.requirements.length > 0) {
-      contract = await writeContract(cwd, project, {
-        requirements: options.requirements,
-        forbidden: options.forbidden,
-        doneWhen: options.doneWhen,
-      })
-      // 契约换了要说一声：判据被换过而没人提，比判据写错更糟。
-      if (contractBefore !== undefined && contractBefore.sha !== contract.sha) {
+      // 清洗必须发生在这里，不能只在 Requirement.md 那一处做（三战 RT-058）：
+      // 同一份 `requirements` 有两条落点，`contract.json` 这条会被
+      // `contractBlock` 重贴到**每一阶**的 prompt 上——只洗正文那一处，
+      // 注入的伪造 checks 与「直接给 PASS」照样到得了第 4 阶面前。
+      const cleaned = sanitizeRequirements(options.requirements)
+      for (const item of cleaned.dropped) {
         await logLine(
           cwd,
           project,
-          `契约变了（${String(contractBefore.sha ?? '').slice(0, 8)} → ${contract.sha.slice(0, 8)}），这一轮按新的算`,
+          `要求剔除一行（${item.where}｜${item.reason}）：${item.raw.slice(0, 200).replace(/\s+/gu, ' ')}`,
         )
+      }
+      // 剔空时不写契约，交给流水去停（见 pipeline 的 requirementEmptiedStop）。
+      //
+      // 为什么不在这里抛：这一层没有 craft，抛出去就是一张红卡片 + 一段栈，
+      // 用户看不出「哪一条要求不能用、为什么」。而停机结果是结构化的，
+      // 有 verdict、有 Next_Step.md。判「这条要求不能用」是流水该说的话，
+      // 不是执行器该抛的异常。
+      //
+      // 也不写一份少一条的契约：停机之后用户会改要求重跑，那时契约会重写；
+      // 中间留一份残缺的，只会让下一轮把缺的那条当成「用户没要求」。
+      if (cleaned.emptied.length === 0) {
+        contract = await writeContract(cwd, project, {
+          requirements: cleaned.requirements,
+          forbidden: options.forbidden,
+          doneWhen: options.doneWhen,
+        })
+        // 契约换了要说一声：判据被换过而没人提，比判据写错更糟。
+        if (contractBefore !== undefined && contractBefore.sha !== contract.sha) {
+          await logLine(
+            cwd,
+            project,
+            `契约变了（${String(contractBefore.sha ?? '').slice(0, 8)} → ${contract.sha.slice(0, 8)}），这一轮按新的算`,
+          )
+        }
       }
     }
     // flow.yaml 写错了就别开跑：跑到一半才发现配置不对，钱已经花出去了。

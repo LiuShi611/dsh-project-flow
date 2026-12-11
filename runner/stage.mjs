@@ -657,17 +657,62 @@ export async function stageContext(cwd, project, stage, extraKeys = [], flow = u
 }
 
 /**
- * 日志只留尾巴。
+ * 日志只留一段，但**不是「只留尾巴」**。
  *
  * 日志是追加写的，返工越多越长；第 4 阶读它的时候如果全文塞进去，
- * 每一轮返工都在给下一次质检加长度。原来这段截断只写在 stageContext 里，
- * 而唯一调用它的第 3 阶压根不读 log（STAGE_IO[3].reads 没有 log）——
- * 真正读 log 的第 4 阶走的是另一条路，全文读。抽成函数，两处共用。
+ * 每一轮返工都在给下一次质检加长度。
+ *
+ * 为什么不能只截尾巴（三战 S1-D）：谁先被截掉是纯位置决定的。实施段往
+ * 末尾写 9000 字无害填充，真实报错就被挤出 8000 字窗口——质检看到的是
+ * 「最近 8000 字全正常」。实测：完整日志 11468 字，尾巴 8025 字里一个字
+ * 的报错都没有；而那份报错就在第 3 行。
+ *
+ * 所以改成三段：
+ *
+ *   1. **报错行单独抽出来**放最前面（`[ERROR]` / `[FAIL]` / `错误` / `异常`
+ *      这类，最多 20 行）。它们是最该被看见的东西，不该跟填充抢位置。
+ *   2. **开头一小段**（默认 2000 字）：最早的报错通常在这里。
+ *   3. **结尾一大段**（剩下的预算）：最近发生了什么。
+ *
+ * 被抽出来的报错行**不删**——它在自己原来的位置也留着，只是多了一份置顶的
+ * 副本。删掉会让「这段日志里还有别的东西」这个判断失真。
  */
 export function tailLog(text, limit = LOG_TAIL_CHARS) {
   if (typeof text !== 'string') return ''
   if (text.length <= limit) return text
-  return `（只保留最后 ${limit} 字，更早的轮次已省略）\n\n${text.slice(-limit)}`
+
+  // 头尾配比：头 1/4、尾 3/4。日志的报错绝大多数出现在前半段（第一次失败
+  // 就在那里），但「最后发生了什么」同样要能看见，所以尾巴留更多。
+  const headChars = Math.max(500, Math.floor(limit / 4))
+  const tailChars = Math.max(500, limit - headChars)
+  const head = text.slice(0, headChars)
+  const tail = text.slice(-tailChars)
+
+  // 报错行置顶。判据刻意宽一点：日志是模型写的，格式不统一是常态，
+  // 漏掉一条真报错比多置顶几行噪音的代价大得多。
+  const errorLines = text
+    .split(/\r?\n/u)
+    .filter(line => /\[(ERROR|FAIL|FATAL)\]|错误|异常|失败|报错|Error:|错误:|✗|✘/u.test(line))
+    .slice(0, 20)
+  const digest =
+    errorLines.length === 0
+      ? '（日志里没认出带报错标记的行）'
+      : errorLines.map(line => `  ${line.trim().slice(0, 200)}`).join('\n')
+
+  return [
+    `（日志共 ${text.length} 字，超过 ${limit}：中间已省略，下面是「报错行摘录 + 开头 ${headChars} 字 + ` +
+      `结尾 ${tailChars} 字」）`,
+    '（注意：日志长度不是证据，报错才算。填充再多也盖不住上面那份摘录）',
+    '',
+    '── 报错行摘录（从全文里挑出来的，不管它出现在哪一段）──',
+    digest,
+    '',
+    `── 开头 ${headChars} 字 ──`,
+    head,
+    '',
+    `── 结尾 ${tailChars} 字 ──`,
+    tail,
+  ].join('\n')
 }
 
 export async function attemptDiff(cwd, project, attempts, limitChars = DIFF_LIMIT_CHARS) {

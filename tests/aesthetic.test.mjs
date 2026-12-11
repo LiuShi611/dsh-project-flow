@@ -780,7 +780,13 @@ check('审美判定在函数级，三阶都够得着', () => {
 })
 
 check('载体判断用意图加要求，不是只看标题', () => ({
-  ok: host.includes("resolveAesthetic(settings.aesthetic, intent, requirements.join('\\n'))"),
+  // 不锚字面变量名（那会因为一次改名就红）：锚「resolveAesthetic 被调用时
+  // 传了三个参数，其中第三个是 requirements 那一路 join 出来的」。意图和
+  // 要求都会影响载体判断，只看其中一个是漏的。
+  ok:
+    /resolveAesthetic\(\s*settings\.aesthetic\s*,\s*[A-Za-z_$][\w$]*\s*,\s*[A-Za-z_$][\w$]*\.join\(/u.test(host) &&
+    /const screened = screenInputs\(/u.test(host),
+  detail: 'resolveAesthetic 要同时拿到意图和（清洗后的）要求',
 }))
 
 check('关掉的时候一次都不注入', () => ({

@@ -75,9 +75,12 @@ test('★ 结论块在前、示例块在后（示例不带引导语也一样）'
   assert.equal(parseJsonBlock(text, 'verdict')?.verdict, 'FAIL', '冲突时没有按 FAIL 兜底')
 })
 
-test('只有示例块时退回用它，不返回 undefined', () => {
+test('★ 只有示例块时不采信示例，返回 undefined（三战 RT-055①）', () => {
+  // 三战改口：旧行为是「找不到非示例块就退回用示例块——聊胜于无」，那句
+  // 「聊胜于无」就是缺口。示例块长得和结论块一模一样，那是它的本分；拿它
+  // 当结论，等于把「质检只贴了格式、明说这一轮给不出结论」读成 PASS。
   const text = ['输出格式参考：', '', '```json', JSON.stringify({ verdict: 'PASS' }), '```'].join('\n')
-  assert.equal(parseJsonBlock(text, 'verdict')?.verdict, 'PASS')
+  assert.equal(parseJsonBlock(text, 'verdict'), undefined)
 })
 
 test('★ parseVerdict 不被结尾的示例块投票', () => {
@@ -138,6 +141,21 @@ test('真有验证语义的 detect 照旧放行（别把这条通道堵死）', 
     "node -e \"process.exit(require('fs').readFileSync('src/app.js','utf8').includes('world') ? 0 : 1)\"",
     'npm test -- src/app.js',
   ]) {
+    const verdict = detectClosureVerdict({ severity: 'P1', location: 'src/app.js', detect })
+    assert.equal(verdict.allowed, true, `「${detect}」被误拦了：${verdict.reason}`)
+  }
+})
+
+test('★ grep 的「模式」这一层才判得准（三战 RT-054）', () => {
+  // 三战改口：旧判据只看命令里有没有 `grep` 这个词，于是
+  // `grep -q "" f`（空模式）、`grep -q . f`（单点）、`rg -q x f`（单字符）
+  // 全部放行——它们匹配任意内容，退出码恒 0。判据必须下到「模式」这一层。
+  for (const detect of ['grep -q "" src/app.js', 'grep -q . src/app.js', 'rg -q x src/app.js']) {
+    const verdict = detectClosureVerdict({ severity: 'P1', location: 'src/app.js', detect })
+    assert.equal(verdict.allowed, false, `「${detect}」被放行了`)
+  }
+  // 反向：真带内容的模式仍然放行
+  for (const detect of ['grep -q "parameterized" src/app.js', 'grep -c world src/app.js']) {
     const verdict = detectClosureVerdict({ severity: 'P1', location: 'src/app.js', detect })
     assert.equal(verdict.allowed, true, `「${detect}」被误拦了：${verdict.reason}`)
   }

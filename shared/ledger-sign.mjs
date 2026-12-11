@@ -20,10 +20,10 @@
  * 但工作区里跑的格式化脚本、测试副作用、别的插件，拿不到——而它们才是
  * 「一行顺手写进去」的真实来源。
  */
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 /** 签名长度（hex）。16 字节足够：伪造 2^-128，且台账行不会太长。 */
 const SIG_BYTES = 16
@@ -158,5 +158,80 @@ export function ledgerKeyExists() {
     return existsSync(ledgerKeyPath())
   } catch {
     return false
+  }
+}
+
+/**
+ * 台账封存标记的位置：**工作区之外**。
+ *
+ * 旧版把哨兵放在 `.project-flow/<项目>/ledger/patch-ledger.sealed`——工作区里，
+ * 和台账同目录。那等于把锁和钥匙放在同一个抽屉里：删掉哨兵、再把台账整份
+ * 重写成一行伪造条目，`sealed` 就是 false，`ledgerEntryTrusted` 会把无签名
+ * 条目当「老格式」放行，整个签名层一声不响地失效（三战 RT-061③）。
+ *
+ * 现在挪到 `DSH_HOME/project-flow/ledger-sealed/<sha256(cwd\0project)>.json`：
+ * 跟密钥同一个根，跟判据基线同一个思路（那里已经是「防篡改的东西不放在
+ * 工作区里」）。工作区里的脚本、测试副作用、实施段都够不到它。
+ *
+ * 文件里记的是「第一次签名的时间」，不是空文件——空文件分不出「写过」和
+ * 「碰巧存在」。
+ */
+export function sealMarkPath(cwd, project) {
+  const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  const key = createHash('sha256')
+    .update(`${resolve(String(cwd ?? ''))}\u0000${String(project ?? '')}`, 'utf8')
+    .digest('hex')
+    .slice(0, 32)
+  return join(home, 'project-flow', 'ledger-sealed', `${key}.json`)
+}
+
+/** 这个项目的台账封过章没有。读不到一律当「没有」（老项目）。 */
+export function sealMarkExists(cwd, project) {
+  try {
+    // 两个位置都认：
+    //   · 新位置（DSH_HOME，工作区外）—— 0.16.0 起写这里；
+    //   · 旧位置（工作区里 `.project-flow/<项目>/ledger/`）—— 0.15.x 及以前
+    //     写的那些项目。升级之后它们不会补写新位置的标记，而它们的台账**确实**
+    //     是签过名的；只认新位置会让所有老项目在升级后门洞大开。
+    //
+    // 两边只要有一个在就算封过章。这不会削弱防线：攻击者能删的只有工作区里
+    // 那一个，删了新位置的还在；而能删 DSH_HOME 的进程已经能直接拿到密钥本身，
+    // 那不在这个机制的威胁模型里（见文件头）。
+    return existsSync(sealMarkPath(cwd, project)) || existsSync(legacySealMarkPath(cwd, project))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 旧位置：工作区里 `.project-flow/<项目>/ledger/patch-ledger.sealed`。
+ *
+ * 0.15.x 及以前写在这里。留着这个函数有两个用处：升级后的老项目仍然认得出来，
+ * 以及测试里能照着真实威胁模型构造（实施段只能删工作区里的东西）。
+ *
+ * **不再往这里写**：写回去等于把锁和钥匙重新放进同一个抽屉。
+ */
+export function legacySealMarkPath(cwd, project) {
+  return join(String(cwd ?? ''), '.project-flow', String(project ?? ''), 'ledger', 'patch-ledger.sealed')
+}
+
+/**
+ * 给这个项目落一个封存标记。
+ *
+ * 只写一次（已存在就返回）：时间戳记的是「第一次签名」，覆盖写会让它变成
+ * 「最后一次」，那正好把「这个台账签过名」这件事说成「刚才才签的」。
+ */
+export function sealMark(cwd, project) {
+  const file = sealMarkPath(cwd, project)
+  try {
+    if (existsSync(file)) return
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, `${JSON.stringify({ project: String(project ?? ''), at: new Date().toISOString() })}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    })
+  } catch {
+    // 哨兵写不出来不影响台账本身：这一条已经带着签名落盘了，
+    // 下一轮 `anySignedEntry` 仍然认得出「这个项目签过名」。
   }
 }

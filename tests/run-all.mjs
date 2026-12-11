@@ -128,6 +128,7 @@ const SUITES = [
   // 所以每条测试前面都写着修之前实测到的是什么。
   ['二战 S0 六处根修', 'red2-guards.test.mjs'],
   ['三战 S1 安全收口', 'red3-guards.test.mjs'],
+  ['三战封板 S0 收口', 'red4-guards.test.mjs'],
   // 放在最后：它读 README / CONTRIBUTING / KNOWN_ISSUES 里的套数，
   // 必须拿上面这一整份清单算出来的数字去比，所以自己也得在清单里
   // ——读自己的时候顺手把「我加进来了」也算上。

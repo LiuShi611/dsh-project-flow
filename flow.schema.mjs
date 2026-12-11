@@ -33,6 +33,58 @@ function lineOf(node) {
 /** 认得的 phase 键。 */
 const PHASE_KEYS = ['id', 'reads', 'writes', 'gate', 'model', 'instructions']
 
+/**
+ * 认得的产物名。`reads` / `writes` 里的每一项必须命中其中一个。
+ *
+ * 跟 shared/constants.mjs 的 ARTIFACT 是同一份清单——这里不 import 那个模块
+ * 是为了保住 flow.schema 的独立性（它被 bin/flow.mjs 直接拿去用，越少依赖
+ * 越好）。两边不一致时 tests/flow-schema.test.mjs 会报出来。
+ */
+const KNOWN_ARTIFACTS = ['Requirement.md', 'Plan.md', 'Execution_Log.md', 'QA_Report.md', 'Next_Step.md']
+
+/**
+ * 产物别名 → 真名。
+ *
+ * 三战 S1-E：执行器读产物走 `basename(file)` 再查表，于是
+ * `reads: ["plan", "log"]` 查不到、返回 undefined、**什么都不加**——不报错、
+ * 不警告、照常往下跑。实测那个复核阶段的 prompt 只有 18 个字，
+ * Plan.md 和 Execution_Log.md 的内容一个字都没进去。
+ *
+ * 别名本身是合理的简写（`ARTIFACT` 的键就是这些名字），所以不拒，**归一**。
+ * 归一之后执行器读到的是真名，`basename` 查表能命中，两个方向同时好了：
+ * `reads` 的输入真进得去，`writes` 的门禁也判得出「产出没产出」。
+ *
+ * 只列 `ARTIFACT` 里那几个产物键；`requirementHash` / `requirementChecksHash`
+ * 是指纹文件，不是产物，不该被写成 reads/writes 的目标。
+ */
+const ARTIFACT_ALIASES = new Map([
+  ['requirement', 'Requirement.md'],
+  ['plan', 'Plan.md'],
+  ['log', 'Execution_Log.md'],
+  ['qa', 'QA_Report.md'],
+  ['nextstep', 'Next_Step.md'],
+  ['next_step', 'Next_Step.md'],
+  ['next-step', 'Next_Step.md'],
+])
+
+/**
+ * 把 `reads` / `writes` 里的一项归一成产物真名。
+ *
+ * @param {string} file 用户写的原始值（可能带路径、可能只是个别名）
+ * @returns {string|undefined} 真名；认不出时 undefined
+ */
+function artifactNameOf(file) {
+  // 取末段比较，和执行器读产物时的 basename 语义一致（`sub/Plan.md` 也算）。
+  // 不 import node:path 是为了让这个文件保持零依赖——bin/flow.mjs 直接用它，
+  // 少一个 import 就少一次「在某个环境里解析不出来」的机会。
+  const last =
+    String(file ?? '')
+      .split(/[\\/]/u)
+      .pop() ?? ''
+  if (KNOWN_ARTIFACTS.includes(last)) return last
+  return ARTIFACT_ALIASES.get(last.toLowerCase())
+}
+
 /** 认得的 gate 键。 */
 const GATE_KEYS = ['kind', 'on_fail', 'max_rework']
 
@@ -520,6 +572,74 @@ export function validateFlow(doc) {
     if (reads === null) err(at, `环节 \`${id}\` 的 \`reads\` 必须是列表`)
     if (writes === null) err(at, `环节 \`${id}\` 的 \`writes\` 必须是列表`)
 
+    /**
+     * `reads` / `writes` 里写的文件，执行器到底读不读得到。
+     *
+     * 三战 S1-E：执行器读产物走 `basename(file)` 再查表，于是
+     * `reads: ["plan", "log"]` 查不到、返回 undefined、**什么都不加**——不报错、
+     * 不警告、照常往下跑。实测那个复核阶段的 prompt 只有 18 个字（一句
+     * instructions），Plan.md 和 Execution_Log.md 的内容一个字都没进去，
+     * 日志里也没有任何一句话说它被跳过了。
+     *
+     * `writes` 那边方向相反但同样糟：`writes: ["log"]` 会被
+     * `middleArtifactStop` 判「跑完了但没产出它声明的任何文件」并停机。
+     *
+     * 但「认不出」有两类，性质完全不同，不能一起报错：
+     *
+     *   · **别名**（`plan` / `log` / `qa` …）—— 合理简写（`ARTIFACT` 的键就是
+     *     这些名字），只是执行器按真名查表。**归一成真名**，不报错。
+     *   · **自定义产物名**（中间阶段写 `Security_Report.md`）—— 完全正当。
+     *     执行器读产物就是 `join(stateDir, basename(file))`，任何文件名都读得到。
+     *     这类**原样保留**，不报警也不报错。
+     *
+     * 真正会「永远停机」的只有一种：**内置四阶**的产物名是写死的
+     * （需求 → Requirement.md、规划 → Plan.md、实施 → Execution_Log.md、
+     * 质检 → QA_Report.md），在这些环节的 `writes` 里挂别的名字，执行器不会
+     * 去那个名字上找产物，于是 `artifact_present` 永远不满足。这一种报 error。
+     */
+    const knownHint = KNOWN_ARTIFACTS.join(' / ')
+    const normalizeArtifactList = (list, field) => {
+      const out = []
+      for (const file of list) {
+        const hit = artifactNameOf(file)
+        if (hit === undefined) {
+          out.push({ name: file, recognized: false })
+          continue
+        }
+        if (hit !== String(file).split(/[\\/]/u).pop()) {
+          warn(at, `环节 \`${id}\` 的 ${field} 里 \`${file}\` 是别名，已按 \`${hit}\` 处理`)
+        }
+        out.push({ name: hit, recognized: true })
+      }
+      return out
+    }
+    const readItems = normalizeArtifactList(reads ?? [], 'reads')
+    const writeItems = normalizeArtifactList(writes ?? [], 'writes')
+    // reads 里认不出的项：中间阶段能读（按文件名），内置四阶读不到四份之外的东西。
+    for (const item of readItems) {
+      if (item.recognized) continue
+      if (BUILTIN_PHASE_IDS.includes(id)) {
+        warn(
+          at,
+          `环节 \`${id}\` 是内置四阶之一，reads 里写了 \`${item.name}\` 但它不是产物名（只认 ${knownHint}），` +
+            '这一项读不到任何内容——喂给模型的输入会少一块，而日志不会报错',
+        )
+      }
+    }
+    // writes 里认不出的项：内置四阶必须有至少一个产物名，否则必然停机。
+    const recognizedWrites = writeItems.filter(item => item.recognized)
+    if (BUILTIN_PHASE_IDS.includes(id) && writes !== null && writeItems.length > 0 && recognizedWrites.length === 0) {
+      err(
+        at,
+        `环节 \`${id}\` 是内置四阶之一，writes 里一个产物名都没有（写的是 ${writeItems
+          .map(item => item.name)
+          .join('、')}；只认 ${knownHint}，别名也行：plan / log / qa …）。` +
+          '内置四阶的产物名是写死的，这样一个都对不上，这个环节跑完必定停机',
+      )
+    }
+    const normalizedReads = readItems.map(item => item.name)
+    const normalizedWrites = writeItems.map(item => item.name)
+
     const gate = raw.gate
     if (gate === undefined || gate === null) {
       warn(at, `环节 \`${id}\` 没写 \`gate\`，这一阶不设门禁`)
@@ -547,8 +667,8 @@ export function validateFlow(doc) {
     phases.push({
       id,
       index,
-      reads: reads ?? [],
-      writes: writes ?? [],
+      reads: normalizedReads,
+      writes: normalizedWrites,
       gate: gate === undefined || gate === null ? null : gate,
       model: raw.model === undefined ? null : raw.model,
       instructions: typeof raw.instructions === 'string' ? raw.instructions : '',

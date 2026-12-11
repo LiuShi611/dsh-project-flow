@@ -457,8 +457,13 @@ function unquoteGitPath(raw) {
  *
  * 两条命令都关掉 quotepath：默认 git 会把中文路径输出成 "\346\226\207"
  * 这样的八进制转义，拿这种字符串去 rm / checkout 一定找不到文件。
+ *
+ * `ignoreWhitespace: true` 时用 `-w`，只报「语义真的变了」的文件。
+ * 三战 S0-C：目标范围闸原来比的是「文件名集合有没有交集」，于是给目标文件
+ * 末尾加一个空格也算「改了」。判据要回答的是「那处有没有被改成要求的样子」，
+ * 因此「动了但等于没动」必须被挡掉——而 `git diff -w` 正好就是这个判据。
  */
-export async function snapshotDiff(cwd, project, commit) {
+export async function snapshotDiff(cwd, project, commit, { ignoreWhitespace = false } = {}) {
   const entries = []
   const seen = new Set()
   const push = (status, path) => {
@@ -468,12 +473,10 @@ export async function snapshotDiff(cwd, project, commit) {
   }
   const map = { A: '新增', M: '修改', D: '删除', T: '类型变化' }
 
-  const tracked = await snapshotCommand(
-    cwd,
-    project,
-    ['-c', 'core.quotepath=false', 'diff', '--name-status', '--no-renames', commit, '--'],
-    { timeoutMs: 300000 },
-  )
+  const diffArgs = ['-c', 'core.quotepath=false', 'diff', '--name-status', '--no-renames']
+  if (ignoreWhitespace) diffArgs.push('-w')
+  diffArgs.push(commit, '--')
+  const tracked = await snapshotCommand(cwd, project, diffArgs, { timeoutMs: 300000 })
   if (tracked.ok) {
     for (const line of tracked.stdout.split(/\r?\n/u)) {
       if (line.trim() === '') continue

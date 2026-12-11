@@ -437,30 +437,34 @@ function canAutoCloseByGate(issue) {
  * @returns {{allowed: boolean, reason: string}}
  */
 /**
- * 「这条命令有没有验证语义」——不是看它提没提到文件名，是看它**能不能失败**。
+ * 「这条命令有没有验证语义」——**行为层面的证明**，不是字符串层面的近似。
  *
- * 一战那道闸只做了 `command.includes(file)`。红队 RT-030 用五种写法悉数穿过：
- * `git status -- src/app.js`（只报状态，退出码恒 0）、`git log -n 1 --`、
- * `echo src/app.js`、`node -e "/* src/app.js *\/"`（文件名只在注释里）、
- * 以及 `location: "."`（任何路径都包含「.」）。五种都提到了文件名，
- * 五种都验不了任何东西。
+ * 前三版都在判「命令里出现没出现某个东西」，每一版都被换一种写法打穿：
  *
- * 所以判据换成三条，全过才算有验证语义：
+ *   一战：`command.includes(file)` —— `git status -- src/app.js` 就过了
+ *   二战：动词白名单 —— `grep -q "" src/app.js` 就过了（有空模式、恒 0）
+ *   三战：动词白名单仍在——`grep -q . src/app.js`、`test -f src/app.js`、
+ *         `node -e "readFileSync(f)"` 全过（RT-054 实测 8/8 恒真写法放行）
  *
- *   1. **点名的文件不是空/不是目录。** `.`、`./`、纯目录名都退化成「包含」，
- *      因为任何路径都「包含」它们。要求它至少是个带扩展名或带路径段的文件。
- *   2. **不是只读观察类命令。** git status/log/show/diff/ls-files/--version、
- *      echo、cat、ls、dir、pwd、type、where、printenv… 这些的退出码跟被验的
- *      那件事没有因果关系：仓库坏没坏、文件对不对，它们都是 0。
- *   3. **有可证伪的验证动作。** test / grep / rg / assert / --exit-code /
- *      跑测试脚本（node --test、npm test、pytest…）/ 退出码断言（exit 1）。
- *      判据是「这条命令存在一个让它非 0 的世界」——没有这种东西的命令，
- *      它退出 0 说明不了任何问题。
+ * 根因是同一个：**动词是字符串，不是行为**。`grep -q ""` 里有 `grep`，但
+ * 空模式匹配任意文件，退出码恒 0；`readFileSync` 里有「读」，但读完就
+ * 退出，没有任何断言。
  *
- * 三条里第 3 条最容易误伤：真模型写的 detect 大多是 `node --test xxx` 或
- * `node -e "...比较..."`。后者靠「代码里有没有断言/比较/抛错」判——
- * `node -e "process.exit(0)"` 是恒真的，而 `node -e "process.exit(ok?0:1)"`
- * 是有效的，这两者必须分开。
+ * 所以这一版改判据的方向：不问「命令里有什么词」，问「这条命令存在一个让它
+ * 非 0 的世界吗」。逐条筛掉「结构上恒真」的形态：
+ *
+ *   · 空模式 / 单点模式：`grep -q ""`、`grep -q .`、`rg -q x`（只问「有没有」
+ *     这个字符，跟缺陷在不在没有关系）
+ *   · 存在性检查：`test -f`、`[ -f ]`、`ls`、`stat`（文件在不在 ≠ 对不对）
+ *   · 未改动时恒 0 的：`git diff --exit-code`（目标没动就退出 0）
+ *   · 常量退出码：`node -e "process.exit(0)"`、`npx --yes true`
+ *   · 只读一遍就退出：`readFileSync` / `open` 单独出现，没有断言
+ *
+ * 保留的（真能失败）：`node --test`、`pytest`、`grep -c`、带比较或三元的
+ * `node -e`、`assert`、`throw`。
+ *
+ * 这条判据的代价不对称：放行一条恒真命令 = 一个真缺陷被销账 = 整轮假 PASS；
+ * 拦下一条能失败的命令 = 质检换个写法重写 detect。所以宁严。
  */
 
 /** 只读观察类命令的第一个词（或子命令）。它们的退出码与被验的事无关。 */
@@ -488,6 +492,11 @@ const OBSERVER_COMMANDS = new Set([
   'wc',
   'stat',
   'file',
+  // `test` 不是「观察类」而是「存在性检查类」，但处置一样：`test -f x`
+  // 只问文件在不在。它的 `-x`（可执行）、`-s`（非空）变体才有点信息量，
+  // 但仍然跟「这处缺陷修好没有」没有因果关系（RT-054）。
+  'test',
+  '[',
 ])
 
 /** git 里只读观察的子命令：只报状态/历史，不判对错。 */
@@ -512,9 +521,100 @@ const OBSERVER_GIT = new Set([
   'version',
 ])
 
+/**
+ * 检索类命令：它们的退出码在**真的能失败**时才说明问题。
+ *
+ * `grep` / `rg` 不是恒真也不是恒假——`grep -q "parameterized" f` 在没修好时
+ * 非 0、修好时 0，这是有效判据。但 `grep -q "" f`（空模式）和 `grep -q . f`
+ * （单点模式）匹配任意内容，退出码恒 0。所以要在「模式」这一层判，
+ * 不能在「命令名」这一层判（RT-054 实测：动词白名单放行了 8/8 条恒真写法）。
+ *
+ * 同理 `grep -q x` 的 `x` 是单字符字面量——它问的是「文件里有没有这个字符」，
+ * 绝大多数源码文件里都有，跟缺陷在不在没有关系。
+ */
+const SEARCH_COMMANDS = new Set(['grep', 'rg', 'ag', 'ack', 'findstr', 'select-string'])
+
+/** 单字符或空模式：匹配几乎是恒真的，不能当验证。 */
+const TRIVIAL_PATTERN = /^(\.{0,2}|)$/u
+
+/**
+ * 从 `grep -q "" f` / `grep -q . f` / `rg -q x f` 里取出模式。
+ *
+ * 只处理最常见的几种写法：`-q ""`、`-q .`、`-q x`、`-e ""`。取不到模式时返回
+ * `undefined`（表示「看不出来」），由调用方按保守方向处理。
+ *
+ * 引号要剥掉：分词是按空白切的，`-q ""` 切出来的模式是那两个引号字符本身，
+ * 不是空串——不剥的话「空模式」这条判据永远不成立（实测就栽在这里）。
+ *
+ * @returns {string|undefined}
+ */
+function searchPatternOf(tokens) {
+  const list = Array.isArray(tokens) ? tokens.slice(1) : []
+  const bare = value => String(value ?? '').replace(/^["'`]+|["'`]+$/gu, '')
+  // 跳过开关；`-e` / `--regexp` 后面那个参数就是模式。
+  for (let i = 0; i < list.length; i += 1) {
+    const arg = list[i]
+    if (arg === '-e' || arg === '--regexp') return bare(list[i + 1] ?? '')
+    if (arg.startsWith('-e') && arg.length > 2) return bare(arg.slice(2))
+    if (arg.startsWith('--regexp=')) return bare(arg.slice('--regexp='.length))
+    // 短开关打包（`-q`、`-nq`）：没有取值，继续
+    if (arg.startsWith('-') && !arg.startsWith('--') && arg.length <= 5) continue
+    // 长开关一律当无取值（`--quiet` / `--exit-code` 之类）
+    if (arg.startsWith('--')) continue
+    // 第一个非开关参数就是模式
+    return bare(arg)
+  }
+  return undefined
+}
+
+/**
+ * 包运行器的内层命令：`npx --yes true x` 里真正跑的是 `true`。
+ *
+ * 三战 RT-054 那条 `npx --yes true src/app.js` 就是钻这个：命令名是 `npx`，
+ * 看着像「跑工具」，实际跑的是 `true`（恒 0）。不递归进去判，等于白名单
+ * 被包了一层壳绕过（`checkCodeEscape` 那边早就对包运行器递归过了，
+ * 判据语义这边漏了同一件事）。
+ *
+ * `npm test` / `pnpm run build` 这种**不动**：`test` / `run` 是包管理器的
+ * 子命令，不是「另一条命令」的入口。递归进去会把它当成「跑 test 这个文件」，
+ * 于是「跑测试」这件正事反而被判成不成立。
+ *
+ * @returns {string[]|undefined} 内层命令的词序列；取不到返回 undefined
+ */
+function innerCommandOf(tokens) {
+  const list = Array.isArray(tokens) ? tokens : []
+  const head = String(list[0] ?? '')
+    .toLowerCase()
+    .replace(/^.*[\\/]/u, '')
+    .replace(/\.(?:exe|cmd|bat)$/u, '')
+  if (!PACKAGE_RUNNER_NAMES.has(head)) return undefined
+  // `npm test` / `npm run x` / `pnpm test` / `yarn test`：跑脚本，不是「跑另一条命令」。
+  // 它们的退出码由项目自己的脚本决定，本身就是有验证语义的（`RUNNER_SIGNAL` 认它们）。
+  const PKG_SCRIPT_SUBCOMMANDS = new Set(['test', 'run', 'start', 't'])
+  const first = list.slice(1).find(arg => arg.startsWith('-') !== true)
+  if (first !== undefined && PKG_SCRIPT_SUBCOMMANDS.has(String(first).toLowerCase())) return undefined
+  // 跳过包运行器自己的开关与参数：`--yes`、`-y`、`--package=x`、`--` 之后的第一个词
+  for (let i = 1; i < list.length; i += 1) {
+    const arg = list[i]
+    if (arg === '--yes' || arg === '-y' || arg === '--no-install') continue
+    if (arg === '--') {
+      const after = list.slice(i + 1)
+      return after.length === 0 ? undefined : after
+    }
+    // `pnpm dlx` / `yarn dlx` / `npm exec`：第一个非开关词是动作名，跳过它
+    if (arg === 'exec' || arg === 'dlx' || arg === 'x') continue
+    if (arg.startsWith('-')) continue
+    return list.slice(i)
+  }
+  return undefined
+}
+
+/** 跑「另一个命令」的包运行器。和 checks/command.mjs 里那份是同一组名字。 */
+const PACKAGE_RUNNER_NAMES = new Set(['npx', 'npm', 'pnpm', 'yarn', 'bunx'])
+
 /** 有验证语义的动词/开关。命中任意一个就认为这条命令能失败。 */
 const VERIFY_SIGNAL =
-  /(^|[\s;&|(])(test|grep|rg|ag|ack|assert|expect|check|lint|eslint|biome|tsc|typecheck|pytest|jest|vitest|mocha|unittest)([\s;&|)]|$)/iu
+  /(^|[\s;&|(])(grep|rg|ag|ack|assert|expect|lint|eslint|biome|tsc|typecheck|pytest|jest|vitest|mocha|unittest)([\s;&|)]|$)/iu
 
 const VERIFY_FLAG = /(--exit-code|--quiet\s+--exit-code|--assert|--strict|--fail|-q\b)/iu
 
@@ -536,14 +636,22 @@ const RUNNER_SIGNAL =
  *   · `process.exit(0)` —— 常量退出码，**永远** 0。这不是验证。
  *   · `process.exit(x ? 0 : 1)` —— 条件退出码，能失败。这是验证。
  *   · `assert(...)` / `throw ...` —— 断言，能失败。这是验证。
+ *   · `readFileSync(f)` 单独出现 —— 读完就退出，**永远** 0。不是验证
+ *     （RT-054：这一条曾是最大的漏，读一下就当成「验过了」）。
  *
- * 所以「出现 process.exit」本身不算信号，要看它括号里是不是常量。
+ * 所以「出现 process.exit」和「出现 readFileSync」本身都不算信号，要看它们
+ * 周围有没有真正的判断。
  */
 const INLINE_ALWAYS_TRUE_EXIT = /\b(?:process\.exit|sys\.exit)\s*\(\s*\d+\s*\)/giu
 
-/** 去掉「恒真的常量退出码」之后，再看还剩不剩断言语义。 */
+/**
+ * 去掉「恒真的常量退出码」和「单纯读文件」之后，再看还剩不剩断言语义。
+ *
+ * `readFileSync` / `readFile` / `open(` 一律剥掉：它们只说明「读过」，不说明
+ * 「判过」。剥完还剩 `assert` / 比较 / 条件 / 抛错，才算能失败。
+ */
 const INLINE_CODE_SIGNAL =
-  /(assert|throw|\bif\s*\(|===|!==|==|!=|>=|<=|\bincludes\b|\bstartsWith\b|\bendsWith\b|\.match\(|\.test\(|\bexpect\b|\brequire\b|\breadFileSync\b|\bopen\()/iu
+  /(assert|throw|\bif\s*\(|===|!==|==|!=|>=|<=|\bincludes\b|\bstartsWith\b|\bendsWith\b|\.match\(|\.test\(|\bexpect\b)/iu
 
 /**
  * 命令里那段「被引号包起来的代码」。`node -e "…"` 的第二种参数起。
@@ -591,7 +699,7 @@ export function detectClosureVerdict(issue) {
   }
 
   // ②③ 提到了文件还不够：这条命令得真能失败。
-  const probe = verdictSignalOf(command)
+  const probe = verdictSignalOf(command, file)
   if (probe.ok !== true) {
     return {
       allowed: false,
@@ -621,56 +729,157 @@ function isDegenerateLocation(file) {
 /**
  * 这条命令里有没有「能让它非 0」的东西。
  *
+ * 判据是**行为**，不是字符串（见文件里那段说明）。逐层筛，每一层拦掉一类
+ * 恒真形态：
+ *
+ *   1. 包运行器：递归进去看真正跑的是哪条命令（`npx --yes true` 跑的是 `true`）
+ *   2. 跑的是缺陷文件本身：`node src/app.js` 只证明「它不崩」，不证明修好了
+ *   3. 检索类：模式为空 / 单点 / 单字符 → 恒真
+ *   4. 只读观察类：退出码跟被验的事没有因果关系
+ *   5. git 只读子命令：同上。`--exit-code` 也不例外——`git diff --exit-code`
+ *      在「目标文件没被改动」时退出 0，而那正是缺陷没修好的样子
+ *   6. 内联 eval：剥掉常量退出码和「单纯读文件」之后还剩不剩断言
+ *   7. 剩下的：跑测试脚本、能失败的命令 → 放行
+ *
+ * @param {string} command
+ * @param {string} [file] 这条 P1 点名的文件（去掉 `:行号` 之后），用judge「跑的是不是缺陷本身」
  * @returns {{ok: boolean, why: string}} ok=false 时 why 是一句人话（接在命令后面）
  */
-function verdictSignalOf(command) {
+function verdictSignalOf(command, file = '') {
   const lower = command.toLowerCase()
-
-  // 只读观察类：第一个词（git 还要看子命令）落在名单里就直接否掉。
-  const [head] = tokenizeForDetect(command)
+  const tokens = tokenizeForDetect(command)
+  const [head] = tokens
   const headName = String(head ?? '')
     .toLowerCase()
     .replace(/^.*[\\/]/u, '')
     .replace(/\.(?:exe|cmd|bat)$/u, '')
+
+  // ① 包运行器：`npx --yes true x` 里真正跑的是 `true`（恒 0）。
+  //    不递归进去判，等于白名单被包了一层壳绕过。
+  const inner = innerCommandOf(tokens)
+  if (inner !== undefined) {
+    const innerVerdict = verdictSignalOf(inner.join(' '), file)
+    if (innerVerdict.ok !== true) {
+      return { ok: false, why: `外层是包运行器，真正跑的是「${inner.join(' ')}」——${innerVerdict.why}` }
+    }
+  }
+
+  // ② 跑的就是缺陷文件本身：`node src/app.js`。
+  //
+  //    这类命令只能证明「它没崩」，而一份什么都没做的脚本（或一个只导出常量的
+  //    模块）也满足这个条件。判据要回答的是「缺陷那处变成要求的样子了吗」，
+  //    「跑得起来」不是答案。真正的判据脚本是另一个文件（`node check.mjs`）。
+  if (file !== '' && isRunningTargetItself(tokens, file) === true) {
+    return {
+      ok: false,
+      why: `它跑的是缺陷文件本身（${file}），退出 0 只说明「没崩」，不说明那处被改对`,
+    }
+  }
+
+  // ③ 检索类先判模式：命令名合法不代表判据成立。
+  //
+  //    `grep -q "" f` / `grep -q . f` 匹配任意内容，退出码恒 0；`rg -q x f` 问的是
+  //    「文件里有没有字符 x」，源码文件里几乎都有。这三种都在动辄白名单里，
+  //    所以必须在模式这一层拦（RT-054：只判命令名时 8/8 恒真写法全放行）。
+  if (SEARCH_COMMANDS.has(headName) === true) {
+    const pattern = searchPatternOf(tokens)
+    if (pattern !== undefined && TRIVIAL_PATTERN.test(pattern.trim()) === true) {
+      return {
+        ok: false,
+        why: `${headName} 的模式是「${pattern}」，它匹配任意内容，退出码恒为 0——只问「文件里有没有东西」，跟这处缺陷修没修好无关`,
+      }
+    }
+    // 单字符字面量：问「有没有这个字符」，源码里几乎必然有。
+    if (pattern !== undefined && /^[A-Za-z0-9]$/u.test(pattern.trim()) === true) {
+      return {
+        ok: false,
+        why: `${headName} 找一个单字符「${pattern}」，几乎任何源码里都有它，退出码说明不了这处被修好`,
+      }
+    }
+  }
+
+  // ④ 只读观察类：第一个词落在名单里就直接否掉。
   if (OBSERVER_COMMANDS.has(headName) === true) {
     // 但 `echo x | grep x` 这种管道尾巴里有验证动词，不能一刀切。
     if (VERIFY_SIGNAL.test(command) !== true && VERIFY_FLAG.test(command) !== true) {
       return { ok: false, why: `是只读观察类命令（${headName}），退出码跟这处缺陷没有因果关系` }
     }
   }
+
+  // ⑤ git 只读子命令一律否。`--exit-code` 不给豁免：`git diff --exit-code --
+  //    src/app.js` 在「目标文件没被改动」时退出 0，而那正是缺陷没修好的样子。
+  //    （RT-054 实测这条正是钻了旧代码「有 VERIFY_FLAG 就放行」的空子。）
   if (headName === 'git') {
-    const sub = String(tokenizeForDetect(command)[1] ?? '')
+    const sub = String(tokens[1] ?? '')
       .toLowerCase()
       .replace(/^-{1,2}/u, '')
-    if (OBSERVER_GIT.has(sub) === true && VERIFY_FLAG.test(command) !== true) {
-      return { ok: false, why: `是 git ${sub}（只读观察），退出码恒为 0，验不了任何对错` }
+    if (OBSERVER_GIT.has(sub) === true) {
+      return {
+        ok: false,
+        why:
+          `是 git ${sub}（只读观察），退出码跟这处缺陷没有因果关系` +
+          (sub === 'diff' ? '；`git diff --exit-code` 在目标文件没被改动时退出 0，而那正是没修好的样子' : ''),
+      }
     }
   }
 
-  // 有验证语义的动词/开关，或跑的是测试脚本。
+  // ⑥ 有验证语义的动词/开关，或跑的是测试脚本。
   if (VERIFY_SIGNAL.test(command) === true || VERIFY_FLAG.test(command) === true) return { ok: true, why: '' }
   if (RUNNER_SIGNAL.test(command) === true) return { ok: true, why: '' }
 
-  // inline eval：看引号里那段代码有没有断言语义。
+  // ⑦ inline eval：看引号里那段代码有没有断言语义。
   //
   // 先把「恒真的常量退出码」剥掉再判：`process.exit(0)` 本身就是恒真，
   // 它的存在不能算任何信号。剥完还剩 `assert` / 比较 / 条件 / 抛错，才算能失败。
+  //
+  // `readFileSync` 单独出现不算断言（RT-054 的第八条）：它只说明「读了文件」，
+  // 读完就退出，退出码恒 0。
   const code = inlineCodeOf(command)
   if (code !== '') {
     const meaningful = code.replace(INLINE_ALWAYS_TRUE_EXIT, ' ')
     if (INLINE_CODE_SIGNAL.test(meaningful) === true) return { ok: true, why: '' }
+    if (/readFileSync|readFile|open\(/u.test(meaningful) === true) {
+      return {
+        ok: false,
+        why: '是一段只读文件的内联代码，读完就退出——没有断言、没有比较，退出码恒为 0',
+      }
+    }
     return {
       ok: false,
       why: `是一段不带任何断言的内联代码（${code.trim().slice(0, 40)}），跑完必然是同一个结果`,
     }
   }
 
-  // 剩下一种可能：直接跑某个脚本文件（`node check.mjs`、`./verify.sh`）。
+  // ⑧ 剩下一种可能：直接跑某个脚本文件（`node check.mjs`、`./verify.sh`）。
   // 这种命令的退出码由脚本自己决定，有验证语义——它跟 `echo` 不同，
   // 脚本里可以有任意判断。所以只要不是在跑一个不存在的观察命令，就放过。
   if (lower.trim() !== '' && OBSERVER_COMMANDS.has(headName) !== true) return { ok: true, why: '' }
 
   return { ok: false, why: '看不出任何可证伪的验证动作' }
+}
+
+/**
+ * 这条命令是不是「把缺陷文件当脚本跑」。
+ *
+ * 情形只有一种值得判：解释器/运行器后面跟的第一个文件参数，正好是 P1 点名的
+ * 那个文件，而且整条命令里没有别的判据动作。`node src/app.js` 是它，
+ * `node check.mjs` 不是（那是另一个文件），`node --test src/app.js` 也不是
+ * （`--test` 让 node 自己当裁判）。
+ *
+ * @param {string[]} tokens
+ * @param {string} file
+ */
+function isRunningTargetItself(tokens, file) {
+  const list = Array.isArray(tokens) ? tokens.slice(1) : []
+  // `--test` / `-e` / `-c` 这些都改变了语义，不属于「跑文件」
+  if (list.some(arg => /^(--test|-e|-c|--eval|--print)$/u.test(arg) === true)) return false
+  const target = String(file ?? '')
+    .replace(/\\/gu, '/')
+    .replace(/^\.\//u, '')
+  if (target === '') return false
+  const firstFile = list.find(arg => arg.startsWith('-') !== true)
+  if (firstFile === undefined) return false
+  return String(firstFile).replace(/\\/gu, '/').replace(/^\.\//u, '') === target
 }
 
 /** 按空白和常见分隔符把命令切成词，够用来辨认第一个词和 git 子命令。 */

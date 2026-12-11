@@ -100,10 +100,10 @@ git 也只放行九个只读子命令。细节见 [CHECKS.md](CHECKS.md#非-stri
 | `runner/tools/run.mjs: create` | 335 |
 | `runner/tools/rollback.mjs: create` | 320 |
 | `host/codex.mjs: createCodexCtx` | 273 |
+| `runner/tools/execute-run.mjs: createExecuteRun` | 268 |
+| `flow.schema.mjs: validateFlow` | 258 |
 | `issues/issue.mjs: mergeIssueRounds` | 255 |
-| `runner/tools/execute-run.mjs: createExecuteRun` | 245 |
 | `runner/stage.mjs: attemptOnce` | 235 |
-| `bin/flow.mjs: cmdRun` | 217 |
 
 **为什么这次没顺手拆**：那一批的每一行改动都配了回归测试，拆大函数是纯重构、不改变行为。两件事混在一批里，返工时说不清红的是重构引入的还是修复引入的。`node scripts/check-arch.mjs --list` 会把它们按体量列出来，下次动手前先看这张表。
 
@@ -112,6 +112,18 @@ git 也只放行九个只读子命令。细节见 [CHECKS.md](CHECKS.md#非-stri
 上表也因此动了几行：`runStage` 349→365、`runner/tools/run.mjs: create` 311→335（并发名额那段）、`runner/tools/rollback.mjs: create` 298→320（batchId 参数与校验）。`issues/issue.mjs: mergeIssueRounds` 是新进榜的（255 行，互斥检测与编号收敛），`evidence.mjs: buildEvidence` 掉出前十。都不是新增大函数，是这一批改动落到了本来就大的函数里。
 
 2026-12-11 三战那一批（S1 安全收口）又动了两处：`runner/tools/execute-run.mjs: createExecuteRun` 242→245（守护器那段提成模块级函数 `makeWatchdog`，把「非法预算会让整个项目起不来」这个输入接住，外加 biome 重排后多两行）。这是净增行——拆出去的那段还不够抵消调用处那一行，如实记在这里。
+
+2026-12-11 三战（v3.0）那一批改动比较大，榜上三行跟着动：
+
+- `runner/tools/execute-run.mjs: createExecuteRun` 245→268 —— 要求清洗（`sanitizeRequirements`）必须在写契约之前跑，因为 `contract.json` 会被 `contractBlock` 重贴到每一阶的 prompt 上；只在 `Requirement.md` 那一处洗，注入照样到得了第 4 阶。
+
+  这一步是**净增代码**，但 `createRunState` 那边同时拆出去两个函数（`screenInputs` / `reworkLimitOf`），把那个函数从 217 行压回 200 以内——硬门禁只卡 `runner/pipeline.mjs`，所以是「一头超了一头让开」。
+
+- `flow.schema.mjs: validateFlow` 235→258 —— 新增 `reads` / `writes` 的产物名校验：别名归一（`plan` → `Plan.md`）、内置四阶的产物名必须是写死的那几个、认不出的要告警。新进榜。
+
+- `bin/flow.mjs: cmdRun` 掉出前十（没变小，是被上面两个挤下去的）。
+
+`issues/issue.mjs: mergeIssueRounds` 255、`runner/stage.mjs: attemptOnce` 235 都没动。
 
 ### 返工上限用尽但质检判了 PASS，仍会停机
 
