@@ -22,8 +22,8 @@
 /** 内置已知价。这三个是插件原本就带的，属于「作者确认过」的那档。 */
 export const BUILTIN_PRICE = {
   'deepseek-v4.1-flash': { input: 0.14, output: 0.28 },
-  'hy4flash': { input: 0.20, output: 0.80 },
-  'kimi-k3.1-pro': { input: 0.60, output: 2.40 },
+  hy4flash: { input: 0.2, output: 0.8 },
+  'kimi-k3.1-pro': { input: 0.6, output: 2.4 },
   // glm-5.3 也放进内置：靠族规则猜的话，`kimi-k3.1-pro` 这种以 `-pro` 结尾的
   // 名字会先被「pro 级」那条抓走，拿到 0.51/1.02 的通用档价——差 2.4 倍。
   // 知道确切型号就别猜。
@@ -53,26 +53,26 @@ export const FAMILY_RULES = [
    * 必须卡词边界，不能只写 /max/——「MiniMax-M2.5」里的 Max 会被吞进来，
    * 把一个中档模型估成 2/8（贵八倍）。只认「-max」「max-」「开头就是 max」这几种。
    */
-  { match: /(?:^|[-_])max(?:$|[-_\d])/iu, price: { input: 2.00, output: 8.00 }, label: 'max 级' },
-  { match: /(?:^|[-_])(?:prime|ultra)(?:$|[-_\d])/iu, price: { input: 2.00, output: 8.00 }, label: '顶配级' },
+  { match: /(?:^|[-_])max(?:$|[-_\d])/iu, price: { input: 2.0, output: 8.0 }, label: 'max 级' },
+  { match: /(?:^|[-_])(?:prime|ultra)(?:$|[-_\d])/iu, price: { input: 2.0, output: 8.0 }, label: '顶配级' },
 
   /** pro / plus / std 级：中间档。同样卡边界，「preview」不许被当成 pro。 */
   { match: /(?:^|[-_])(?:pro|plus|std)(?:$|[-_\d])/iu, price: { input: 0.51, output: 1.02 }, label: 'pro 级' },
 
   // 厂商族
   { match: /^space-bunny/iu, price: { input: 0.08, output: 0.32 }, label: 'Space-Bunny' },
-  { match: /^minimax/iu, price: { input: 0.30, output: 1.20 }, label: 'MiniMax 族' },
+  { match: /^minimax/iu, price: { input: 0.3, output: 1.2 }, label: 'MiniMax 族' },
   { match: /^glm/iu, price: { input: 0.69, output: 2.76 }, label: 'GLM 族' },
-  { match: /^kimi/iu, price: { input: 0.60, output: 2.40 }, label: 'Kimi 族' },
-  { match: /^qwen/iu, price: { input: 0.40, output: 1.60 }, label: 'Qwen 族' },
+  { match: /^kimi/iu, price: { input: 0.6, output: 2.4 }, label: 'Kimi 族' },
+  { match: /^qwen/iu, price: { input: 0.4, output: 1.6 }, label: 'Qwen 族' },
   { match: /^step/iu, price: { input: 0.33, output: 1.32 }, label: 'Step 族' },
   { match: /^mimo/iu, price: { input: 0.13, output: 0.52 }, label: 'MiMo 族' },
-  { match: /^hy4/iu, price: { input: 0.20, output: 0.80 }, label: 'Hy4 族' },
+  { match: /^hy4/iu, price: { input: 0.2, output: 0.8 }, label: 'Hy4 族' },
   { match: /^deepseek/iu, price: { input: 0.28, output: 1.12 }, label: 'DeepSeek 族' },
 ]
 
 /** 连族都认不出时的兜底：按最贵估，宁可估高。 */
-export const FALLBACK_PRICE = { input: 0.60, output: 2.40 }
+export const FALLBACK_PRICE = { input: 0.6, output: 2.4 }
 
 /** 合法 USD/百万 token 价。 */
 function sane(input, output) {
@@ -107,9 +107,7 @@ export function parseOverrideTable(raw) {
   }
   if (parsed === null || typeof parsed !== 'object') return out
   for (const [model, value] of Object.entries(parsed)) {
-    const price = Array.isArray(value)
-      ? sane(value[0], value[1])
-      : sane(value?.input, value?.output)
+    const price = Array.isArray(value) ? sane(value[0], value[1]) : sane(value?.input, value?.output)
     if (price !== undefined) out[model] = price
   }
   return out
@@ -187,7 +185,7 @@ export function priceFor(model, overrides = {}) {
  *
  * @param {string[]} models 本机可用的模型 id
  * @param {Record<string,{input:number,output:number}>} overrides 用户配置
- * @returns {{ rows: object[], byConfidence: Record<string, number> }}
+ * @returns {{ rows: Array<Record<string, any>>, byConfidence: Record<string, number> }}
  */
 export function priceCatalog(models, overrides = {}) {
   const seen = new Set()
@@ -230,7 +228,7 @@ export function resolvePriceTable(raw, models = []) {
 
 /** 表里最贵的一档。查不到模型的价钱时用它兜底。 */
 export function worstPrice(table) {
-  let worst = { input: 0, output: 0 }
+  const worst = { input: 0, output: 0 }
   for (const price of Object.values(table ?? {})) {
     const input = Number(price?.input)
     const output = Number(price?.output)

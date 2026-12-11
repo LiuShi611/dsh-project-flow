@@ -43,15 +43,17 @@ async function withTemp(fn) {
   }
 }
 
-const requirementWith = entries => `${renderRequirementChecks(entries)}\n\n# 需求\n\n把这件事做对\n\n## 用户要求\n\n1. 做对\n`
+const requirementWith = entries =>
+  `${renderRequirementChecks(entries)}\n\n# 需求\n\n把这件事做对\n\n## 用户要求\n\n1. 做对\n`
 
 // ── 前置块 ────────────────────────────────────────────────────
 
 test('前置块：check 字段能读出来，散文不会被当成命令', () => {
-  const text = requirementWith([
-    { req: 1, cmd: `${NODE} -e "process.exit(1)"`, expectExit: 0 },
-    { req: 2, cmd: '', expectExit: 0 },
-  ]) + '\n## 用户要求\n\n1. check: 这句在正文里，不该被吃掉\n'
+  const text =
+    requirementWith([
+      { req: 1, cmd: `${NODE} -e "process.exit(1)"`, expectExit: 0 },
+      { req: 2, cmd: '', expectExit: 0 },
+    ]) + '\n## 用户要求\n\n1. check: 这句在正文里，不该被吃掉\n'
   const entries = parseRequirementChecks(text)
   assert.equal(entries.length, 2)
   assert.equal(entries[0].req, 1)
@@ -89,12 +91,12 @@ test('指纹：同样的判据算同一个值，换个命令就变', () => {
 test('指纹：只改要求正文不影响指纹，改判据才影响', () => {
   const entries = [{ req: 1, cmd: 'node -e "1"', expectExit: 0 }]
   const before = requirementFingerprint(parseRequirementChecks(requirementWith(entries)))
-  const proseEdited = requirementFingerprint(parseRequirementChecks(
-    requirementWith(entries).replace('把这件事做对', '把这件事做好一点'),
-  ))
-  const checkEdited = requirementFingerprint(parseRequirementChecks(
-    requirementWith([{ req: 1, cmd: 'node -e "0"', expectExit: 0 }]),
-  ))
+  const proseEdited = requirementFingerprint(
+    parseRequirementChecks(requirementWith(entries).replace('把这件事做对', '把这件事做好一点')),
+  )
+  const checkEdited = requirementFingerprint(
+    parseRequirementChecks(requirementWith([{ req: 1, cmd: 'node -e "0"', expectExit: 0 }])),
+  )
   assert.equal(before, proseEdited)
   assert.notEqual(before, checkEdited)
 })
@@ -181,12 +183,21 @@ test('真跑：退出码等于 check_exit 才算过', async () => {
 test('真跑：没有 check 的要求是 unverified，那条命令根本不会执行', async () => {
   await withTemp(async dir => {
     const assertions = await runRequirementChecks({
-      entries: [{ req: 1, cmd: '', expectExit: 0 }, { req: 2, cmd: '   ', expectExit: 0 }],
+      entries: [
+        { req: 1, cmd: '', expectExit: 0 },
+        { req: 2, cmd: '   ', expectExit: 0 },
+      ],
       cwd: dir,
       allowed: allowedCommandsOf({}),
     })
-    assert.deepEqual(assertions.map(item => item.status), ['unverified', 'unverified'])
-    assert.deepEqual(assertions.map(item => item.cmd), [null, null])
+    assert.deepEqual(
+      assertions.map(item => item.status),
+      ['unverified', 'unverified'],
+    )
+    assert.deepEqual(
+      assertions.map(item => item.cmd),
+      [null, null],
+    )
   })
 })
 
@@ -219,11 +230,13 @@ test('真跑：被白名单拒的命令不会执行，但要在结果里说清�
 test('真跑：输出太长只留尾部 8000 字符', async () => {
   await withTemp(async dir => {
     const assertions = await runRequirementChecks({
-      entries: [{
-        req: 1,
-        cmd: `${NODE} -e "process.stdout.write('A'.repeat(12000) + 'TAIL')"`,
-        expectExit: 0,
-      }],
+      entries: [
+        {
+          req: 1,
+          cmd: `${NODE} -e "process.stdout.write('A'.repeat(12000) + 'TAIL')"`,
+          expectExit: 0,
+        },
+      ],
       cwd: dir,
       allowed: allowedCommandsOf({}),
       tailChars: 8000,
@@ -236,51 +249,58 @@ test('真跑：输出太长只留尾部 8000 字符', async () => {
 // ── 判据结论 ──────────────────────────────────────────────────
 
 test('判据：有命令没过就是 FAIL，哪怕模型说 PASS', () => {
-  const gate = gateAssertions([
-    { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
-    { req: 2, cmd: 'node y', exit: 1, durationMs: 1, stdoutTail: '', status: 'fail' },
-  ], 2)
+  const gate = gateAssertions(
+    [
+      { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
+      { req: 2, cmd: 'node y', exit: 1, durationMs: 1, stdoutTail: '', status: 'fail' },
+    ],
+    2,
+  )
   assert.equal(gate.verdict, 'FAIL')
   assert.equal(gate.failed.length, 1)
 })
 
 test('判据：有要求没定义 check 就是 UNVERIFIED，不能升级成 PASS', () => {
-  const gate = gateAssertions([
-    { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
-    { req: 2, cmd: null, exit: null, durationMs: 0, stdoutTail: '', status: 'unverified' },
-  ], 2)
+  const gate = gateAssertions(
+    [
+      { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
+      { req: 2, cmd: null, exit: null, durationMs: 0, stdoutTail: '', status: 'unverified' },
+    ],
+    2,
+  )
   assert.equal(gate.verdict, 'UNVERIFIED')
   assert.equal(gate.unverified.length, 1)
 })
 
 test('判据：全过才是 PASS；要求条数比断言多出来的也算判不了', () => {
-  const ok = gateAssertions([
-    { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
-  ], 1)
+  const ok = gateAssertions([{ req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' }], 1)
   assert.equal(ok.verdict, 'PASS')
-  const short = gateAssertions([
-    { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
-  ], 2)
+  const short = gateAssertions([{ req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' }], 2)
   assert.equal(short.verdict, 'UNVERIFIED')
   assert.deepEqual(short.uncovered, [2])
 })
 
 test('判据：一条 check 都没有时整组是 UNVERIFIED，不是 PASS', () => {
-  const gate = gateAssertions([
-    { req: 1, cmd: null, exit: null, durationMs: 0, stdoutTail: '', status: 'unverified' },
-  ], 1)
+  const gate = gateAssertions(
+    [{ req: 1, cmd: null, exit: null, durationMs: 0, stdoutTail: '', status: 'unverified' }],
+    1,
+  )
   assert.equal(gate.verdict, 'UNVERIFIED')
   assert.equal(gate.passed.length, 0)
 })
 
 test('判据有没有启用：全 unverified 不算启用（老项目照旧走），混着写才算', () => {
-  assert.equal(criteriaInPlay([
-    { req: 1, cmd: null, exit: null, durationMs: 0, stdoutTail: '', status: 'unverified' },
-  ]), false)
-  assert.equal(criteriaInPlay([
-    { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
-    { req: 2, cmd: null, exit: null, durationMs: 0, stdoutTail: '', status: 'unverified' },
-  ]), true)
+  assert.equal(
+    criteriaInPlay([{ req: 1, cmd: null, exit: null, durationMs: 0, stdoutTail: '', status: 'unverified' }]),
+    false,
+  )
+  assert.equal(
+    criteriaInPlay([
+      { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
+      { req: 2, cmd: null, exit: null, durationMs: 0, stdoutTail: '', status: 'unverified' },
+    ]),
+    true,
+  )
   assert.equal(criteriaInPlay([]), false)
 })
 
@@ -299,10 +319,13 @@ test('有要求但只写了部分 check：缺的那几条算 uncovered，判 UNV
   // 这条能验出来，前提是调用方把 requirementCount 传进来。
   // pipeline 以前没传，于是 total 退化成「有 check 的那几条」，
   // uncovered 永远是空集——4 条要求只写 2 条 check 也算全过。
-  const gate = gateAssertions([
-    { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
-    { req: 2, cmd: 'node y', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
-  ], 4)
+  const gate = gateAssertions(
+    [
+      { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
+      { req: 2, cmd: 'node y', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
+    ],
+    4,
+  )
   assert.equal(gate.verdict, 'UNVERIFIED')
   assert.deepEqual(gate.uncovered, [3, 4])
   assert.equal(gate.total, 4)
@@ -310,10 +333,13 @@ test('有要求但只写了部分 check：缺的那几条算 uncovered，判 UNV
 })
 
 test('要求和 check 一一对上，全过才算 PASS', () => {
-  const gate = gateAssertions([
-    { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
-    { req: 2, cmd: 'node y', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
-  ], 2)
+  const gate = gateAssertions(
+    [
+      { req: 1, cmd: 'node x', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
+      { req: 2, cmd: 'node y', exit: 0, durationMs: 1, stdoutTail: '', status: 'pass' },
+    ],
+    2,
+  )
   assert.equal(gate.verdict, 'PASS')
   assert.deepEqual(gate.uncovered, [])
 })
@@ -321,11 +347,10 @@ test('要求和 check 一一对上，全过才算 PASS', () => {
 // ── 从 requirements 生成断言表 ─────────────────────────────────
 
 test('要求里自带 check 行：抽得出来，正文里不留', () => {
-  const entries = buildCheckEntries([
-    '改完要能跑\ncheck: node -e "process.exit(0)"',
-    '再补一个 || check: npm test',
-    '这条没判据',
-  ], undefined)
+  const entries = buildCheckEntries(
+    ['改完要能跑\ncheck: node -e "process.exit(0)"', '再补一个 || check: npm test', '这条没判据'],
+    undefined,
+  )
   assert.equal(entries.length, 3)
   assert.equal(entries[0].cmd, 'node -e "process.exit(0)"')
   assert.equal(entries[1].cmd, 'npm test')
@@ -350,16 +375,19 @@ test('checks 参数优先，能覆盖 check_exit', () => {
 // ── 写进 QA_Report.md 的前置块 ────────────────────────────────
 
 test('报告前置块：requirement 要求的那五个字段一个不少', () => {
-  const block = renderAssertionsBlock([
-    {
-      req: 1,
-      cmd: 'node -e "process.exit(1)"',
-      exit: 1,
-      durationMs: 42,
-      stdoutTail: 'line one\nline two',
-      status: 'fail',
-    },
-  ], { verdict: 'FAIL', round: 2 })
+  const block = renderAssertionsBlock(
+    [
+      {
+        req: 1,
+        cmd: 'node -e "process.exit(1)"',
+        exit: 1,
+        durationMs: 42,
+        stdoutTail: 'line one\nline two',
+        status: 'fail',
+      },
+    ],
+    { verdict: 'FAIL', round: 2 },
+  )
   assert.match(block, /^---\n/u)
   assert.match(block, /verdict: "FAIL"/u)
   assert.match(block, /round: 2/u)
@@ -380,10 +408,15 @@ test('报告前置块：没有断言时写成空数组，不是空着一片', ()
 test('报告的正文自述里要带上退出码，别只说「没过」', async () => {
   const fn = mod.describeAssertions
   assert.equal(typeof fn, 'function')
-  const text = fn(gateAssertions([
-    { req: 1, cmd: 'node y', exit: 1, durationMs: 7, stdoutTail: 'FAIL detail', status: 'fail' },
-    { req: 2, cmd: null, exit: null, durationMs: 0, stdoutTail: '', status: 'unverified' },
-  ], 2))
+  const text = fn(
+    gateAssertions(
+      [
+        { req: 1, cmd: 'node y', exit: 1, durationMs: 7, stdoutTail: 'FAIL detail', status: 'fail' },
+        { req: 2, cmd: null, exit: null, durationMs: 0, stdoutTail: '', status: 'unverified' },
+      ],
+      2,
+    ),
+  )
   assert.match(text, /退出码 1/u)
   assert.match(text, /FAIL detail/u)
   assert.match(text, /unverified/u)

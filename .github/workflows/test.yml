@@ -34,6 +34,8 @@ jobs:
             node: 20
           - os: windows-latest
             node: 22
+          - os: windows-latest
+            node: 24
           # macOS 单独一个组合：唯一的真实外部用户在这上面报过 issue #1，
           # 而此前一次都没在 macOS 上跑过——这是补上一个真实缺口，不是凑矩阵。
           # 只跑一个 Node 版本，macOS runner 起得慢，多跑成本高收益低。
@@ -74,8 +76,32 @@ jobs:
           node bin/flow.mjs --help > /dev/null
           node bin/flow.mjs doctor || true
 
-      - name: 45 套测试
+      - name: 全部测试
         run: node tests/run-all.mjs
+
+  # ── 静态工程门禁（Lint + Format + TypeScript checkJs） ───────────
+  quality:
+    name: 静态门禁（Biome + TypeScript）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 装依赖
+        run: npm install --no-audit --no-fund --no-package-lock
+
+      - name: Biome lint
+        run: npm run lint
+
+      - name: Biome format check
+        run: npm run format:check
+
+      - name: TypeScript checkJs
+        run: npm run typecheck
 
   # ── 包内容校验 ─────────────────────────────────────────────
   #
@@ -101,12 +127,13 @@ jobs:
       - name: 查内容
         run: node scripts/check-pack.mjs "$(ls *.tgz | head -1)"
 
-  # ── 判定逻辑回归语料 ───────────────────────────────────────
+  # ── 判定逻辑回归语料（同时验证无依赖纯引擎可独立运行） ───────────
   #
   # 改了判定逻辑（gate / checks / issues / prompts / watchdog）而 bench 没过，
   # 说明改的是行为不是实现。那种改动得单独说清楚，不能混在修 bug 里发出去。
+  # 故意在 npm install 之前先跑一次，证明可选 peer（schemastery）确实可选。
   bench:
-    name: 判定逻辑回归语料
+    name: 判定逻辑回归语料（零依赖直跑）
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -116,8 +143,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: 装依赖
-        run: npm install --no-audit --no-fund --no-package-lock
-
-      - name: 9 份语料
-        run: node bench/run.mjs
+      - name: 零依赖验证入口与 9 份语料
+        run: |
+          node -e "import('./core.mjs').then(() => import('./index.js'))"
+          node bench/run.mjs

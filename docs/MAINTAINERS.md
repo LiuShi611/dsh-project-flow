@@ -70,3 +70,22 @@
 - **校对文档**。文档和实现对不上的地方，指出来就行，不用改代码。
 
 不需要的是：加功能的 PR（先开 issue 聊）、改许可文本的 PR、pure refactor 的 PR。
+
+## 哪些门禁只在源码仓库有效
+
+`package.json` 里的脚本会随包发布，但其中几个**只对源码仓库有意义**——装好的包里缺它们要的输入。这不是缺陷，是取舍，写在这里免得下一个人以为坏了：
+
+| 脚本 | 只在源码仓库有效的原因 | 装好的包里跑会怎样 |
+|---|---|---|
+| `npm run typecheck` | 要 `tsconfig.json` + `types/` + 装了 `typescript`。前者在 `files` 里没有，`tsconfig.json` 还是 `scripts/check-pack.mjs` 的禁项 | 报「这是源码仓库的门禁」并列出缺什么，**退出 0** |
+| `npm run lint` | 要 `biome.json` 和 `@biomejs/biome`，两者都不进包 | `biome` 命令不存在 |
+| `npm run format` / `npm run format:check` | 同上 | `biome` 命令不存在 |
+| `npm run check:arch` | 要 `scripts/`，那整棵目录不进包 | 文件不存在 |
+| `npm run check:pack` | 要一个 `.tgz`，本来就是发版时用的 | 报「当前目录没有 .tgz」 |
+| `npm run soak` | 要跑 8 小时，且要完整源码 | 能跑，但没意义 |
+
+**为什么 `typecheck` 的退出码是 0 而不是 1**：没有可查的对象不等于查了没过。装好的包里跑类型检查得到失败，人会去查自己的代码，而原因跟他无关——那比直接说「这里查不了」更费时间。
+
+`types/` 里那两个 `.d.ts`（`client.d.ts` 的 react 存根、`domain.d.ts` 的形状）的读者是 `tsc --noEmit`，不是装包的人：包对外只暴露 `index.js`、`core.mjs`、`client.js` 三个入口，没有一个走 `.d.ts`。所以没把它们塞进 `files`。
+
+`prepublishOnly` 链着 lint / format:check / typecheck / check:arch / bench / test。这条链只在源码仓库里跑（`npm publish` 就是从源码仓库发的），所以上面那些「包里缺输入」不会影响发版。

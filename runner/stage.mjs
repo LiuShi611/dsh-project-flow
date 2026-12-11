@@ -78,11 +78,123 @@ export function subagentsOf(ctx) {
   throw new Error('subagents 服务不可用：宿主已重载或会话已结束，请用 project_resume 从断点接着跑')
 }
 
+/**
+ * 这一阶是不是撞上了「上下文超限」。
+ *
+ * 上下文超限和别的失败不是一回事：它不是「模型不会做」，是「这一阶的输入
+ * 根本塞不进去」。三件事因此都不同——
+ *   · 重试没有意义：同一份 prompt 撞墙三次，只会烧三份钱、写三条一样的日志；
+ *   · 要治的是输入，不是模型：裁短历史日志、只留核心任务书路径，多半还能跑；
+ *   · 报错要能被看懂：用户拿着「context_length_exceeded」什么都做不了，
+ *     得告诉他「这一阶塞了多少、该砍哪一块」。
+ *
+ * 各家宿主的措辞不一样，所以按几个稳定特征认，不锁死一个字符串：
+ *   Anthropic   `prompt is too long: 215000 tokens > 200000 maximum`
+ *   OpenAI      `context_length_exceeded` / `maximum context length is 128000 tokens`
+ *   DeepSeek    `context length exceeded` / `too many tokens`
+ *   通用        `input is too long` / `exceeds the maximum` + `tokens`
+ *
+ * @param {string|undefined|null} diagnostic 阶段失败时带回来的原因原文
+ * @returns {boolean}
+ */
+export function isContextOverflowError(diagnostic) {
+  const text = typeof diagnostic === 'string' ? diagnostic : ''
+  if (text === '') return false
+  if (/context[_\s-]*(length|window)?[_\s-]*(exceeded|overflow|too\s*long)/iu.test(text) === true) return true
+  if (/context_length_exceeded|contextwindowexceeded/iu.test(text) === true) return true
+  if (/prompt\s+is\s+too\s+long/iu.test(text) === true) return true
+  if (/(too\s*many\s*tokens|token\s*limit|max(?:imum)?\s*context)/iu.test(text) === true) return true
+  if (/(input|request|prompt).{0,12}too\s+long/iu.test(text) === true) return true
+  if (/(exceed|超过).{0,12}(context|token|上下文|长度).{0,20}(limit|最大|上限|window)/iu.test(text) === true)
+    return true
+  if (/上下文.{0,10}(超出|超限|超过|过长)/u.test(text) === true) return true
+  return false
+}
+
+/**
+ * 上下文超限时的兜底 prompt：只保留「这一阶要干什么」和产物路径。
+ *
+ * 不复用原 prompt 再裁一遍——原 prompt 里最占地方的往往正是那几段大文本
+ * （日志尾巴、diff、需求全文），而它们恰恰是最该丢的。这里按结构重建：
+ * 任务书路径 + 这一阶的硬约束 + 一句「前面的过程被省略了」。
+ *
+ * @param {{label?:string, cwd?:string, project?:string, artifacts?:string, stageKey?:string}} input
+ * @returns {string}
+ */
+export function shrinkPromptFor(input = {}) {
+  const label = typeof input.label === 'string' && input.label !== '' ? input.label : '这一阶'
+  const artifacts = typeof input.artifacts === 'string' ? input.artifacts : ''
+  const stageKey = typeof input.stageKey === 'string' ? input.stageKey : ''
+  const files = [
+    ['Requirement.md', '需求（要做什么、验收判据在哪里）'],
+    ['Plan.md', '计划（第 2 阶定的做法）'],
+    ['Execution_Log.md', '实施记录（改过什么）'],
+    ['QA_Report.md', '上一轮质检意见（返工依据）'],
+  ]
+  const lines = [
+    `# ${label}（上下文超限后的精简重试）`,
+    '',
+    '上一份输入因为超出模型上下文窗口被拒绝，这里只保留最小必要信息。',
+    '历史日志、完整 diff、需求全文都已省略——需要时自己去读文件，不要靠记忆复述。',
+    '',
+  ]
+  if (artifacts !== '') {
+    lines.push('产物目录（先读这里，再动手）：', `  ${artifacts}`, '')
+    for (const [name, why] of files) lines.push(`  - ${name}：${why}`)
+    lines.push('')
+  }
+  if (stageKey === 'build') {
+    lines.push(
+      '这一阶的硬约束：',
+      '  1. 只按 Plan.md 的清单改动，不碰清单外的文件；',
+      '  2. 改完照 Plan.md 里写的判据自己跑一遍；',
+      '  3. 结尾按约定的 JSON 交出 summary 和 files（写全路径）。',
+      '',
+    )
+  } else if (stageKey === 'check') {
+    lines.push(
+      '这一阶的硬约束：',
+      '  1. 判据的退出码已经跑完并贴在下面，不要自己重跑一遍全量测试；',
+      '  2. 只对照 Requirement.md 逐条判「做到了没有」，判不了的写 unverified，不许猜；',
+      '  3. 每条问题必须写全 detect（怎么复现）和 pass（怎么算过了）。',
+      '',
+    )
+  } else if (stageKey === 'plan') {
+    lines.push('把计划写进 Plan.md：先列要改的文件，再列每条要求对应哪一条可执行判据。', '')
+  }
+  return lines.join('\n')
+}
+
+/**
+ * @returns {Promise<{ok: boolean, stopReason: string, diagnostic?: string, text: string, routeNote: string, heartbeat: {events: number, tools: number}}>}
+ */
 export async function runStage(ctx, options) {
   const {
-    provider, llmProvider = '', model, label, prompt, promptParts, parent, signal, cwd,
-    retries = 0, retryDelayMs = 0, timeoutMs = 0, onAttempt, onFail, onHeartbeat, onBegin,
-    onToolStart, onToolEnd, onToolReset, isBusy, onAgent, onAgentReset,
+    provider,
+    llmProvider = '',
+    model,
+    label,
+    prompt,
+    promptParts,
+    parent,
+    signal,
+    cwd,
+    retries = 0,
+    retryDelayMs = 0,
+    timeoutMs = 0,
+    onAttempt,
+    onFail,
+    onHeartbeat,
+    onBegin,
+    onToolStart,
+    onToolEnd,
+    onToolReset,
+    isBusy,
+    onAgent,
+    onAgentReset,
+    shrinkPrompt,
+    stageKey = '',
+    artifacts = '',
   } = options
   const notes = []
 
@@ -97,9 +209,30 @@ export async function runStage(ctx, options) {
 
   // prompt 可以是纯文本，也可以是一组内容块（文本 + 图片）。
   // 质检要真的看见渲染结果，光靠文字描述评的不是那个东西。
-  const content = Array.isArray(promptParts) && promptParts.length > 0
-    ? promptParts
-    : [{ type: 'text', text: prompt }]
+  //
+  // 超限重试时这一份会被换成精简版（见下面的 shrinkPrompt / shrunken 分支）。
+  let content = Array.isArray(promptParts) && promptParts.length > 0 ? promptParts : [{ type: 'text', text: prompt }]
+
+  /**
+   * 撞上上下文超限之后，下一次要不要用精简 prompt。
+   *
+   * 只允许一次。理由是钱：一次精简重试是有把握的赌（输入小了，多半就能过），
+   * 连着撞第二次说明这一阶的活本身就塞不进去（比如要读的文件太多），
+   * 再重试只是把同样的钱再烧一遍。这时候该停机交人，让人决定怎么切活。
+   */
+  /** @type {boolean} 已经换过一次精简输入没有 */
+  let shrinkOnce = false
+  /** @type {boolean} 这一阶允不允许在超限时换精简输入 */
+  const canShrink = Boolean(shrinkPrompt === true || typeof shrinkPrompt === 'function')
+  /** 换一份精简 prompt；已经有现成的就用手上那份，否则按这一阶的结构重建。 */
+  const shrinkNow = () => {
+    shrinkOnce = true
+    const custom = typeof shrinkPrompt === 'function' ? shrinkPrompt() : undefined
+    const text =
+      typeof custom === 'string' && custom.trim() !== '' ? custom : shrinkPromptFor({ label, stageKey, artifacts })
+    content = [{ type: 'text', text }]
+    return content
+  }
 
   const attemptOnce = async () => {
     const deadline = stageDeadline(signal, timeoutMs, { isBusy })
@@ -112,28 +245,29 @@ export async function runStage(ctx, options) {
      * 线上照样误杀。有了这两个数，调用方在一次事件都没接到时可以当场报警。
      */
     const beat = { events: 0, tools: 0 }
-    const start = async route => subagentsOf(ctx).startActivation({
-      provider: route.provider,
-      label,
-      prompt: content,
-      parent,
-      signal: deadline.signal,
-      delivery: 'caller',
-      ...(cwd === undefined ? {} : { cwd }),
-      // 这里要传两样东西，少一样就选不中：
-      //   provider —— LLM 路由（workbuddy / qwen-token-plan / deepseek-official…）
-      //   model    —— 该路由下的模型名
-      // 只传 model 的话，DSH 会拿父路由去找这个名字；workbuddy 的模型就永远
-      // 报「has no configured model」，明明 `llm.listModels('workbuddy')` 里列得好好的。
-      // 模型留空仍表示不覆盖父路由（继承主对话）。
-      ...(() => {
-        const agentOptions = {
-          ...(route.llmProvider === undefined || route.llmProvider === '' ? {} : { provider: route.llmProvider }),
-          ...(route.model === '' ? {} : { model: route.model }),
-        }
-        return Object.keys(agentOptions).length === 0 ? {} : { agentOptions }
-      })(),
-    })
+    const start = async route =>
+      subagentsOf(ctx).startActivation({
+        provider: route.provider,
+        label,
+        prompt: content,
+        parent,
+        signal: deadline.signal,
+        delivery: 'caller',
+        ...(cwd === undefined ? {} : { cwd }),
+        // 这里要传两样东西，少一样就选不中：
+        //   provider —— LLM 路由（workbuddy / qwen-token-plan / deepseek-official…）
+        //   model    —— 该路由下的模型名
+        // 只传 model 的话，DSH 会拿父路由去找这个名字；workbuddy 的模型就永远
+        // 报「has no configured model」，明明 `llm.listModels('workbuddy')` 里列得好好的。
+        // 模型留空仍表示不覆盖父路由（继承主对话）。
+        ...(() => {
+          const agentOptions = {
+            ...(route.llmProvider === undefined || route.llmProvider === '' ? {} : { provider: route.llmProvider }),
+            ...(route.model === '' ? {} : { model: route.model }),
+          }
+          return Object.keys(agentOptions).length === 0 ? {} : { agentOptions }
+        })(),
+      })
 
     /**
      * 把子会话的内部动静接到守护器上。
@@ -223,14 +357,13 @@ export async function runStage(ctx, options) {
       // diagnostic 有时候是空的：不同 stopReason 下 DSH 把原因放在
       // result.error / result.reason 里。只读 diagnostic 会得到一句
       // 「直接报错退出，没给原因」，等于什么都没说。
-      const reason = result.diagnostic
-        ?? (typeof result.error === 'string' ? result.error : result.error?.message)
-        ?? (typeof result.reason === 'string' ? result.reason : undefined)
+      const reason =
+        result.diagnostic ??
+        (typeof result.error === 'string' ? result.error : result.error?.message) ??
+        (typeof result.reason === 'string' ? result.reason : undefined)
       return {
         stopReason: timedOut ? 'timeout' : result.stopReason,
-        diagnostic: timedOut
-          ? `${label}：超过 ${Math.round(timeoutMs / 1000)} 秒仍未结束，已取消`
-          : reason,
+        diagnostic: timedOut ? `${label}：超过 ${Math.round(timeoutMs / 1000)} 秒仍未结束，已取消` : reason,
         text: textOf(result.output),
       }
     }
@@ -267,17 +400,34 @@ export async function runStage(ctx, options) {
       } catch {
         // 交不出去不影响这一阶本身
       }
-      const describe = route => route.model === ''
-        ? '主对话模型'
-        : `${route.llmProvider === '' ? route.provider : route.llmProvider}/${route.model}`
+      const describe = route =>
+        route.model === ''
+          ? '主对话模型'
+          : `${route.llmProvider === '' ? route.provider : route.llmProvider}/${route.model}`
       if (used !== routes[0]) {
-        routeNote = `${label}｜` + failures
-          .map(item => `tried=${describe(item.route)} reason=${messageOf(item.error).slice(0, 120)}`)
-          .join('；')
-          + `｜fellBackTo=${describe(used)}`
+        routeNote =
+          `${label}｜` +
+          failures
+            .map(item => `tried=${describe(item.route)} reason=${messageOf(item.error).slice(0, 120)}`)
+            .join('；') +
+          `｜fellBackTo=${describe(used)}`
       }
 
       let outcome = await settle(activation)
+
+      /**
+       * 这一阶实际起了几次子会话。
+       *
+       * RT-008：模型一起就报错时，下面那次「改走主对话模型再试一次」也起了一次
+       * 真子会话、真花钱，但 `onAttempt` 只在重试循环开头调一次——这次回退发生在
+       * `attemptOnce` 内部，`bumpAttempt` 完全看不见。于是证据包写
+       * `stage_calls: 3`，实际起了 4 次。账单能对（`countInput` 走了），
+       * 但「可审计的重试次数」是错的，而那个数正是给人看成本的。
+       *
+       * 这里把次数带出去，由调用方按真实次数补记，别在内部偷偷加计数器——
+       * 那会让「谁在数」变成两处，迟早漂。
+       */
+      let activations = 1
 
       // 模型能起来、但一起来就报错且一个字都没吐——多半是这个 profile 里
       // 压根没有这个模型。改走主对话模型再试一次，总比让人对着一个光秃秃的
@@ -285,6 +435,7 @@ export async function runStage(ctx, options) {
       if (outcome.stopReason === 'error' && used.model !== '' && outcome.text.trim() === '') {
         try {
           const fallback = await settle(await start({ provider: used.provider, llmProvider: '', model: '' }))
+          activations += 1
           if (fallback.stopReason === 'completed') {
             routeNote = `${label}：模型 ${used.model} 一起来就报错，已改走主对话模型`
             outcome = fallback
@@ -301,6 +452,7 @@ export async function runStage(ctx, options) {
         text: outcome.text,
         routeNote,
         heartbeat: beat,
+        activations,
       }
     } catch (error) {
       return {
@@ -334,13 +486,42 @@ export async function runStage(ctx, options) {
     if (signal?.aborted === true) {
       return { ...outcome, routeNote: notes.join('；'), diagnostic: outcome.diagnostic ?? '已被取消' }
     }
+    /**
+     * 上下文超限：不按普通失败处理。
+     *
+     * 普通失败重试有道理（网络抖一下、模型抽一下）；上下文超限重试没道理——
+     * 同一份 prompt 塞不进去就是塞不进去，试三次只是把这份钱花三遍。
+     *
+     * 所以这里单独一支：能精简就精简一次（且只一次），不能精简或者已经精简过
+     * 就直接退出重试循环，把原因写清楚交给人。退回原 prompt 再撞一遍是最坏的
+     * 做法——既烧钱，又把真正的原因埋在一堆「第 N 次尝试」下面。
+     */
+    if (isContextOverflowError(outcome.diagnostic) === true) {
+      const where = `${label}：这一阶的输入超出模型上下文窗口`
+      if (canShrink && !shrinkOnce) {
+        notes.push(`${where}，已换成精简输入重试一次（历史日志 / 完整 diff 不再随 prompt 发送）`)
+        shrinkNow()
+        continue
+      }
+      const why = shrinkOnce
+        ? `${where}，精简输入之后仍然超限。这一阶要读的东西本身就塞不进去，继续试只会重复烧钱`
+        : `${where}，且这一阶没有可用的精简输入方案，不再重试`
+      return {
+        ...outcome,
+        ok: false,
+        stopReason: 'context_overflow',
+        diagnostic: why,
+        routeNote: notes.join('；'),
+      }
+    }
     if (attempt >= retries) {
       return {
         ...outcome,
         routeNote: notes.join('；'),
-        diagnostic: notes.length === 0 || outcome.diagnostic === undefined
-          ? outcome.diagnostic
-          : `${outcome.diagnostic}（共试 ${attempt + 1} 次）`,
+        diagnostic:
+          notes.length === 0 || outcome.diagnostic === undefined
+            ? outcome.diagnostic
+            : `${outcome.diagnostic}（共试 ${attempt + 1} 次）`,
       }
     }
     if (retryDelayMs > 0) {
@@ -361,8 +542,10 @@ export function diagnoseEmptyError(stopReason, diagnostic) {
   if (typeof diagnostic === 'string' && diagnostic.trim() !== '') return diagnostic
   if (diagnostic !== undefined && diagnostic !== null && diagnostic !== '') return diagnostic
   if (stopReason !== 'error') return diagnostic
-  return '子会话直接报错退出，没给原因。多半是这一阶指定的模型在这个 profile 里不存在或被禁用：'
-    + '先看 project_models 当前路由，再用 project_set_model 或 /flow-set 换成列表里真有的模型'
+  return (
+    '子会话直接报错退出，没给原因。多半是这一阶指定的模型在这个 profile 里不存在或被禁用：' +
+    '先看 project_models 当前路由，再用 project_set_model 或 /flow-set 换成列表里真有的模型'
+  )
 }
 
 /**
@@ -386,20 +569,21 @@ export function stageDeadline(parent, timeoutMs, options = {}) {
   const isBusy = typeof options?.isBusy === 'function' ? options.isBusy : () => false
   let remaining = timeoutMs
   let lastTick = Date.now()
-  const timer = timeoutMs > 0
-    ? setInterval(() => {
-      const now = Date.now()
-      const delta = now - lastTick
-      lastTick = now
-      // 有工具在跑就不记账。这一行就是长命令能活下来的原因。
-      if (isBusy()) return
-      remaining -= delta
-      if (remaining > 0) return
-      clearInterval(timer)
-      timedOut = true
-      controller.abort(new Error('stage deadline exceeded'))
-    }, 250)
-    : undefined
+  const timer =
+    timeoutMs > 0
+      ? setInterval(() => {
+          const now = Date.now()
+          const delta = now - lastTick
+          lastTick = now
+          // 有工具在跑就不记账。这一行就是长命令能活下来的原因。
+          if (isBusy()) return
+          remaining -= delta
+          if (remaining > 0) return
+          clearInterval(timer)
+          timedOut = true
+          controller.abort(new Error('stage deadline exceeded'))
+        }, 250)
+      : undefined
   timer?.unref?.()
 
   return {
@@ -416,13 +600,20 @@ export function mergeSignals(...sources) {
   const live = sources.filter(source => source !== undefined && source !== null)
   if (live.length === 0) return undefined
   if (live.length === 1) return live[0]
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any(live)
   const merged = new AbortController()
   for (const source of live) {
     if (source.aborted === true) {
       merged.abort(source.reason)
       return merged.signal
     }
-    source.addEventListener('abort', () => { merged.abort(source.reason) }, { once: true })
+    source.addEventListener(
+      'abort',
+      () => {
+        merged.abort(source.reason)
+      },
+      { once: true },
+    )
   }
   return merged.signal
 }
@@ -439,17 +630,16 @@ export function explainStop({ stage, verdict, reason, resumable, next }) {
   return [
     `为什么停：${reason}`,
     `停在：第 ${stage} 阶「${label}」（${verdict}）`,
-    resumable
-      ? `能不能接着跑：能。${next}`
-      : `能不能接着跑：不能自动接。${next}`,
+    resumable ? `能不能接着跑：能。${next}` : `能不能接着跑：不能自动接。${next}`,
     '不管它会怎样：它不会自己动，也不会自己重试。产物全在磁盘上，等你说一声。',
   ].join('\n')
 }
 
 export async function stageContext(cwd, project, stage, extraKeys = [], flow = undefined, contractText = undefined) {
-  const keys = flow === undefined
-    ? [...(STAGE_IO[stage]?.reads ?? []), ...extraKeys]
-    : [...phaseReadKeys(flow.phases?.[stage - 1]), ...extraKeys]
+  const keys =
+    flow === undefined
+      ? [...(STAGE_IO[stage]?.reads ?? []), ...extraKeys]
+      : [...phaseReadKeys(flow.phases?.[stage - 1]), ...extraKeys]
   const parts = []
   // 契约排在最前面：它是这一阶的前提，不是附录。
   // 放最前还有一个实际好处——上下文被截断时，截掉的是后面的产物，不是约定。
@@ -460,12 +650,24 @@ export async function stageContext(cwd, project, stage, extraKeys = [], flow = u
   for (const key of keys) {
     let text = await readArtifact(cwd, project, ARTIFACT[key])
     if (text === undefined) continue
-    if (key === 'log' && text.length > LOG_TAIL_CHARS) {
-      text = `（只保留最后 ${LOG_TAIL_CHARS} 字，更早的轮次已省略）\n\n${text.slice(-LOG_TAIL_CHARS)}`
-    }
+    if (key === 'log') text = tailLog(text)
     parts.push(`## ${ARTIFACT[key]}\n\n${text.trim()}`)
   }
   return parts.join('\n\n')
+}
+
+/**
+ * 日志只留尾巴。
+ *
+ * 日志是追加写的，返工越多越长；第 4 阶读它的时候如果全文塞进去，
+ * 每一轮返工都在给下一次质检加长度。原来这段截断只写在 stageContext 里，
+ * 而唯一调用它的第 3 阶压根不读 log（STAGE_IO[3].reads 没有 log）——
+ * 真正读 log 的第 4 阶走的是另一条路，全文读。抽成函数，两处共用。
+ */
+export function tailLog(text, limit = LOG_TAIL_CHARS) {
+  if (typeof text !== 'string') return ''
+  if (text.length <= limit) return text
+  return `（只保留最后 ${limit} 字，更早的轮次已省略）\n\n${text.slice(-limit)}`
 }
 
 export async function attemptDiff(cwd, project, attempts, limitChars = DIFF_LIMIT_CHARS) {
@@ -473,15 +675,16 @@ export async function attemptDiff(cwd, project, attempts, limitChars = DIFF_LIMI
   const first = list.find(item => typeof item?.before === 'string' && item.before !== '')
   const last = [...list].reverse().find(item => typeof item?.after === 'string' && item.after !== '')
   if (first === undefined || last === undefined) return { ok: false, text: '' }
-  const result = await snapshotCommand(cwd, project, [
-    'diff', '--no-renames', first.before, last.after, '--',
-  ], { timeoutMs: 300000 })
+  const result = await snapshotCommand(cwd, project, ['diff', '--no-renames', first.before, last.after, '--'], {
+    timeoutMs: 300000,
+  })
   if (result.ok !== true) return { ok: false, text: '' }
   const text = result.stdout
   if (text.trim() === '') return { ok: true, text: '' }
-  const body = text.length > limitChars
-    ? `${text.slice(0, limitChars)}\n\n…（diff 太长，只给前 ${limitChars} 字；剩下的自己读文件核）`
-    : text
+  const body =
+    text.length > limitChars
+      ? `${text.slice(0, limitChars)}\n\n…（diff 太长，只给前 ${limitChars} 字；剩下的自己读文件核）`
+      : text
   return { ok: true, text: body }
 }
 
@@ -494,4 +697,3 @@ export function buildSummaryFiles(attempts) {
   }
   return [...set]
 }
-

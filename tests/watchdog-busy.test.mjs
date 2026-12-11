@@ -24,7 +24,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const { LivenessProbe, Watchdog, FAULT } = await import(pathToFileURL(sibling('watchdog.mjs')).href + `?t=${Date.now()}`)
+const { LivenessProbe, Watchdog, FAULT } = await import(
+  pathToFileURL(sibling('watchdog.mjs')).href + `?t=${Date.now()}`
+)
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -35,7 +37,9 @@ test('有工具在跑时，超静默窗口不判死——这正是本次修的�
     cwd,
     windowMs: 400,
     busyCapMs: 60000,
-    onSilent: seconds => { fired = seconds },
+    onSilent: seconds => {
+      fired = seconds
+    },
   })
   try {
     // 一个工具开始跑，之后再没有任何动静——模拟 ffmpeg 渲九分钟
@@ -56,7 +60,9 @@ test('工具返回之后重新计时，真停住了照样判死', async () => {
     cwd,
     windowMs: 400,
     busyCapMs: 60000,
-    onSilent: seconds => { fired = seconds },
+    onSilent: seconds => {
+      fired = seconds
+    },
   })
   try {
     probe.toolStart('bash')
@@ -78,7 +84,9 @@ test('工具跑太久要判，但控制码是「卡住」不是「静默挂死�
     cwd,
     windowMs: 400,
     busyCapMs: 300,
-    onSilent: (seconds, detail) => { info = { seconds, detail } },
+    onSilent: (seconds, detail) => {
+      info = { seconds, detail }
+    },
   })
   try {
     probe.toolStart('bash')
@@ -100,7 +108,9 @@ test('resetBusy 之后立刻回到静默判定', async () => {
     cwd,
     windowMs: 400,
     busyCapMs: 60000,
-    onSilent: seconds => { fired = seconds },
+    onSilent: seconds => {
+      fired = seconds
+    },
   })
   try {
     probe.toolStart('bash')
@@ -268,7 +278,14 @@ test('没熔断时 pardon() 返回 false，什么都不改', async () => {
 test('agent 说它不闲，就不判死——哪怕一个事件都没有', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'flow-agent-busy-'))
   let fired
-  const probe = new LivenessProbe({ cwd, windowMs: 400, busyCapMs: 60000, onSilent: s => { fired = s } })
+  const probe = new LivenessProbe({
+    cwd,
+    windowMs: 400,
+    busyCapMs: 60000,
+    onSilent: s => {
+      fired = s
+    },
+  })
   try {
     probe.watchAgent({ status: 'running' })
     await sleep(1600) // 窗口的 4 倍
@@ -284,7 +301,14 @@ test('agent 说它不闲，就不判死——哪怕一个事件都没有', async
 test('agent 说它闲，就按正常静默规则判死', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'flow-agent-idle-'))
   let fired
-  const probe = new LivenessProbe({ cwd, windowMs: 400, busyCapMs: 60000, onSilent: s => { fired = s } })
+  const probe = new LivenessProbe({
+    cwd,
+    windowMs: 400,
+    busyCapMs: 60000,
+    onSilent: s => {
+      fired = s
+    },
+  })
   try {
     probe.watchAgent({ status: 'idle' })
     await sleep(1200)
@@ -300,8 +324,12 @@ test('agent 忙过一个上限也判，控制码是「卡住」', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'flow-agent-stall-'))
   let info
   const probe = new LivenessProbe({
-    cwd, windowMs: 400, busyCapMs: 300,
-    onSilent: (s, d) => { info = { s, d } },
+    cwd,
+    windowMs: 400,
+    busyCapMs: 300,
+    onSilent: (s, d) => {
+      info = { s, d }
+    },
   })
   try {
     probe.watchAgent({ status: 'running' })
@@ -318,7 +346,14 @@ test('agent 忙过一个上限也判，控制码是「卡住」', async () => {
 test('clearAgent 之后不再问状态，回到文件心跳判定', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'flow-agent-clear-'))
   let fired
-  const probe = new LivenessProbe({ cwd, windowMs: 400, busyCapMs: 60000, onSilent: s => { fired = s } })
+  const probe = new LivenessProbe({
+    cwd,
+    windowMs: 400,
+    busyCapMs: 60000,
+    onSilent: s => {
+      fired = s
+    },
+  })
   try {
     probe.watchAgent({ status: 'running' })
     await sleep(600)
@@ -336,7 +371,14 @@ test('clearAgent 之后不再问状态，回到文件心跳判定', async () => 
 test('agent 状态读不到（没有这个字段）时退回文件心跳，不能因此永远不判', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'flow-agent-nostatus-'))
   let fired
-  const probe = new LivenessProbe({ cwd, windowMs: 400, busyCapMs: 60000, onSilent: s => { fired = s } })
+  const probe = new LivenessProbe({
+    cwd,
+    windowMs: 400,
+    busyCapMs: 60000,
+    onSilent: s => {
+      fired = s
+    },
+  })
   try {
     probe.watchAgent({}) // 没有 status 字段
     await sleep(1200)

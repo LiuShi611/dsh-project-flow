@@ -12,22 +12,20 @@
  * 抽成模块之后，测试直接 import 它们。
  *
  * 这个文件只做纯计算，不碰文件系统、不起子进程。
+ *
+ * 双语：只翻给人看的措辞。`outcome` 的取值、退出码、`verification` 三态
+ * 一个字都不动——那些是机读的，翻译了 CI 就瞎了。所有函数多收一个 `options.locale`。
  */
+import { normalizeLocale, t } from '../shared/i18n/index.mjs'
 
 /** 三阶就停 vs 四阶判完才停，下一步完全不同，报告里要分开说。 */
-export function nextStepOf(outcome) {
-  if (outcome === 'passed') return '可以收工了。不满意的地方改要求重跑，别手改产物。'
-  if (outcome === 'passed_unverified') {
-    return '质检和判据都过了，但没有跑外部测试——这个「过了」只覆盖要求，不覆盖「项目还能不能跑」。'
-      + '配一条 testCommand（或者让它在 package.json / pytest 里能自动认出来）再跑一次，才拿得到完整证据。'
-  }
-  if (outcome === 'test_failed') {
-    return '质检说按需求做完了，但项目自己的测试没过——两边对不上，先看测试报的是什么。'
-      + '要么是这次改动弄坏了别的（改代码），要么这条测试本来就红（修测试或先把它排除）。'
-      + '别为了让报告好看去改判据。'
-  }
-  if (outcome === 'stopped') return '停在这儿是因为再跑也不会变好：要么自己动手，要么把要求放宽再跑。'
-  return '看上面那几条断言，先改代码再跑一次；「继续」只重跑没过的部分。'
+export function nextStepOf(outcome, options = {}) {
+  const locale = normalizeLocale(options.locale)
+  if (outcome === 'passed') return t(locale, 'receipt.next.passed')
+  if (outcome === 'passed_unverified') return t(locale, 'receipt.next.passedUnverified')
+  if (outcome === 'test_failed') return t(locale, 'receipt.next.testFailed')
+  if (outcome === 'stopped') return t(locale, 'receipt.next.stopped')
+  return t(locale, 'receipt.next.other')
 }
 
 /**
@@ -36,14 +34,19 @@ export function nextStepOf(outcome) {
  * 三态验收之后，光看 PASS/FAIL 已经不够了：得让人一眼看到测试到底跑没跑、
  * 跑出来是几。没跑就说没跑，别用「过了」把没验的部分盖住。
  */
-export function verificationLine(result) {
+export function verificationLine(result, options = {}) {
+  const locale = normalizeLocale(options.locale)
   const test = result?.test
-  if (test === undefined || test === null) return '没有外部测试的记录'
+  if (test === undefined || test === null) return t(locale, 'receipt.test.noRecord')
   if (test.ran !== true) {
-    return `没跑起来${test.reason === '' || test.reason === undefined ? '' : `（${test.reason}）`}`
+    return test.reason === '' || test.reason === undefined
+      ? t(locale, 'receipt.test.notRun')
+      : t(locale, 'receipt.test.notRunWhy', { why: test.reason })
   }
-  const cmd = test.command === '' || test.command === undefined ? '（命令没记下来）' : test.command
-  return `退出码 ${test.exitCode}｜${cmd}`
+  return t(locale, 'receipt.test.exit', {
+    exit: test.exitCode,
+    command: test.command === '' || test.command === undefined ? t(locale, 'receipt.test.noCommand') : test.command,
+  })
 }
 
 /**
@@ -53,14 +56,18 @@ export function verificationLine(result) {
  * 会被印成一个 PASS，报告里同时写着「测试 未通过」——同一个屏幕两种说法。
  */
 export function badgeOf(outcome, options = {}) {
+  const locale = normalizeLocale(options.locale)
   const text = String(outcome ?? '?')
-  if (text === 'passed') return 'PASS'
+  if (text === 'passed') return t(locale, 'receipt.badge.passed')
   // 严格模式下「没验外部测试」不再是「过但没验」，就是没过。
   // 抬头也得跟着变，否则退出码 1 配一个 PASS 开头，CI 日志里更糊涂。
   if (text === 'passed_unverified') {
-    return options.strict === true ? 'FAIL｜没有外部测试（严格模式）' : 'PASS｜外部测试没验'
+    return t(
+      locale,
+      options.strict === true ? 'receipt.badge.passedUnverifiedStrict' : 'receipt.badge.passedUnverified',
+    )
   }
-  if (text === 'test_failed') return 'FAIL｜质检过了但测试没过'
+  if (text === 'test_failed') return t(locale, 'receipt.badge.testFailed')
   return text.toUpperCase()
 }
 
@@ -94,43 +101,76 @@ export function exitCodeOf(result, options = {}) {
  *
  * 都不是（不是 git 仓库）就说数不出来，不印 0 假装没改。
  */
-export function filesLine(extras = {}) {
+export function filesLine(extras = {}, options = {}) {
+  const locale = normalizeLocale(options.locale)
   const count = extras.files
-  if (count === undefined || count === null) return '数不出来（工作目录不是 git 仓库）'
-  if (extras.filesFromRun === true) return `${count} 个（这轮）`
-  return `${count} 个（工作区当前，这轮没跑到验收）`
+  if (count === undefined || count === null) return t(locale, 'receipt.files.unknown')
+  if (extras.filesFromRun === true) return t(locale, 'receipt.files.thisRun', { count })
+  return t(locale, 'receipt.files.workspace', { count })
 }
 
 /** 把 pipeline 返回的东西压成给人看的一段。 */
 export function report(result, extras = {}) {
+  const locale = normalizeLocale(extras.locale)
   const lines = []
   const outcome = String(result.outcome ?? '?')
-  const badge = badgeOf(outcome, { strict: extras.strict === true })
+  const badge = badgeOf(outcome, { strict: extras.strict === true, locale })
   lines.push('')
-  lines.push(`${badge}｜停在第 ${result.stage ?? '?'} 阶`)
+  lines.push(t(locale, 'receipt.badge.stage', { badge, stage: result.stage ?? '?' }))
 
   const assertions = result.assertions ?? {}
   const req = assertions.requirements ?? {}
   const checks = assertions.checks ?? {}
-  const dash = '还没验'
-  lines.push(`  要求：${req.passed ?? dash}${req.total === undefined ? '' : `/${req.total}`} 条过`)
-  lines.push(`  判据：${checks.passed ?? dash}${checks.total === undefined ? '' : `/${checks.total}`} 条过`
-    + (checks.failed === undefined ? '' : `（未过 ${checks.failed}，判不了 ${checks.unverified ?? 0}）`))
-  lines.push(`  外部测试：${verificationLine(result)}`)
-  lines.push(`  改动文件：${filesLine(extras)}`)
-  lines.push(`  返工：${result.rework ?? 0} 次`)
-  lines.push(`  证据：${result.evidence === '' || result.evidence === undefined ? '（这一轮没生成）' : result.evidence}`)
-  lines.push(`  回滚：${extras.rollback?.detail ?? '不知道'}`)
+  const dash = t(locale, 'receipt.notVerified')
+  lines.push(
+    t(locale, 'receipt.line.requirements', {
+      passed: req.passed ?? dash,
+      total: req.total === undefined ? '' : `/${req.total}`,
+    }),
+  )
+  lines.push(
+    t(locale, 'receipt.line.checks', {
+      passed: checks.passed ?? dash,
+      total: checks.total === undefined ? '' : `/${checks.total}`,
+      failed:
+        checks.failed === undefined
+          ? ''
+          : t(locale, 'receipt.line.checksFailed', { failed: checks.failed, unverified: checks.unverified ?? 0 }),
+    }),
+  )
+  lines.push(t(locale, 'receipt.line.test', { value: verificationLine(result, { locale }) }))
+  lines.push(t(locale, 'receipt.line.files', { value: filesLine(extras, { locale }) }))
+  lines.push(t(locale, 'receipt.line.rework', { count: result.rework ?? 0 }))
+  lines.push(
+    t(locale, 'receipt.line.evidence', {
+      value:
+        result.evidence === '' || result.evidence === undefined
+          ? t(locale, 'receipt.evidence.missing')
+          : result.evidence,
+    }),
+  )
+  lines.push(
+    t(locale, 'receipt.line.rollback', {
+      value: extras.rollback?.detail ?? t(locale, 'receipt.rollback.unknown'),
+    }),
+  )
 
   if (typeof result.verdict === 'string' && result.verdict !== '') {
     lines.push('')
-    lines.push(`判词：${result.verdict}`)
+    lines.push(t(locale, 'receipt.line.verdict', { value: result.verdict }))
   }
   // 这些是质检给出的观察，不是「没闭环的问题」——只有返工那轮才算闭环与否。
   // 一次就过的时候把它们叫成「没闭环」，读起来像这活还有毛病没修。
   if (Array.isArray(result.issues) && result.issues.length > 0) {
     lines.push('')
-    lines.push(outcome === 'passed' || outcome === 'passed_unverified' ? '质检记下的几点：' : '还没解决的几条：')
+    lines.push(
+      t(
+        locale,
+        outcome === 'passed' || outcome === 'passed_unverified'
+          ? 'receipt.line.observations'
+          : 'receipt.line.openIssues',
+      ),
+    )
     for (const issue of result.issues.slice(0, 10)) lines.push(`  - ${issue}`)
   }
   if (typeof result.note === 'string' && result.note.trim() !== '') {
@@ -138,6 +178,6 @@ export function report(result, extras = {}) {
     lines.push(result.note.trim())
   }
   lines.push('')
-  lines.push(`下一步：${nextStepOf(outcome)}`)
+  lines.push(t(locale, 'receipt.line.next', { value: nextStepOf(outcome, { locale }) }))
   return lines.join('\n')
 }

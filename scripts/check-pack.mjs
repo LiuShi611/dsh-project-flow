@@ -15,32 +15,69 @@
  *   node scripts/check-pack.mjs <包.tgz>
  *   node scripts/check-pack.mjs            # 自动找当前目录最新的 .tgz
  */
-import { execFileSync } from 'node:child_process'
 import { readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 
 // ── 读 tar ────────────────────────────────────────────────────
+
+function parsePax(buf) {
+  const out = {}
+  const text = buf.toString('utf8')
+  let i = 0
+  while (i < text.length) {
+    const sp = text.indexOf(' ', i)
+    if (sp < 0) break
+    const len = Number.parseInt(text.slice(i, sp), 10)
+    if (!Number.isFinite(len) || len <= 0) break
+    const record = text.slice(sp + 1, i + len - 1)
+    const eq = record.indexOf('=')
+    if (eq > 0) out[record.slice(0, eq)] = record.slice(eq + 1)
+    i += len
+  }
+  return out
+}
 
 function entries(tgzPath) {
   const tar = gunzipSync(readFileSync(tgzPath))
   const out = []
   let off = 0
+  let paxNext = {}
+  let gnuLongName = ''
   while (off + 512 <= tar.length) {
     const header = tar.subarray(off, off + 512)
-    if (header.every((b) => b === 0)) break
-    const name = header.subarray(0, 100).toString('utf8').replace(/\0.*$/u, '')
+    if (header.every(b => b === 0)) break
+    const typeFlag = String.fromCharCode(header[156] || 48)
+    const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/u, '')
+    const prefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/u, '')
     const size = Number.parseInt(header.subarray(124, 136).toString('utf8').replace(/\0.*$/u, '').trim(), 8) || 0
-    if (name !== '') {
+    const dataStart = off + 512
+    const dataEnd = dataStart + size
+    const data = tar.subarray(dataStart, dataEnd)
+    off += 512 + Math.ceil(size / 512) * 512
+
+    if (typeFlag === 'x') {
+      paxNext = { ...paxNext, ...parsePax(data) }
+      continue
+    }
+    if (typeFlag === 'L') {
+      gnuLongName = data.toString('utf8').replace(/\0.*$/u, '')
+      continue
+    }
+    if (typeFlag === 'g') continue
+
+    const name = paxNext.path ?? (gnuLongName !== '' ? gnuLongName : prefix !== '' ? `${prefix}/${rawName}` : rawName)
+    paxNext = {}
+    gnuLongName = ''
+
+    if (name !== '' && typeFlag !== '5') {
+      // 无空字节的按文本扫描，覆盖 .ps1 / .sh / .ts / 无扩展名脚本等所有非二进制文件
+      const isText = !data.includes(0)
       out.push({
         name,
         size,
-        body: /\.(mjs|js|json|md|txt|yml|yaml|svg|html)$/u.test(name)
-          ? tar.subarray(off + 512, off + 512 + size).toString('utf8')
-          : null,
+        body: isText ? data.toString('utf8') : null,
       })
     }
-    off += 512 + Math.ceil(size / 512) * 512
   }
   return out
 }
@@ -56,12 +93,20 @@ const FORBIDDEN = [
   { pattern: /(^|\/)\.project-flow\//u, why: '流水运行时目录' },
   { pattern: /(^|\/)\.git\//u, why: 'git 元数据' },
   { pattern: /(^|\/)preview\//u, why: '预览图（某次任务的产物）' },
+  { pattern: /\.ps1$/iu, why: '本地 PowerShell 辅助脚本（含本机路径/发版流程）' },
+  { pattern: /(^|\/)docs\/moments-cards\//u, why: '营销导出图与 HTML 卡片' },
+  { pattern: /(^|\/)docs\/(CHANGELOG_ARCHIVE|ARTICLE)\.md$/u, why: '已在 files 排除的长文归档' },
+  { pattern: /(^|\/)scripts\/check-pack\.mjs$/u, why: '发版自检脚本本身不必入包' },
+  { pattern: /(^|\/)test-inactive-ctx\.mjs$/u, why: '临时本地复现脚本（含本机 DSH 安装路径）' },
+  { pattern: /(^|\/)_tools\//u, why: '本地重构测绘脚手架' },
+  { pattern: /(^|\/)(biome\.json|tsconfig\.json|\.editorconfig)$/u, why: '本地工程门禁配置' },
 ]
 
 /** 少一个就装不上，或者少了读者会骂。 */
 const REQUIRED = [
   'package.json',
   'index.js',
+  'core.mjs',
   'bin/flow.mjs',
   'README.md',
   'LICENSE',
@@ -77,7 +122,8 @@ const REQUIRED = [
 
 /** 包内文本里出现这些就说明有本机路径漏进去。 */
 const LEAKS = [
-  { pattern: /[A-Za-z]:\\\\?dsh-plugins/u, why: '作者本机的仓库路径' },
+  { pattern: /[A-Za-z]:[\\/]工作流[\\/]dsh-project-flow/u, why: '作者本机的仓库路径' },
+  { pattern: /[A-Za-z]:[\\/]deepseek[（(]dsh/u, why: '作者本机的 DSH 安装路径' },
   { pattern: /[A-Za-z]:[\\/]Users[\\/]ASUS/u, why: '作者本机的用户目录' },
   { pattern: /\/home\/runner\//u, why: 'CI 机器的家目录' },
   { pattern: /\/Users\/runner\//u, why: 'CI 机器的家目录（macOS）' },
@@ -87,7 +133,7 @@ const LEAKS = [
 
 function pickTgz(arg) {
   if (arg !== undefined) return arg
-  const hit = readdirSync('.').filter((f) => f.endsWith('.tgz'))
+  const hit = readdirSync('.').filter(f => f.endsWith('.tgz'))
   if (hit.length === 0) {
     console.error('当前目录没有 .tgz。先打包：npm pack，或 pnpm pack --pack-destination <目录>')
     process.exit(2)
@@ -97,7 +143,7 @@ function pickTgz(arg) {
 
 const tgz = pickTgz(process.argv[2])
 const list = entries(tgz)
-const names = list.map((e) => e.name)
+const names = list.map(e => e.name)
 
 console.log(`包里 ${names.length} 个条目：${tgz}`)
 console.log('')
@@ -106,15 +152,17 @@ const problems = []
 
 // 1. 禁项
 for (const rule of FORBIDDEN) {
-  const bad = names.filter((n) => rule.pattern.test(n))
+  const bad = names.filter(n => rule.pattern.test(n))
   if (bad.length > 0) {
-    problems.push(`不该出现：${rule.why}　→ ${bad.slice(0, 5).join(', ')}${bad.length > 5 ? ` 等 ${bad.length} 个` : ''}`)
+    problems.push(
+      `不该出现：${rule.why}　→ ${bad.slice(0, 5).join(', ')}${bad.length > 5 ? ` 等 ${bad.length} 个` : ''}`,
+    )
   }
 }
 
 // 2. 必备项
 for (const want of REQUIRED) {
-  const hit = names.some((n) => n === want || n === `package/${want}`)
+  const hit = names.some(n => n === want || n === `package/${want}`)
   if (!hit) problems.push(`缺少：${want}`)
 }
 
@@ -132,11 +180,13 @@ for (const e of list) {
 }
 
 // 5. package.json 的版本要和 tgz 文件名对得上
-const pkg = list.find((e) => e.name === 'package/package.json' || e.name === 'package.json')
+const pkg = list.find(e => e.name === 'package/package.json' || e.name === 'package.json')
 if (pkg?.body !== undefined) {
   try {
     const j = JSON.parse(pkg.body)
-    if (!tgz.includes(`-${j.version}.tgz`)) {
+    const escapedVer = String(j.version ?? '').replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+    const verPattern = new RegExp(`-${escapedVer}(?:-[0-9A-Za-z._-]+)?\\.tgz$`, 'u')
+    if (!verPattern.test(tgz)) {
       problems.push(`文件名里的版本和 package.json 对不上：${j.version} vs ${tgz}`)
     }
     if (typeof j.description === 'string' && [...j.description].length > 255) {

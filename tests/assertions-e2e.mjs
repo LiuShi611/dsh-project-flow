@@ -49,12 +49,32 @@ function fakeCtx(subagents) {
   const effects = []
   const ctx = {
     subagents,
-    tools: { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
-    systemPrompt: { section() { return () => {} }, getSectionOrder() { return 2800 } },
-    effect(fn) { effects.push(fn) },
-    inject(_names, fn) { fn({ get: () => undefined, effect: () => {} }) },
-    get() { return undefined },
-    on() { return () => {} },
+    tools: {
+      register(tool) {
+        tools.set(tool.name, tool)
+        return () => tools.delete(tool.name)
+      },
+    },
+    systemPrompt: {
+      section() {
+        return () => {}
+      },
+      getSectionOrder() {
+        return 2800
+      },
+    },
+    effect(fn) {
+      effects.push(fn)
+    },
+    inject(_names, fn) {
+      fn({ get: () => undefined, effect: () => {} })
+    },
+    get() {
+      return undefined
+    },
+    on() {
+      return () => {}
+    },
     logger: { info() {}, warn() {}, error() {} },
     root: {},
   }
@@ -76,10 +96,18 @@ const check = (label, fn) => {
   results.push({ label, ok, detail })
 }
 
-const planReply = ['```json', JSON.stringify({ plan: '把 src.txt 改成 hello world', buildTicket: '改 src.txt' }), '```'].join('\n')
+const planReply = [
+  '```json',
+  JSON.stringify({ plan: '把 src.txt 改成 hello world', buildTicket: '改 src.txt' }),
+  '```',
+].join('\n')
 const buildReply = ['```json', JSON.stringify({ summary: '改了 src.txt', files: ['src.txt'] }), '```'].join('\n')
 // 质检一律说 PASS：这一层要证明的正是「模型说 PASS 也翻不了命令的案」。
-const qaReply = ['```json', JSON.stringify({ verdict: 'PASS', reasons: ['看起来都做到了'], acceptable_risks: [] }), '```'].join('\n')
+const qaReply = [
+  '```json',
+  JSON.stringify({ verdict: 'PASS', reasons: ['看起来都做到了'], acceptable_risks: [] }),
+  '```',
+].join('\n')
 
 async function runOnce({ requirements, checks, onBuild }) {
   const base = join(tmpdir(), '工作流')
@@ -110,22 +138,25 @@ async function runOnce({ requirements, checks, onBuild }) {
   const runTool = tools.get('project_run')
   if (runTool === undefined) throw new Error('project_run 没注册上')
   const agent = { session: { header: { cwd: dir } } }
-  const value = await runTool.execute({
-    project: 'assert-demo',
-    intent: '把 src.txt 改一下，并且这件事要能被命令验',
-    requirements,
-    checks,
-    intentConfidence: 96,
-    questionsAsked: 2,
-    blindspots: {
-      permissions: '只动这个临时目录，不碰别处',
-      concurrency: '单人单次运行，不会撞车',
-      edge_cases: '任何一步失败就停下等人看',
-      stack: '纯文本改动，不加任何依赖',
-      data_flow: '读 src.txt 再写回去',
+  const value = await runTool.execute(
+    {
+      project: 'assert-demo',
+      intent: '把 src.txt 改一下，并且这件事要能被命令验',
+      requirements,
+      checks,
+      intentConfidence: 96,
+      questionsAsked: 2,
+      blindspots: {
+        permissions: '只动这个临时目录，不碰别处',
+        concurrency: '单人单次运行，不会撞车',
+        edge_cases: '任何一步失败就停下等人看',
+        stack: '纯文本改动，不加任何依赖',
+        data_flow: '读 src.txt 再写回去',
+      },
+      assumptions: [],
     },
-    assumptions: [],
-  }, { agent, signal: undefined })
+    { agent, signal: undefined },
+  )
 
   const read = async name => {
     const path = join(stateDir, name)
@@ -163,26 +194,25 @@ check('一：QA_Report.md 的 assertions 带 exit 和 stdout 尾巴', () => ({
 }))
 check('一：报告里那条断言记成 fail', () => /status: fail/u.test(s1.report))
 check('一：未过的那条进了 issues，第 3 阶才照着改', () =>
-  s1.value.issues.some(line => line.includes('第 1 条判据没过')))
+  s1.value.issues.some(line => line.includes('第 1 条判据没过')),
+)
 
 // ── 二：一条有 check、一条没有 → 没那条记 unverified，不许算 PASS ──
 
 const s2 = await runOnce({
-  requirements: [
-    `src.txt 要有 world\ncheck: ${NODE} -e "process.exit(0)"`,
-    '代码要好读',
-  ],
+  requirements: [`src.txt 要有 world\ncheck: ${NODE} -e "process.exit(0)"`, '代码要好读'],
 })
 check('二：混着写时，没 check 的那条不许算 PASS（整轮 FAIL）', () => ({
   ok: s2.value.outcome !== 'passed' && /FAIL/u.test(s2.value.verdict),
   detail: `${s2.value.outcome}｜${s2.value.verdict}`,
 }))
 check('二：报告里第 2 条记成 unverified，第 1 条记成 pass', () => ({
-  ok: /- req: 2[\s\S]{0,200}?status: unverified/u.test(s2.report) && /- req: 1[\s\S]{0,200}?status: pass/u.test(s2.report),
+  ok:
+    /- req: 2[\s\S]{0,200}?status: unverified/u.test(s2.report) &&
+    /- req: 1[\s\S]{0,200}?status: pass/u.test(s2.report),
   detail: s2.report.slice(0, 300),
 }))
-check('二：判不了的原因写进了 issues', () =>
-  s2.value.issues.some(line => line.includes('没有 check，判不了')))
+check('二：判不了的原因写进了 issues', () => s2.value.issues.some(line => line.includes('没有 check，判不了')))
 
 // ── 三：中途改判据 → 第 4 阶停机报「判据被改」────────────────
 

@@ -42,7 +42,9 @@ function fakeCtx(script, opts = {}) {
             assert.equal(name, 'session/event', '接的必须是 session/event，别的通不了')
             handlers.push(fn)
             seen.registered += 1
-            return () => { seen.unsubscribed += 1 }
+            return () => {
+              seen.unsubscribed += 1
+            }
           },
         }
         const result = (async () => {
@@ -85,10 +87,15 @@ test('tool/call 与 tool/result 真的接到了守护器上', async () => {
   ])
   const starts = []
   let ends = 0
-  const result = await runStage(ctx, options(ctx, {
-    onToolStart: label => starts.push(label),
-    onToolEnd: () => { ends += 1 },
-  }))
+  const result = await runStage(
+    ctx,
+    options(ctx, {
+      onToolStart: label => starts.push(label),
+      onToolEnd: () => {
+        ends += 1
+      },
+    }),
+  )
 
   assert.equal(result.ok, true)
   assert.deepEqual(starts, ['bash'], '工具开始要带着工具名报上来，不然熔断时不知道是哪个命令')
@@ -97,16 +104,22 @@ test('tool/call 与 tool/result 真的接到了守护器上', async () => {
 })
 
 test('别的子会话发的事件一律不算自己的', async () => {
-  const { ctx } = fakeCtx([
-    ['tool/call', { name: 'bash' }],
-    ['tool/result', { name: 'bash' }],
-    ['assistant/chunk', undefined],
-  ], { foreignEvents: true })
+  const { ctx } = fakeCtx(
+    [
+      ['tool/call', { name: 'bash' }],
+      ['tool/result', { name: 'bash' }],
+      ['assistant/chunk', undefined],
+    ],
+    { foreignEvents: true },
+  )
   const starts = []
-  const result = await runStage(ctx, options(ctx, {
-    onToolStart: label => starts.push(label),
-    onHeartbeat: () => {},
-  }))
+  const result = await runStage(
+    ctx,
+    options(ctx, {
+      onToolStart: label => starts.push(label),
+      onHeartbeat: () => {},
+    }),
+  )
 
   assert.deepEqual(starts, [], '旁边的人动一下不能把我们的心跳顶起来')
   assert.equal(result.heartbeat.events, 0, '被过滤掉的事件不该进计数')
@@ -116,10 +129,15 @@ test('一阶结束会把还没返回的工具计数清掉', async () => {
   // 只发开始不发结束：模拟被取消的长命令，它永远不会有 result
   const { ctx } = fakeCtx([['tool/call', { name: 'bash' }]])
   let resets = 0
-  const result = await runStage(ctx, options(ctx, {
-    onToolStart: () => {},
-    onToolReset: () => { resets += 1 },
-  }))
+  const result = await runStage(
+    ctx,
+    options(ctx, {
+      onToolStart: () => {},
+      onToolReset: () => {
+        resets += 1
+      },
+    }),
+  )
 
   assert.equal(result.ok, true)
   assert.equal(resets, 1, '收尾不清计数，下一阶一开场就在「在干活」状态，静默熔断等于没有')
@@ -144,7 +162,14 @@ test('外部后端的 activation 没有 session 可接，不能因此报错', as
       },
     },
   }
-  const result = await runStage(ctx, options(ctx, { onToolStart: () => { throw new Error('不该被调到') } }))
+  const result = await runStage(
+    ctx,
+    options(ctx, {
+      onToolStart: () => {
+        throw new Error('不该被调到')
+      },
+    }),
+  )
   assert.equal(result.ok, true, '没有 session 的 activation 要照常跑完，不能因为没有事件通道就失败')
   assert.deepEqual(result.heartbeat, { events: 0, tools: 0 })
 })

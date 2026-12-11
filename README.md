@@ -16,6 +16,7 @@
 - **可验证** —— 每条要求配一条能跑的 check 命令，退出码说话，不是模型自评
 - **可审计** —— 每次写文件进补丁台账，每轮的改动有快照 diff，最后出一份机器可读的完成证据包
 - **可回滚** —— 按台账精准还原（只动那一轮写过的文件），或者按快照整棵退回去
+- **上下文隔离** —— 每一阶一个全新子会话，跑完销毁；三阶之间只传磁盘文件、不传对话，而且每阶有读写白名单（实施段看不到原始意图，质检段看不到构建过程）。长任务里最贵的不是 token，是前面几轮的废话混进后面的判断，这一层就是拦这个的
 - **有上限** —— 每次 API 调用前查账，花超了硬停
 
 ## 30 秒装上，先看它能不能跑
@@ -32,26 +33,34 @@ dsh plugin --profile <你的 profile> add dsh-project-flow
 
 npm 和几个第三方目录里有名字相近的东西，不是同一个：
 
-| 包名 | 是什么 |
-|---|---|
-| `dsh-project-flow` | 这个。四阶交付控制：判据定结论、补丁台账、快照回滚、预算熔断 |
+| 包名                                 | 是什么                                                          |
+| ------------------------------------ | --------------------------------------------------------------- |
+| `dsh-project-flow`                   | 这个。四阶交付控制：判据定结论、补丁台账、快照回滚、预算熔断    |
 | `@yitian951012/dsh-project-dev-flow` | 另一个人的包，证据驱动的项目开发流程，DSH bundle + agent preset |
 
 两个都能挂进 DSH，管的事不一样：那个偏「开发流程怎么组织」，这个偏「活干完了怎么证明、出事了怎么退回去」。可以同时装，撞不上。
 
 第三方目录里如果看到 `dsh-projectflow`（没有连字符）——npm 上没有这个包名，按 `dsh-project-flow` 装。
 
-## 两种节奏
+## 三种节奏
 
 一件事该走多重的流程，取决于它有多重。
 
-| | 开几个子会话 | 适合 |
-|---|---|---|
-| `safe`（默认） | 规划、实施、质检各一个 | 长任务、要交出去的东西 |
-| `quick` | 只开实施一个 | 改一行配置、修个错别字 |
+|                | 开几个子会话           | 适合                         |
+| -------------- | ---------------------- | ---------------------------- |
+| `safe`（默认） | 规划、实施、质检各一个 | 长任务、要交出去的东西       |
+| `quick`        | 只开实施一个           | 改一行配置、修个错别字       |
+| `lite`         | 只开实施一个，且不要求判据 | 连 check 都懒得写的零星小改 |
 
 `quick` 省的是两次子会话的时间和钱，不是省掉判断：check 照样逐条跑，只要有一条没过、
 或者有要求压根没写 check，立刻退回派子会话，跟 `safe` 一样。
+
+`lite` 再轻一档，代价说清楚：它不派规划、也不派质检，验收只看两条硬东西——你在
+`Requirement.md` 里写了 `check` 就用退出码；一条都没写，它会自己去探一条现成的测试命令
+（`package.json` 的 `scripts.test`、`go.mod`、`pytest`、`Makefile` 这些）。两条都没有，
+结论标成「未验证」（`passed_unverified`），证据包里 `requirement_met` 是 `false`——
+它不会把没验过的活说成验过了。改动超过 5 个文件、或者项目自己的测试挂了，收工时还会劝你
+切回 `safe`。
 
 **第一次拿它跑东西，先设成 `quick` 试一次**——只看它能不能在你这台机器上从头走到尾，别一上来就上完整四阶。
 
@@ -59,17 +68,40 @@ npm 和几个第三方目录里有名字相近的东西，不是同一个：
 { "deliveryMode": "quick" }
 ```
 
-路径：`C:\Users\<你的用户名>\.dsh\project-flow.json`（Windows）。也可以用 `/flow-set deliveryMode=quick`。
+路径：`C:\Users\<你的用户名>\.dsh\project-flow.json`（Windows）。也可以用 `/flow-set 模式 quick`
+（或 `mode quick`）。写错的值一律退回 `safe`——宁可多跑两次子会话，也不让你以为在跑完整流程。
+
+状态栏那个浮层的顶部也有三档切换按钮，点一下就切，不用记命令。任务跑着的时候它们是灰的：
+这一轮已经按当前模式起好了子会话，中途换掉会让报告里的「节奏」和实际跑法对不上。
+
+## 换语言
+
+报告、账单、状态栏的文案有中英两套。切换：`/flow-set 语言 en`（或 `lang` / `locale`），
+也能在状态栏浮层顶上点那个小键——中文态显示 `EN`，英文态显示 `中文`。
+
+```json
+{ "locale": "en" }
+```
+
+**只翻给人看的话。** `Completion_Evidence.json` 的键名、`QA_Report.md` 的前置块字段、
+`passed` / `blocked` 这些枚举值一个字都不动——那些是契约，翻译了所有下游脚本一起坏。
+所以切成英文之后，CI 里读证据包的东西照旧能跑。
+
+`flow report --lang en` 可以临时覆盖一次，不改配置文件。写错的语言值退回中文，不退回英文。
+
+**点按钮不会往对话里写东西。** 浮层上那些按钮（切语言、切模式、停止、看花费）都是界面动作，
+结果只显示在浮层下方一行「完成」，不进聊天记录。手打 `/flow-set` 这类命令照旧留痕——
+那是你主动发起的，该有记录。
 
 ## 四个阶段
 
 **第 1 阶 · 需求** —— 在主对话里问清楚：你要什么、五个盲区各是什么结论、能写成命令的判据有哪些。没问够就拒绝开跑，详情见 [anchors/intent-gate.md](docs/anchors/intent-gate.md)。
 
-**第 2 阶 · 规划** —— 独立子会话，只读 `Requirement.md`，产出 `Plan.md`。`quick` 模式下这一步跳过，任务书直接取 `Requirement.md` 原文。
+**第 2 阶 · 规划** —— 独立子会话，只读 `Requirement.md`，产出 `Plan.md`。`quick` 和 `lite` 模式下这一步跳过，任务书直接取 `Requirement.md` 原文。
 
 **第 3 阶 · 实施** —— 独立子会话，只读 `Plan.md`（返工时加读上一轮 `QA_Report.md`），写代码 + `Execution_Log.md`。每次写文件都进补丁台账。
 
-**第 4 阶 · 质检** —— 独立子会话，先由插件自己跑 `Requirement.md` 里的 `check` 命令看退出码，再让模型读 diff 判。判 FAIL 时产出带编号的问题清单，第 3 阶只修没闭环的那几条。`quick` 模式下，如果每条要求都有 check 且全过，这一步不派子会话，直接按退出码判。
+**第 4 阶 · 质检** —— 独立子会话，先由插件自己跑 `Requirement.md` 里的 `check` 命令看退出码，再让模型读 diff 判。判 FAIL 时产出带编号的问题清单，第 3 阶只修没闭环的那几条。`quick` 模式下，如果每条要求都有 check 且全过，这一步不派子会话，直接按退出码判；`lite` 模式下一律不派，结论只来自判据或探测到的测试命令。
 
 阶与阶之间靠磁盘上的文件交接，所以进程崩了、插件重载了都能 `project_resume` 原地接着跑。
 
@@ -96,12 +128,12 @@ PASS｜停在第 4 阶
 
 **验收是三态，不合并成一个 PASS：**
 
-| 结论 | 什么意思 | CLI 退出码 |
-|---|---|---|
-| `passed` | 质检过了，外部测试真跑过且退出码 0 | 0 |
-| `passed_unverified` | 质检和判据都过了，但没有可跑的外部测试 | 0 |
-| `test_failed` | 质检说做完了，但项目自己的测试退出码非 0 | 1 |
-| `blocked` | 有要求没写 check，判不了，停机等补判据 | 1 |
+| 结论                | 什么意思                                 | CLI 退出码 |
+| ------------------- | ---------------------------------------- | ---------- |
+| `passed`            | 质检过了，外部测试真跑过且退出码 0       | 0          |
+| `passed_unverified` | 质检和判据都过了，但没有可跑的外部测试   | 0          |
+| `test_failed`       | 质检说做完了，但项目自己的测试退出码非 0 | 1          |
+| `blocked`           | 有要求没写 check，判不了，停机等补判据   | 1          |
 
 以前只有「PASS / 不是 PASS」两档，于是「质检过了、测试退出码 3」也会打一个 PASS，报告上同时印着「PASS」和「测试未通过」——一个卖「完成证据」的工具自己出这种矛盾结论，是产品问题不是排版问题。现在测试挂了一定叫 `test_failed`，绝不会被印成通过。
 
@@ -115,16 +147,16 @@ PASS｜停在第 4 阶
 
 Node 20+、DSH 0.2.0+。本机开发用 `file:` 装的要注意：pnpm 落地时是**复制**不是软链，改完源码得同步到 `node_modules` 副本再重载插件。
 
-| | 状态 |
-|---|---|
-| Node 20 / 22 | 支持，CI 在 Windows 和 Linux 上都跑 48 套测试 |
-| Node 24 | 没验过 |
-| DSH 0.2.0+ | 支持 |
-| Windows | 主力开发环境，中文路径 / 长路径 / 盘符 / 尾随分隔符都有回归 |
-| Linux | CI 覆盖 |
-| macOS | 只有一个外部数据点（issue #1，已修），没做完整实测 |
-| git | 回滚需要；没有也能跑，只是结论里写「快照不可用」 |
-| Codex CLI | 只在用 `flow` 命令时需要（DSH 插件模式不用） |
+|              | 状态                                                        |
+| ------------ | ----------------------------------------------------------- |
+| Node 20 / 22 | 支持，CI 在 Windows 和 Linux 上都跑 80 套测试               |
+| Node 24      | 没验过                                                      |
+| DSH 0.2.0+   | 支持                                                        |
+| Windows      | 主力开发环境，中文路径 / 长路径 / 盘符 / 尾随分隔符都有回归 |
+| Linux        | CI 覆盖                                                     |
+| macOS        | 只有一个外部数据点（issue #1，已修），没做完整实测          |
+| git          | 回滚需要；没有也能跑，只是结论里写「快照不可用」            |
+| Codex CLI    | 只在用 `flow` 命令时需要（DSH 插件模式不用）                |
 
 ## 在 DSH 之外跑（Codex CLI）
 
@@ -162,7 +194,7 @@ PASS｜停在第 4 阶
   回滚：可用，4 张快照
 ```
 
-常用参数：`--model`（留空用 codex 自己的配置）、`--sandbox read-only|workspace-write|danger-full-access`（默认 workspace-write）、`--mode safe|quick`、`--max-rework`、`--strict-verification`、`--allow-unverified`。
+常用参数：`--model`（留空用 codex 自己的配置）、`--sandbox read-only|workspace-write|danger-full-access`（默认 workspace-write）、`--mode safe|quick|lite`、`--max-rework`、`--strict-verification`、`--allow-unverified`。
 
 `--dry-run` 只检查环境，不起子会话、不花钱。
 
@@ -185,6 +217,10 @@ codex 自己会报真实 token 用量，跟插件的字符估算一起打印出�
 **这个上限是调用前熔断，不是绝对封顶。** 超了之后不再起新的子会话，但正在跑的那一轮会跑完——所以实际花掉的钱可能比上限多一点。写成「封顶」是不诚实的。
 
 超限之后**不做故障复核**：复核问的是「活干完了没有」，预算超限问的是「还能不能再花」，产物刚好达标也照样停。这一轮已经写下的东西留着，回滚或继续由你决定。
+
+**这个上限的作用域是「一个进程」，不是「每个项目」。** `budgetUsd: 1` 同时跑两个项目，全局可花是 $1，不是 $2——两个项目加入同一个共享池，每次调用前既查自己那份、也查池子总量。项目收工自动退出池子，下一个项目不会背着前面花掉的钱。详情见 [docs/COST.md](docs/COST.md#作用域一个进程一个总数不是每个项目各一份)。
+
+配一个不合法的值（负数 / NaN / 字符串）不会让项目起不来：这一轮按默认 $10 管着跑，并在 run.log 写明「预算要是一个非负数字（0 表示不限）」。
 
 证据包里 `cost_incurred.budget` 四个数分开摆：
 
@@ -223,32 +259,32 @@ flow report --format json         # 原样吐证据包
 
 ### 工具
 
-| 工具 | 作用 |
-|---|---|
-| `project_run` | 跑第 2–4 阶 |
-| `project_resume` | 接续被中断的项目，已过的段不重做 |
-| `project_status` | 看跑到第几阶；不带项目名就列全部 |
-| `project_context` | 取这个目录上次确认过的五格结论，开新任务前先看，能沿用就别再问 |
-| `project_doctor` | 体检遗留锁、坏状态；`fix: true` 才动手 |
-| `project_snapshots` | 列快照与每轮动了哪些文件 |
-| `project_rollback` | 回滚。`full` 整棵 / `precise` 那轮动过的 / `ledger` 按台账只撤自己写过的 |
-| `project_models` | 看四阶各用什么模型、自愈与快照参数 |
-| `project_set_model` | 改某阶模型，立即生效 |
+| 工具                | 作用                                                                     |
+| ------------------- | ------------------------------------------------------------------------ |
+| `project_run`       | 跑第 2–4 阶                                                              |
+| `project_resume`    | 接续被中断的项目，已过的段不重做                                         |
+| `project_status`    | 看跑到第几阶；不带项目名就列全部                                         |
+| `project_context`   | 取这个目录上次确认过的五格结论，开新任务前先看，能沿用就别再问           |
+| `project_doctor`    | 体检遗留锁、坏状态；`fix: true` 才动手                                   |
+| `project_snapshots` | 列快照与每轮动了哪些文件                                                 |
+| `project_rollback`  | 回滚。`full` 整棵 / `precise` 那轮动过的 / `ledger` 按台账只撤自己写过的 |
+| `project_models`    | 看四阶各用什么模型、自愈与快照参数                                       |
+| `project_set_model` | 改某阶模型，立即生效                                                     |
 
 ### 斜杠命令
 
-| 命令 | 作用 |
-|---|---|
-| `/flow 你的任务` | 开工作模式 |
-| `/flow-status` | 跑到第几阶、返工几次、上次断在哪 |
-| `/flow-stop [项目]` | 停，进度存盘 |
-| `/flow-continue [项目]` | 从断点接着跑 |
-| `/flow-resume 项目` | 接续被中断的项目 |
-| `/flow-doctor [fix]` | 体检，加 `fix` 才动手 |
-| `/flow-snapshots 项目` | 有哪些快照可回滚 |
-| `/flow-set 阶段 模型` | 改某阶模型，不重启 |
-| `/flow-models` | 看模型分工与参数 |
-| `/flow-cost` | 看这个项目按模型分账的花费 |
+| 命令                    | 作用                             |
+| ----------------------- | -------------------------------- |
+| `/flow 你的任务`        | 开工作模式                       |
+| `/flow-status`          | 跑到第几阶、返工几次、上次断在哪 |
+| `/flow-stop [项目]`     | 停，进度存盘                     |
+| `/flow-continue [项目]` | 从断点接着跑                     |
+| `/flow-resume 项目`     | 接续被中断的项目                 |
+| `/flow-doctor [fix]`    | 体检，加 `fix` 才动手            |
+| `/flow-snapshots 项目`  | 有哪些快照可回滚                 |
+| `/flow-set 阶段 模型`   | 改某阶模型，不重启               |
+| `/flow-models`          | 看模型分工与参数                 |
+| `/flow-cost`            | 看这个项目按模型分账的花费       |
 
 ## 目录门控
 
@@ -258,11 +294,11 @@ flow report --format json         # 原样吐证据包
 
 想让目录边界硬一点就设 `flowGate: strict`——那时只认「工作流」目录，不在那儿会拒绝并告诉你去哪。也可以用 `flowRoot` 填绝对路径把工作流固定到一个地方；`flowRoot` 只影响「该去哪」，不拦别处。
 
-| `flowGate` | 行为 |
-|---|---|
-| `off`（默认） | 不拦，任何目录都能开 |
-| `auto` | 认得出「工作流」目录就用它，认不出也不拦 |
-| `strict` | 只认「工作流」目录，别处拒绝 |
+| `flowGate`    | 行为                                     |
+| ------------- | ---------------------------------------- |
+| `off`（默认） | 不拦，任何目录都能开                     |
+| `auto`        | 认得出「工作流」目录就用它，认不出也不拦 |
+| `strict`      | 只认「工作流」目录，别处拒绝             |
 
 ## 每阶用什么模型
 
@@ -312,16 +348,18 @@ phases:
 
 说清楚比说漂亮重要。`flow.yaml` 能改的是**每阶读哪些文件、写哪些文件、中间插几个阶段**，别的都不在里面：
 
-| 键 | 真实行为 |
-|---|---|
+| 键                 | 真实行为                                                                                                         |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------- |
 | `reads` / `writes` | 决定这一阶的 prompt 里列哪些文件、产物该叫什么名。**不会**自动把模型输出存成 `writes` 里写的文件——那是模型自己写 |
-| `instructions` | 中间阶段的活怎么干，原文进 prompt |
-| `model` | 这一阶用哪个模型 |
-| `gate.kind` | **只实现了 `artifact_present`**（跑完检查 `writes` 里的文件在不在）。写别的直接报错 |
-| `gate.on_fail` | 质检判 FAIL 后回到哪个环节 |
-| `gate.max_rework` | 这一阶最多返工几次 |
+| `instructions`     | 中间阶段的活怎么干，原文进 prompt                                                                                |
+| `model`            | 这一阶用哪个模型                                                                                                 |
+| `gate.kind`        | **只实现了 `artifact_present`**（跑完检查 `writes` 里的文件在不在）。写别的直接报错                              |
+| `gate.max_rework`  | 质检这一阶最多返工几次。不写用配置里的 `maxRework`；写了就盖过它（显式传的 `maxRework` 仍然优先）                |
+| `gate.on_fail`     | **只接受指向第 3 个环节（实施段）**。执行器只有「质检 FAIL → 回实施重做」这一条返工路径，指到别处直接报错       |
 
-不支持、写了会报错的：`on_success`、`on_gate_fail`（执行器没有跨环节跳转）、`gate.kind: intent / assertions_exit_zero / verdict`（分别在 `project_run` 参数、`Requirement.md` 的 check、质检返工流程里，不在 flow.yaml）。
+`gate.on_fail` 那一行以前写的是「质检判 FAIL 后回到哪个环节」，读起来像是可以随便指。实际不是：返工循环按**位置**认阶段（前三个是需求/规划/实施，最后一个是质检），代码里没有别处可跳。现在写成别的环节会在校验期就拒跑，报错说清执行器能做什么——比留一个「改了它也不生效」的旋钮好。
+
+不支持、写了会报错的：`on_success`、`on_gate_fail`（执行器没有跨环节跳转）、`gate.kind: intent / assertions_exit_zero / verdict`（分别在 `project_run` 参数、`Requirement.md` 的 check、质检返工流程里，不在 flow.yaml）。`limits.max_total_tokens` 也报错（总预算闸没实现，要卡预算用 `~/.dsh/project-flow.json` 里的 `budgetUsd`）。
 
 配置写错直接拒跑，报错带行号。没有 `flow.yaml` 时行为和不配时一模一样。
 
@@ -337,36 +375,36 @@ phases:
 
 在 `cordis.patch.yml` 里改，或者运行时用 `/flow-set`。
 
-| 键 | 默认 | 作用 |
-|---|---|---|
-| `provider` | `spawn` | 默认子会话后端 |
-| `planModel` / `buildModel` / `checkModel` | 空 | 四阶模型。**留空继承主对话** |
-| `planProvider` / `buildProvider` / `checkProvider` | 空 | 各阶后端，留空用上面的 `provider` |
-| `maxRework` | `2` | 最多返工几次 |
-| `maxConcurrentProjects` | `2` | 同时跑几个项目 |
-| `maxStageRetries` | `2` | 单阶异常后额外重试几次 |
-| `stageRetryDelayMs` | `3000` | 重试基础间隔，第 n 次等 n 倍 |
-| `stageTimeoutMs` | `900000` | 单阶截止，毫秒，0 不限 |
-| `staleLockMs` | `1800000` | 锁心跳多久没更新算崩溃遗留 |
-| `snapshotEnabled` | `true` | 关掉就没有回滚 |
-| `snapshotExcludes` | 空 | 额外排除规则，逗号或换行分隔 |
-| `snapshotKeep` | `40` | 只留最近几张快照，更老的截掉。`0` = 不截断 |
-| `flowRoot` | 空 | 工作流放哪。空 = 当前工作区下的 `工作流`（系统盘上会自动挪到别的盘） |
-| `flowGate` | `off` | 目录门控：`off` / `auto` / `strict` |
-| `autoCreateFlowDir` | `true` | `strict` 下第一次开工自动建「工作流」目录 |
-| `intentGate` | `off` | 意图门控前置拦截：`off` / `enforce`。`enforce` 时自查表没过，推进类工具一律拦 |
-| `watchdogEnabled` | `true` | 守护器总开关 |
-| `maxRepeatErrors` | `3` | 同一个错出现几次判死循环 |
-| `silentMsPlan` / `silentMsBuild` / `silentMsCheck` | `300000` / `900000` / `900000` | 各阶静默多久判挂死 |
-| `budgetUsd` | `10` | 累计花费上限（美元，可填小数）。Codex 模式优先用宿主实报的 token；宿主不提供 usage 时退回字符估算。两者取大的那个去比，**每次调用前**查一次 |
-| `priceTable` | 空 | 价目表 JSON，`{"模型":{"input":0.14,"output":0.28}}` |
-| `checkAllowedCommands` | 空 | 额外放行的判据命令，**只能加不能减** |
-| `checkStrictEval` | `false` | 连 `node -e` / `python -c` 也拒。默认放行——那是写轻量判据的常见写法 |
-| `checkTimeoutMs` | `120000` | 单条判据超时 |
-| `testCommand` | `auto` | 证据包里那条外部测试命令 |
-| `testTimeoutMs` | `600000` | 测试命令超时 |
-| `allowUnverified` | `false` | 没有一条 check 时按模型判断算过。默认关，纯文档类项目才打开 |
-| `cnyRate` | `7` | 汇率，可填小数 |
+| 键                                                 | 默认                           | 作用                                                                                                                                        |
+| -------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `provider`                                         | `spawn`                        | 默认子会话后端                                                                                                                              |
+| `planModel` / `buildModel` / `checkModel`          | 空                             | 四阶模型。**留空继承主对话**                                                                                                                |
+| `planProvider` / `buildProvider` / `checkProvider` | 空                             | 各阶后端，留空用上面的 `provider`                                                                                                           |
+| `maxRework`                                        | `2`                            | 最多返工几次                                                                                                                                |
+| `maxConcurrentProjects`                            | `2`                            | 同时跑几个项目                                                                                                                              |
+| `maxStageRetries`                                  | `2`                            | 单阶异常后额外重试几次                                                                                                                      |
+| `stageRetryDelayMs`                                | `3000`                         | 重试基础间隔，第 n 次等 n 倍                                                                                                                |
+| `stageTimeoutMs`                                   | `900000`                       | 单阶截止，毫秒，0 不限                                                                                                                      |
+| `staleLockMs`                                      | `1800000`                      | 锁心跳多久没更新算崩溃遗留                                                                                                                  |
+| `snapshotEnabled`                                  | `true`                         | 关掉就没有回滚                                                                                                                              |
+| `snapshotExcludes`                                 | 空                             | 额外排除规则，逗号或换行分隔                                                                                                                |
+| `snapshotKeep`                                     | `40`                           | 只留最近几张快照，更老的截掉。`0` = 不截断                                                                                                  |
+| `flowRoot`                                         | 空                             | 工作流放哪。空 = 当前工作区下的 `工作流`（系统盘上会自动挪到别的盘）                                                                        |
+| `flowGate`                                         | `off`                          | 目录门控：`off` / `auto` / `strict`                                                                                                         |
+| `autoCreateFlowDir`                                | `true`                         | `strict` 下第一次开工自动建「工作流」目录                                                                                                   |
+| `intentGate`                                       | `off`                          | 意图门控前置拦截：`off` / `enforce`。`enforce` 时自查表没过，推进类工具一律拦                                                               |
+| `watchdogEnabled`                                  | `true`                         | 守护器总开关                                                                                                                                |
+| `maxRepeatErrors`                                  | `3`                            | 同一个错出现几次判死循环                                                                                                                    |
+| `silentMsPlan` / `silentMsBuild` / `silentMsCheck` | `300000` / `900000` / `900000` | 各阶静默多久判挂死                                                                                                                          |
+| `budgetUsd`                                        | `10`                           | 累计花费上限（美元，可填小数，0 = 不限）。作用域是**整个进程**：并发多项目共用一份总数，不是每个项目各一份。Codex 模式优先用宿主实报的 token；宿主不提供 usage 时退回字符估算。两者取大的那个去比，**每次调用前**查一次 |
+| `priceTable`                                       | 空                             | 价目表 JSON，`{"模型":{"input":0.14,"output":0.28}}`                                                                                        |
+| `checkAllowedCommands`                             | 空                             | 额外放行的判据命令，**只能加不能减**                                                                                                        |
+| `checkStrictEval`                                  | `false`                        | 连 `node -e` / `python -c` 也拒。默认放行——那是写轻量判据的常见写法                                                                         |
+| `checkTimeoutMs`                                   | `120000`                       | 单条判据超时                                                                                                                                |
+| `testCommand`                                      | `auto`                         | 证据包里那条外部测试命令                                                                                                                    |
+| `testTimeoutMs`                                    | `600000`                       | 测试命令超时                                                                                                                                |
+| `allowUnverified`                                  | `false`                        | 没有一条 check 时按模型判断算过。默认关，纯文档类项目才打开                                                                                 |
+| `cnyRate`                                          | `7`                            | 汇率，可填小数                                                                                                                              |
 
 注意：包里的 `cordis.patch.yml` 只放「换台机器也成立」的默认值，模型名和路径一律留空。你自己的设置写进 `~/.dsh/project-flow.json`（优先级更高），或者用 `/flow-set`——别改包里那份，升级会覆盖。
 
@@ -374,7 +412,8 @@ phases:
 
 下面是最常被问到的几条。**完整清单——明确的取舍、已知的洞、没验过的——见 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)。**
 
-- **没有长期运行样本。** 有 48 套测试（单元、端到端、CLI、打包内容），也在真 Codex 上跑通过两条完整的四阶流水；但没跑过连续多小时、多项目并行、反复中断续跑那种生产级样本。长时间跑下来会不会在锁、状态文件、快照仓上出问题，现在没法打包票。碰到就报 issue，附 `flow doctor` 的输出。
+- **只有回放版长期运行样本，没有真模型多小时样本。** 有 80 套测试（单元、端到端、CLI、打包内容），也在真 Codex 上跑通过两条完整的四阶流水，并跑通了一次完整的 8 小时回放压测（`npm run soak`：480 分钟、436 轮、2 项目并行、120/120 次中断续跑全部成功，锁残留 0、`state.json` 损坏 0、RSS 48.1 → 50.5 MB）；但还没跑过连续多小时**真调模型**的多项目并发样本。长时间跑下来在真实模型后端上会不会出现新状况，碰到就报 issue，附 `flow doctor` 的输出。
+- **分批实施只在「预计改动超过 15 个文件」时才启动，而且它没有解决规模问题。** 规划段给出每个文件属于哪一批、每批自己怎么验之后，实施段会一批一个子会话地做，每批做完先跑这批自己的 verify，一批写坏了只撤这一批。但 150 文件那种规模实测四阶仍然没走完过（[docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) 有明细）——分批降低的是「一处错全盘重来」的概率，不是把大活变成小活。要改二十个文件以上的活，仍然建议按目录或按模块拆成几个项目先后跑。这条不是硬限制：代码里不拦，超了不会报错，只是没有成功样本。
 - 回滚需要 git。没有 git 时流水照跑，只是每次结论里写「快照不可用」。
 - 自愈只管「没跑完」，管不了「跑完了但做错了」。后者是回滚和质检的事。
 - 判据只能验「跑得起来」，验不了「逻辑对不对」。测试本身写错的那种拦不住。
@@ -391,11 +430,11 @@ phases:
 
 现在分两种情况：
 
-| 情况 | 结果 |
-|---|---|
-| 一条 check 都没有 | 跑完，`outcome` 是 `passed_unverified`，判词明写「未验证」，证据包里 `requirement_met` 仍是 `false` |
-| 一部分有、一部分没有 | 仍然不合格。你已经在写判据了，漏掉的那条是真漏 |
-| 全部有且都过 | 正常走 `passed` |
+| 情况                 | 结果                                                                                                |
+| -------------------- | --------------------------------------------------------------------------------------------------- |
+| 一条 check 都没有    | 跑完，`outcome` 是 `passed_unverified`，判词明写「未验证」，证据包里 `requirement_met` 仍是 `false` |
+| 一部分有、一部分没有 | 仍然不合格。你已经在写判据了，漏掉的那条是真漏                                                      |
+| 全部有且都过         | 正常走 `passed`                                                                                     |
 
 降级之后它会在跑的结尾告诉你能补什么：探测一下这个目录里有没有现成的测试命令（`npm test`、`pytest`、`go test` 这些），有就把命令直接写给你。
 
@@ -408,7 +447,7 @@ phases:
 三条同时满足才发：
 
 1. **判定逻辑连续 4 周无回归**——没有新的「假通过」或「误伤」报告。修 bug 不算回归，改口径算。
-2. **soak test 通过**——`npm run soak` 连续 8 小时、2 项目并行、中断率 25%，锁残留 0、`state.json` 损坏 0。脚本已经有了，还没人真跑过一次完整的 8 小时。
+2. **soak test 通过**——`npm run soak` 连续 8 小时、2 项目并行、中断率 25%，锁残留 0、`state.json` 损坏 0。**已通过（2026-12-08 实测）**：480 分钟共 436 轮（316 `passed` / 120 `stopped`）、120 次中断续跑 120/120 成功、锁残留 0、`state.json` 损坏 0、RSS 48.1 → 50.5 MB（+2.4 MB）。
 3. **文档口径冻结**——`docs/anchors/` 八篇和实现对得上，连续两个版本不用改文档追代码。
 
 第 3 条难在「不用改」：0.14.4 刚改了六处文档和实现对不上，说明前面没对齐。从这一版起算。
@@ -421,7 +460,7 @@ phases:
 
 ```sh
 npm i        # 装 peer 依赖 @deepseek-ai/schemastery（公共 registry 有，约 1 MB）
-npm test     # 48 套，一条命令跑完
+npm test     # 80 套，一条命令跑完
 ```
 
 `npm i` 不能省。`index.js` 要从仓库里 import schemastery，缺它会有二十几套报 `ERR_MODULE_NOT_FOUND`——那个报错长得像代码坏了，实际只是没装。`tests/run-all.mjs` 开头会先按 Node 的解析规则试着解析一次，缺就直接告诉你下一步，不用等二十套各报一遍。
@@ -430,7 +469,7 @@ npm test     # 48 套，一条命令跑完
 
 `npm run bench` 是 9 份回归语料，验的是判定逻辑有没有漂。
 
-**`npm run soak` 是长时间压力测试**，专门补「没有长期运行样本」这个缺口：连续跑几小时、两个项目并行、按概率把流水打断再续跑，看锁会不会残留、`state.json` 会不会坏、内存会不会爬。子会话由脚本回放，不调模型、不花钱，但一轮要七八秒（时间都花在快照上）。
+**`npm run soak` 是长时间压力测试**，用来验证锁、状态文件、快照仓与内存稳定性：连续跑几小时、两个项目并行、按概率把流水打断再续跑，看锁会不会残留、`state.json` 会不会坏、内存会不会爬。子会话由脚本回放，不调模型、不花钱，但一轮要七八秒（时间都花在快照上）。
 
 ```sh
 npm run soak                                  # 默认 8 小时、2 项目、25% 中断
@@ -448,7 +487,7 @@ node scripts/soak.mjs --interrupt-rate 1      # 每轮都打断，专门压 stop
 PF_LIVE_DIR=D:\path\to\installed\dsh-project-flow node tests/run-all.mjs
 ```
 
-**48 套只有一个来源。** 早先包内一份、开发仓库根又一份（多几套验补丁链一致性的），那套补丁脚手架已经删了，现在只有 `tests/run-all.mjs` 这个入口——包里和仓库里跑出来的是同一份。
+**80 套只有一个来源。** 早先包内一份、开发仓库根又一份（多几套验补丁链一致性的），那套补丁脚手架已经删了，现在只有 `tests/run-all.mjs` 这个入口——包里和仓库里跑出来的是同一份。
 
 ## 改代码时怎么验
 
@@ -479,28 +518,28 @@ ui/           注入给模型的系统提示
 
 ## 细节去哪看
 
-| 想知道的 | 看这里 |
-|---|---|
-| 为什么四阶要隔离 | [adr/0001](docs/adr/0001-four-stage-isolation.md) |
-| 为什么传文件不传对话 | [adr/0002](docs/adr/0002-file-handoff-not-context.md) |
-| 意图门控怎么算的 | [anchors/intent-gate.md](docs/anchors/intent-gate.md) |
-| 每阶读什么、为什么 | [anchors/file-whitelist.md](docs/anchors/file-whitelist.md) |
-| 为什么不信模型自述 | [adr/0003](docs/adr/0003-diff-over-self-report.md) |
-| 问题清单怎么开关单 | [anchors/issue-loop.md](docs/anchors/issue-loop.md) |
-| 断言、白名单、防篡改 | [anchors/assertion-exec.md](docs/anchors/assertion-exec.md) |
-| 补丁台账与回滚 | [anchors/patch-ledger.md](docs/anchors/patch-ledger.md) |
-| 守护器三道闸 | [anchors/watchdog.md](docs/anchors/watchdog.md) |
-| 钱怎么算的 | [anchors/cost-accounting.md](docs/anchors/cost-accounting.md) |
-| 分档到底省多少（三组数字） | [docs/COST.md](docs/COST.md) |
-| 审美体系、桌面工具、换行当 | [docs/FEATURES.md](docs/FEATURES.md) |
-| 完整用法 | [docs/USAGE.md](docs/USAGE.md) |
-| 原生 Codex 与这套流程的对比实验 | [docs/BENCHMARK.md](docs/BENCHMARK.md) |
-| 装不上 / 跑不起来 / 结果不对 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
-| 有哪些已知的洞和取舍 | [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) |
-| 想提 issue 或 PR | [CONTRIBUTING.md](CONTRIBUTING.md) |
-| 能投入多少、什么条件下会停更 | [docs/MAINTAINERS.md](docs/MAINTAINERS.md) |
-| 第三方目录的提交文案 | [docs/LISTINGS.md](docs/LISTINGS.md) |
-| 发现安全问题 | [SECURITY.md](SECURITY.md) |
+| 想知道的                        | 看这里                                                        |
+| ------------------------------- | ------------------------------------------------------------- |
+| 为什么四阶要隔离                | [adr/0001](docs/adr/0001-four-stage-isolation.md)             |
+| 为什么传文件不传对话            | [adr/0002](docs/adr/0002-file-handoff-not-context.md)         |
+| 意图门控怎么算的                | [anchors/intent-gate.md](docs/anchors/intent-gate.md)         |
+| 每阶读什么、为什么              | [anchors/file-whitelist.md](docs/anchors/file-whitelist.md)   |
+| 为什么不信模型自述              | [adr/0003](docs/adr/0003-diff-over-self-report.md)            |
+| 问题清单怎么开关单              | [anchors/issue-loop.md](docs/anchors/issue-loop.md)           |
+| 断言、白名单、防篡改            | [anchors/assertion-exec.md](docs/anchors/assertion-exec.md)   |
+| 补丁台账与回滚                  | [anchors/patch-ledger.md](docs/anchors/patch-ledger.md)       |
+| 守护器三道闸                    | [anchors/watchdog.md](docs/anchors/watchdog.md)               |
+| 钱怎么算的                      | [anchors/cost-accounting.md](docs/anchors/cost-accounting.md) |
+| 分档到底省多少（三组数字）      | [docs/COST.md](docs/COST.md)                                  |
+| 审美体系、桌面工具、换行当      | [docs/FEATURES.md](docs/FEATURES.md)                          |
+| 完整用法                        | [docs/USAGE.md](docs/USAGE.md)                                |
+| 原生 Codex 与这套流程的对比实验 | [docs/BENCHMARK.md](docs/BENCHMARK.md)                        |
+| 装不上 / 跑不起来 / 结果不对    | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)            |
+| 有哪些已知的洞和取舍            | [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)                  |
+| 想提 issue 或 PR                | [CONTRIBUTING.md](CONTRIBUTING.md)                            |
+| 能投入多少、什么条件下会停更    | [docs/MAINTAINERS.md](docs/MAINTAINERS.md)                    |
+| 第三方目录的提交文案            | [docs/LISTINGS.md](docs/LISTINGS.md)                          |
+| 发现安全问题                    | [SECURITY.md](SECURITY.md)                                    |
 
 ## 用过之后
 

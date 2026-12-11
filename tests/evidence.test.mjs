@@ -84,12 +84,14 @@ test('有快照时按 numstat 给出每个文件的行数', async () => {
       stdout: '12\t3\tsrc/a.js\n0\t5\told.js\n7\t0\tnew.js\n',
     }
   }
-  const rows = await collectFileChanges(fakeGit, [
-    { before: 'c1', after: 'c2' },
-  ], [])
+  const rows = await collectFileChanges(fakeGit, [{ before: 'c1', after: 'c2' }], [])
   assert.equal(rows.length, 3)
   assert.deepEqual(rows[0], {
-    path: 'src/a.js', change: 'modified', added_lines: 12, deleted_lines: 3, measured: true,
+    path: 'src/a.js',
+    change: 'modified',
+    added_lines: 12,
+    deleted_lines: 3,
+    measured: true,
   })
   assert.equal(rows[1].change, 'deleted')
   assert.equal(rows[2].change, 'added')
@@ -124,10 +126,14 @@ test('多轮返工取第一轮前 / 最后一轮后，累加结果', async () =>
     seen = args
     return { ok: true, stdout: '1\t1\tx.js\n' }
   }
-  await collectFileChanges(fakeGit, [
-    { before: 'r1-before', after: 'r1-after' },
-    { before: 'r2-before', after: 'r2-after' },
-  ], [])
+  await collectFileChanges(
+    fakeGit,
+    [
+      { before: 'r1-before', after: 'r1-after' },
+      { before: 'r2-before', after: 'r2-after' },
+    ],
+    [],
+  )
   assert.ok(seen.includes('r1-before'))
   assert.ok(seen.includes('r2-after'))
 })
@@ -202,8 +208,10 @@ test('token 换算成美元和人民币', () => {
 
 test('汇率非法就退回默认，不产生 NaN', () => {
   const cost = costOf({
-    inputTokens: 1_000_000, outputTokens: 0,
-    pricing: { input: 1, output: 0 }, cnyRate: 'abc',
+    inputTokens: 1_000_000,
+    outputTokens: 0,
+    pricing: { input: 1, output: 0 },
+    cnyRate: 'abc',
   })
   assert.ok(Number.isFinite(cost.estimated_cny))
   assert.equal(cost.cny_rate, 7.2)
@@ -235,9 +243,11 @@ test('五个必填字段齐全', async () => {
 
 test('requirement_met 直接来自 exit code', async () => {
   assert.equal((await buildEvidence(sample())).requirement_met, true)
-  const failed = await buildEvidence(sample({
-    test: { command: 'pnpm test', ran: true, ok: false, exitCode: 1, durationMs: 900, reason: 'exit code 1' },
-  }))
+  const failed = await buildEvidence(
+    sample({
+      test: { command: 'pnpm test', ran: true, ok: false, exitCode: 1, durationMs: 900, reason: 'exit code 1' },
+    }),
+  )
   assert.equal(failed.requirement_met, false)
   assert.equal(failed.requirement_source.exit_code, 1)
 })
@@ -261,16 +271,18 @@ test('DSH 侧拿不到用量时写 null，不写 0', async () => {
 })
 
 test('宿主报了真实用量：原样记下来，标出来源', async () => {
-  const ev = await buildEvidence(sample({
-    execution: {
-      host: 'codex',
-      host_version: 'codex-cli 0.173.0-alpha.4.1',
-      model: '',
-      sandbox: 'workspace-write',
-      mode: 'safe',
-      usage: { input: 111456, output: 1900, cached: 68736, turns: 3 },
-    },
-  }))
+  const ev = await buildEvidence(
+    sample({
+      execution: {
+        host: 'codex',
+        host_version: 'codex-cli 0.173.0-alpha.4.1',
+        model: '',
+        sandbox: 'workspace-write',
+        mode: 'safe',
+        usage: { input: 111456, output: 1900, cached: 68736, turns: 3 },
+      },
+    }),
+  )
   assert.equal(ev.execution.host, 'codex')
   assert.equal(ev.execution.host_version, 'codex-cli 0.173.0-alpha.4.1')
   assert.equal(ev.execution.sandbox, 'workspace-write')
@@ -285,13 +297,17 @@ test('宿主报了真实用量：原样记下来，标出来源', async () => {
 
 test('有真账时 note 换成对照口径，算出估算只占实报多少', async () => {
   // 用真跑那次的数：插件按字符估 2213，codex 实报 113356，约合 2%。
-  const ev = await buildEvidence(sample({
-    cost: costOf({ inputTokens: 2000, outputTokens: 213, pricing: { input: 0.14, output: 0.28 }, cnyRate: 7.2 }),
-    execution: {
-      host: 'codex', host_version: 'codex-cli 0.173.0', mode: 'safe',
-      usage: { input: 111456, output: 1900, cached: 68736, turns: 3 },
-    },
-  }))
+  const ev = await buildEvidence(
+    sample({
+      cost: costOf({ inputTokens: 2000, outputTokens: 213, pricing: { input: 0.14, output: 0.28 }, cnyRate: 7.2 }),
+      execution: {
+        host: 'codex',
+        host_version: 'codex-cli 0.173.0',
+        mode: 'safe',
+        usage: { input: 111456, output: 1900, cached: 68736, turns: 3 },
+      },
+    }),
+  )
   const note = ev.cost_incurred.precision_note
   assert.match(note, /宿主报了真实用量/u)
   assert.match(note, /113356 token/u)
@@ -302,20 +318,26 @@ test('有真账时 note 换成对照口径，算出估算只占实报多少', as
 })
 
 test('用量字段名两种写法都认（input / input_tokens）', async () => {
-  const snake = await buildEvidence(sample({
-    execution: { host: 'codex', usage: { input_tokens: 100, output_tokens: 20, cached_input_tokens: 5, turns: 1 } },
-  }))
-  const short = await buildEvidence(sample({
-    execution: { host: 'codex', usage: { input: 100, output: 20, cached: 5, turns: 1 } },
-  }))
+  const snake = await buildEvidence(
+    sample({
+      execution: { host: 'codex', usage: { input_tokens: 100, output_tokens: 20, cached_input_tokens: 5, turns: 1 } },
+    }),
+  )
+  const short = await buildEvidence(
+    sample({
+      execution: { host: 'codex', usage: { input: 100, output: 20, cached: 5, turns: 1 } },
+    }),
+  )
   assert.deepEqual(snake.execution.usage, short.execution.usage)
   assert.equal(snake.execution.usage.input_tokens, 100)
 })
 
 test('用量全是 0 时当成没数据，不伪造一份 0 消耗', async () => {
-  const ev = await buildEvidence(sample({
-    execution: { host: 'codex', usage: { input: 0, output: 0, cached: 0, turns: 0 } },
-  }))
+  const ev = await buildEvidence(
+    sample({
+      execution: { host: 'codex', usage: { input: 0, output: 0, cached: 0, turns: 0 } },
+    }),
+  )
   assert.equal(ev.execution.usage, null)
 })
 
@@ -361,9 +383,13 @@ test('预算那格写明是调用前熔断，不是绝对封顶', async () => {
 })
 
 test('宿主没报用量时，usd_from_actual_tokens 是 null 不是 0', async () => {
-  const b = (await buildEvidence(sample({
-    budget: { ...BUDGET, actual_usd: null, basis: 'estimated' },
-  }))).cost_incurred.budget
+  const b = (
+    await buildEvidence(
+      sample({
+        budget: { ...BUDGET, actual_usd: null, basis: 'estimated' },
+      }),
+    )
+  ).cost_incurred.budget
   assert.equal(b.usd_from_actual_tokens, null)
   assert.equal(b.enforced_basis, 'estimated')
 })
@@ -379,39 +405,73 @@ test('retry_count 拆开三来源', async () => {
 })
 
 test('一次跑通时 retry_count.total 必须是 0，不能把首次调用算成重试', async () => {
-  const ev = await buildEvidence(sample({
-    counters: { stageRetries: 0, stageCalls: 3, byStage: { plan: 0, build: 0, check: 0 }, reworks: 0, rollbacks: 0 },
-  }))
+  const ev = await buildEvidence(
+    sample({
+      counters: { stageRetries: 0, stageCalls: 3, byStage: { plan: 0, build: 0, check: 0 }, reworks: 0, rollbacks: 0 },
+    }),
+  )
   assert.equal(ev.retry_count.total, 0)
   assert.equal(ev.retry_count.stage_calls, 3)
 })
 
 test('max_rework_reached 只在真用满时才是 true', async () => {
-  assert.equal((await buildEvidence(sample({
-    counters: { stageRetries: 0, stageCalls: 3, byStage: { plan: 0, build: 0, check: 0 }, reworks: 0, rollbacks: 0, maxReworkReached: false },
-  }))).retry_count.max_rework_reached, false)
-  assert.equal((await buildEvidence(sample({
-    counters: { stageRetries: 0, stageCalls: 6, byStage: { plan: 0, build: 0, check: 0 }, reworks: 2, rollbacks: 0, maxReworkReached: true },
-  }))).retry_count.max_rework_reached, true)
+  assert.equal(
+    (
+      await buildEvidence(
+        sample({
+          counters: {
+            stageRetries: 0,
+            stageCalls: 3,
+            byStage: { plan: 0, build: 0, check: 0 },
+            reworks: 0,
+            rollbacks: 0,
+            maxReworkReached: false,
+          },
+        }),
+      )
+    ).retry_count.max_rework_reached,
+    false,
+  )
+  assert.equal(
+    (
+      await buildEvidence(
+        sample({
+          counters: {
+            stageRetries: 0,
+            stageCalls: 6,
+            byStage: { plan: 0, build: 0, check: 0 },
+            reworks: 2,
+            rollbacks: 0,
+            maxReworkReached: true,
+          },
+        }),
+      )
+    ).retry_count.max_rework_reached,
+    true,
+  )
 })
 
 test('风险合并 QA 报告与假设妥协并去重', async () => {
-  const ev = await buildEvidence(sample({
-    qa: { verdict: 'PASS', reasons: [], acceptableRisks: ['同一个', '只有一条'] },
-    assumptions: ['同一个', '另一条'],
-  }))
+  const ev = await buildEvidence(
+    sample({
+      qa: { verdict: 'PASS', reasons: [], acceptableRisks: ['同一个', '只有一条'] },
+      assumptions: ['同一个', '另一条'],
+    }),
+  )
   assert.equal(ev.remaining_risks.length, 3)
   assert.equal(ev.risk_sources.from_qa_report, 2)
   assert.equal(ev.risk_sources.from_assumptions, 2)
 })
 
 test('文件汇总行数正确，二进制让 measured 为 false', async () => {
-  const ev = await buildEvidence(sample({
-    files: [
-      { path: 'a.js', change: 'modified', added_lines: 10, deleted_lines: 2, measured: true },
-      { path: 'b.png', change: 'added', added_lines: null, deleted_lines: null, measured: false },
-    ],
-  }))
+  const ev = await buildEvidence(
+    sample({
+      files: [
+        { path: 'a.js', change: 'modified', added_lines: 10, deleted_lines: 2, measured: true },
+        { path: 'b.png', change: 'added', added_lines: null, deleted_lines: null, measured: false },
+      ],
+    }),
+  )
   assert.equal(ev.files_summary.count, 2)
   assert.equal(ev.files_summary.added_lines, 10)
   assert.equal(ev.files_summary.measured, false)
@@ -445,9 +505,12 @@ test('猜测试命令：有 test_*.py 就走 unittest discover，且不带引号
 test('猜测试命令：package.json 里的占位脚本不算测试', async () => {
   const dir = join(sandbox, 'probe-node')
   await mkdir(dir, { recursive: true })
-  await writeFile(join(dir, 'package.json'), JSON.stringify({
-    scripts: { test: 'echo "Error: no test specified" && exit 1' },
-  }))
+  await writeFile(
+    join(dir, 'package.json'),
+    JSON.stringify({
+      scripts: { test: 'echo "Error: no test specified" && exit 1' },
+    }),
+  )
   const none = await detectTestCommand(dir)
   assert.notEqual(none.command, 'npm test')
   await writeFile(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'vitest run' } }))
@@ -578,11 +641,18 @@ test('摘要一行一件事，便于塞进返回值', async () => {
 //   2. 消耗是插件按字符估的，必须写明，别和 codex 实报用量混成一份账单。
 
 test('摘要：没配 testCommand 时写「未跑」并给出原因，不写「未通过」', async () => {
-  const ev = await buildEvidence(sample({
-    test: {
-      command: '', ran: false, ok: false, exitCode: null, durationMs: 0, reason: '没有配置 testCommand',
-    },
-  }))
+  const ev = await buildEvidence(
+    sample({
+      test: {
+        command: '',
+        ran: false,
+        ok: false,
+        exitCode: null,
+        durationMs: 0,
+        reason: '没有配置 testCommand',
+      },
+    }),
+  )
   // 证据包本身的语义不变：没跑就是没达成要求，质检可以照样 PASS
   assert.equal(ev.requirement_met, false)
   assert.equal(ev.requirement_source.ran, false)
@@ -596,9 +666,11 @@ test('摘要：没配 testCommand 时写「未跑」并给出原因，不写「�
 })
 
 test('摘要：真实失败仍写「未通过」并带真实 exit 码，不被未跑分支吞掉', async () => {
-  const ev = await buildEvidence(sample({
-    test: { command: 'pnpm test', ran: true, ok: false, exitCode: 1, durationMs: 900, reason: 'exit code 1' },
-  }))
+  const ev = await buildEvidence(
+    sample({
+      test: { command: 'pnpm test', ran: true, ok: false, exitCode: 1, durationMs: 900, reason: 'exit code 1' },
+    }),
+  )
   const line = evidenceSummary(ev, '/tmp/x.json')
   assert.match(line, /测试 未通过/u)
   assert.match(line, /测试 未通过（exit 1）/u)
@@ -606,9 +678,11 @@ test('摘要：真实失败仍写「未通过」并带真实 exit 码，不被�
 })
 
 test('摘要：没有 note 时兜底写「没有配置 testCommand」', async () => {
-  const ev = await buildEvidence(sample({
-    test: { command: '', ran: false, ok: false, exitCode: null, durationMs: 0 },
-  }))
+  const ev = await buildEvidence(
+    sample({
+      test: { command: '', ran: false, ok: false, exitCode: null, durationMs: 0 },
+    }),
+  )
   const line = evidenceSummary(ev, '/tmp/x.json')
   assert.match(line, /测试 未跑（原因：没有配置 testCommand）/u)
 })

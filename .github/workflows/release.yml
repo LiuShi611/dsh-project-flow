@@ -1,0 +1,88 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  verify:
+    name: 发版前全量门禁
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 校验 tag 与 package.json 版本一致
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "::error::Tag 版本 ($TAG_VER) 与 package.json ($PKG_VER) 不一致"
+            exit 1
+          fi
+
+      - name: 零依赖纯引擎直跑校验
+        run: |
+          node -e "import('./core.mjs').then(() => import('./index.js'))"
+          node bench/run.mjs
+
+      - name: 装开发依赖
+        run: npm install --no-audit --no-fund --no-package-lock
+
+      - name: 静态门禁（Lint / Format / Typecheck）
+        run: |
+          npm run lint
+          npm run format:check
+          npm run typecheck
+
+      - name: 全量测试
+        run: npm test
+
+      - name: 打包与包内容校验
+        run: |
+          npm pack --pack-destination .
+          node scripts/check-pack.mjs "$(ls *.tgz | head -1)"
+
+  publish:
+    name: OIDC 发布到 npm 并生成 GitHub Release
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: "https://registry.npmjs.org"
+
+      - name: 打包与自检
+        run: |
+          npm pack --pack-destination .
+          TGZ="$(ls *.tgz | head -1)"
+          node scripts/check-pack.mjs "$TGZ"
+          sha256sum "$TGZ" > SHA256SUMS.txt
+          echo "TGZ=$TGZ" >> "$GITHUB_ENV"
+
+      - name: 发布（npm Trusted Publishing / OIDC Provenance）
+        run: npm publish "$TGZ" --provenance --access public
+
+      - name: 上传 Release 资产与校验和
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ${{ env.TGZ }}
+            SHA256SUMS.txt

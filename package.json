@@ -1,13 +1,20 @@
 {
   "name": "dsh-project-flow",
-  "version": "0.14.4",
+  "version": "0.15.0",
   "private": false,
   "description": "Delivery control for AI agents: exit-code checks decide the verdict, exact rollback, spend capped before each call.",
   "type": "module",
   "scripts": {
     "bench": "node bench/run.mjs",
+    "check:arch": "node scripts/check-arch.mjs",
+    "check:pack": "node scripts/check-pack.mjs",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "lint": "biome lint .",
+    "prepublishOnly": "npm run lint && npm run format:check && npm run typecheck && npm run check:arch && npm run bench && npm test",
     "soak": "node scripts/soak.mjs",
-    "test": "node tests/run-all.mjs"
+    "test": "node tests/run-all.mjs",
+    "typecheck": "node scripts/typecheck.mjs"
   },
   "main": "index.js",
   "author": {
@@ -18,7 +25,10 @@
   "copyright": "Copyright © 2026 刘适",
   "dependencies": {},
   "devDependencies": {
-    "@deepseek-ai/schemastery": "^3.19.0"
+    "@biomejs/biome": "^2.6.10",
+    "@deepseek-ai/schemastery": "^3.19.0",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
   },
   "homepage": "https://github.com/LiuShi611/dsh-project-flow",
   "repository": {
@@ -50,6 +60,8 @@
   },
   "exports": {
     ".": "./index.js",
+    "./core": "./core.mjs",
+    "./schema": "./config/schema.mjs",
     "./client": {
       "default": "./client.js"
     },
@@ -63,8 +75,10 @@
     "bench/e2e/run.mjs",
     "bench/e2e/tasks/",
     "scripts/soak.mjs",
+    "scripts/typecheck.mjs",
     "tests/*.mjs",
     "index.js",
+    "core.mjs",
     "client.js",
     "shared/",
     "state/",

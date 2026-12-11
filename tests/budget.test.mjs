@@ -14,9 +14,7 @@ import assert from 'node:assert/strict'
 import { pathToFileURL } from 'node:url'
 import { sibling } from './paths.mjs'
 
-const mod = await import(
-  pathToFileURL(sibling('watchdog.mjs')).href + `?t=${Date.now()}`
-)
+const mod = await import(pathToFileURL(sibling('watchdog.mjs')).href + `?t=${Date.now()}`)
 const { BudgetBreaker, FAULT } = mod
 
 // 100 万 token 正好对上单价，算起来好核对。
@@ -133,7 +131,10 @@ test('估算没超但实报超了，照样熔断 —— 这是这次改动的核
   b.countInput(2500)
   assert.ok(b.spentUsd < 0.5, '估算这一侧确实没超')
   b.syncActual({ input: 1_000_000, output: 100_000, cached: 0, turns: 3 })
-  assert.throws(() => b.assert(), error => error.code === FAULT.BUDGET)
+  assert.throws(
+    () => b.assert(),
+    error => error.code === FAULT.BUDGET,
+  )
 })
 
 test('两边都没超就不抛', () => {

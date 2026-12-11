@@ -24,8 +24,12 @@ const child = spawn(process.execPath, [bench], {
 })
 
 let text = ''
-child.stdout.on('data', chunk => { text += chunk })
-child.stderr.on('data', chunk => { text += chunk })
+child.stdout.on('data', chunk => {
+  text += chunk
+})
+child.stderr.on('data', chunk => {
+  text += chunk
+})
 child.on('close', code => {
   console.log(text.trimEnd())
   process.exit(code === 0 ? 0 : 1)

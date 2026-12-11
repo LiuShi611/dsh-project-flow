@@ -18,7 +18,7 @@
 
 **中文**
 
-> 把一件事拆成需求、规划、实施、质检四段，每段开独立子会话、只传文件不传对话。要求配可执行的判据命令，退出码说了算；每次写文件进补丁台账，回滚只动真写过的路径；每轮留快照 diff，最后出机器可读的完成证据包。两种节奏：quick 只开一个子会话，safe 走完整四阶。也能在 DSH 之外用 Codex CLI 跑。
+> 把一件事拆成需求、规划、实施、质检四段，每段开独立子会话、只传文件不传对话。要求配可执行的判据命令，退出码说了算；每次写文件进补丁台账，回滚只动真写过的路径；每轮留快照 diff，最后出机器可读的完成证据包。三档节奏：lite 连判据都不用写（没验就标未验证，不装通过）、quick 只开一个子会话、safe 走完整四阶。也能在 DSH 之外用 Codex CLI 跑。
 
 **English**
 
@@ -32,7 +32,7 @@
 >
 > 四阶隔离靠文件交接，不靠上下文继承——上一阶的猜测不会被下一阶当成事实。要求本身打架时质检只报一条，不然下一轮怎么做都过不了。
 >
-> 两种节奏：quick 只开一个子会话，适合改一行配置；safe 走完整四阶，每个阶段单独把关。也能在 DSH 之外用 Codex CLI 跑同一套流水。
+> 三档节奏：lite 连判据都不用写，它自己去探一条现成的测试命令，探不到就标「未验证」而不是装通过；quick 只开一个子会话，适合改一行配置；safe 走完整四阶，每个阶段单独把关。也能在 DSH 之外用 Codex CLI 跑同一套流水。
 
 **English**
 
@@ -40,7 +40,7 @@
 >
 > Stages are isolated by file handoff, not context inheritance — a guess made in one stage is not inherited as a fact by the next. When two requirements contradict each other, QA reports one issue instead of producing a pair that cannot both be satisfied.
 >
-> Two paces: quick runs a single subagent for small edits, safe runs four gated stages. It also runs outside DSH on top of the Codex CLI.
+> Three paces: lite skips planning and QA entirely and falls back to whatever test command it can find — if there is none, the result is marked unverified instead of faked as a pass. quick runs a single subagent for small edits. safe runs four gated stages. It also runs outside DSH on top of the Codex CLI.
 
 ## 通用元信息
 
@@ -49,7 +49,7 @@
 | 名称 | dsh-project-flow |
 | 仓库 | https://github.com/LiuShi611/dsh-project-flow |
 | npm | https://www.npmjs.com/package/dsh-project-flow |
-| 当前版本 | 0.14.4 |
+| 当前版本 | 0.15.0 |
 | 分类 | workflow / 工作流 |
 | 许可 | PolyForm Small Business 1.0.0（100 人以下且年收入 < 100 万美元可免费商用） |
 | 安装 | `dsh plugin --profile <你的 profile> add dsh-project-flow` |
@@ -60,7 +60,7 @@
 
 ### dshfind
 
-现状是错的：写着「作者尚未发布到 npm」、版本 0.3.0、0 star。三样都不对——npm 上是 0.14.4，star 数是 0 但那不是「未发布」的意思。
+现状是错的：写着「作者尚未发布到 npm」、版本 0.3.0、0 star。三样都不对——npm 上是 0.15.0，star 数是 0 但那不是「未发布」的意思。
 
 要改的三处：
 
@@ -70,7 +70,7 @@
 
 如果站点只能提 issue 让维护者改，就用下面这段：
 
-> 这个条目的信息过时了：插件早在 2026-11-25 就发布到 npm（包名 `dsh-project-flow`，当前 0.14.4），页面上的「作者尚未发布到 npm」和版本 0.3.0 都需要更新。描述也可以换成现在的能力（判据退出码定结论、补丁台账精准回滚、机器可读证据包）。仓库：https://github.com/LiuShi611/dsh-project-flow
+> 这个条目的信息过时了：插件早在 2026-11-25 就发布到 npm（包名 `dsh-project-flow`，当前 0.15.0），页面上的「作者尚未发布到 npm」和版本 0.3.0 都需要更新。描述也可以换成现在的能力（判据退出码定结论、补丁台账精准回滚、机器可读证据包）。仓库：https://github.com/LiuShi611/dsh-project-flow
 
 ### dsh.so / dpharness
 
@@ -84,5 +84,5 @@
 
 - **别用 marketing 腔**。「革命性」「颠覆」「重新定义」这类词在这几个目录里普遍，但用了反而显得没内容。就事说事。
 - **别写数字承诺**。「提升 10 倍效率」这种没有依据，被追问就尴尬。
-- **版本号要写对**。现在写 0.14.4，发新版后记得回来改，或者写「见 npm」。
+- **版本号要写对**。现在写 0.15.0，发新版后记得回来改，或者写「见 npm」。
 - **同一个描述别投太多家**。几个目录的内容一样会被搜索引擎判重复，挑重点的两三家更新就行。

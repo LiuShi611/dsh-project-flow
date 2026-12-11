@@ -59,7 +59,12 @@ test('普通事件不算工具边界，但类型要认得出来', () => {
 })
 
 test('带 dispatch 的那几种不算工具开始——它们跟 tool/result 不保证一对一', () => {
-  for (const type of ['tool/ptc-dispatch', 'tool/ptc-dispatch-start', 'tool/code-dispatch', 'tool/code-dispatch-start']) {
+  for (const type of [
+    'tool/ptc-dispatch',
+    'tool/ptc-dispatch-start',
+    'tool/code-dispatch',
+    'tool/code-dispatch-start',
+  ]) {
     const parsed = parseSessionEvent([SESSION, { type }], SESSION)
     assert.equal(parsed.toolStart, false, `${type} 记了会泄漏计数，泄漏会让后面整阶的静默熔断失效`)
   }
@@ -77,5 +82,9 @@ test('事件缺 type、缺 data、甚至不是对象，都不能抛', () => {
 test('工具名可以从 data.tool / 顶层 name 取到', () => {
   assert.equal(parseSessionEvent([SESSION, { type: 'tool/call', data: { tool: 'pwsh' } }], SESSION).label, 'pwsh')
   assert.equal(parseSessionEvent([SESSION, { type: 'tool/call', name: 'read' }], SESSION).label, 'read')
-  assert.equal(parseSessionEvent([SESSION, { type: 'tool/call', data: { name: 123 } }], SESSION).label, '', '名字不是字符串时给空串，别把 123 塞进提示里')
+  assert.equal(
+    parseSessionEvent([SESSION, { type: 'tool/call', data: { name: 123 } }], SESSION).label,
+    '',
+    '名字不是字符串时给空串，别把 123 塞进提示里',
+  )
 })

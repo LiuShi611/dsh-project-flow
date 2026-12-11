@@ -18,7 +18,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const { LivenessProbe, Watchdog, FAULT } = await import(pathToFileURL(sibling('watchdog.mjs')).href + `?t=${Date.now()}`)
+const { LivenessProbe, Watchdog, FAULT } = await import(
+  pathToFileURL(sibling('watchdog.mjs')).href + `?t=${Date.now()}`
+)
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -28,7 +30,9 @@ test('没有任何活动信号时，超窗口照样判静默挂死', async () =>
   const probe = new LivenessProbe({
     cwd,
     windowMs: 400,
-    onSilent: seconds => { fired = seconds },
+    onSilent: seconds => {
+      fired = seconds
+    },
   })
   try {
     // 窗口 400ms，等下 1200ms，中间既无写文件也无 touch
@@ -46,7 +50,9 @@ test('持续 touch 时绝不判死——这正是本次修的洞', async () => {
   const probe = new LivenessProbe({
     cwd,
     windowMs: 400,
-    onSilent: seconds => { fired = seconds },
+    onSilent: seconds => {
+      fired = seconds
+    },
   })
   try {
     // 总时长 1600ms，是窗口的 4 倍；每 100ms 顶一次心跳，模拟子会话一直吐 token
@@ -67,7 +73,9 @@ test('touch 停止后仍然会判死——不会因为 touch 过就永久免疫'
   const probe = new LivenessProbe({
     cwd,
     windowMs: 400,
-    onSilent: seconds => { fired = seconds },
+    onSilent: seconds => {
+      fired = seconds
+    },
   })
   try {
     probe.touch()

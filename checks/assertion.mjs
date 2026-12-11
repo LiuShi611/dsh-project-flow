@@ -25,9 +25,12 @@ export function gateAssertions(assertions, requirementCount) {
   // （或者调用方没传），于是 failed / unverified / uncovered 全是空，
   // 三个条件都不成立，**空集直接判 PASS**。加上 list.length === 0 堵住这个口子：
   // 什么都没验过，就没有「通过」可言。
-  const verdict = failed.length > 0
-    ? 'FAIL'
-    : (unverified.length > 0 || uncovered.length > 0 || list.length === 0) ? 'UNVERIFIED' : 'PASS'
+  const verdict =
+    failed.length > 0
+      ? 'FAIL'
+      : unverified.length > 0 || uncovered.length > 0 || list.length === 0
+        ? 'UNVERIFIED'
+        : 'PASS'
   return {
     verdict,
     failed,
@@ -44,8 +47,8 @@ export function describeAssertions(gate) {
   const lines = [
     '## 插件自己跑过的断言（这部分不是模型判断，是命令的退出码）',
     '',
-    `结论：${gate.verdict}｜共 ${gate.total} 条要求，有判据 ${gate.checked} 条，过 ${gate.passed.length} 条，`
-      + `未过 ${gate.failed.length} 条，判不了 ${gate.unverified.length + gate.uncovered.length} 条`,
+    `结论：${gate.verdict}｜共 ${gate.total} 条要求，有判据 ${gate.checked} 条，过 ${gate.passed.length} 条，` +
+      `未过 ${gate.failed.length} 条，判不了 ${gate.unverified.length + gate.uncovered.length} 条`,
   ]
   if (gate.checked === 0) {
     lines.push('', '这次一条 check 都没有：所有要求都是 unverified，按规矩不能算 PASS。')
@@ -55,7 +58,16 @@ export function describeAssertions(gate) {
     lines.push('', `- 第 ${item.req} 条：${item.cmd}`, `  退出码 ${item.exit ?? '?'}，用时 ${item.durationMs}ms`)
     if (item.timeout === true) lines.push('  超时被收掉（timeout: true）')
     const tail = String(item.stdoutTail ?? '').trim()
-    if (tail !== '') lines.push('  输出的尾巴：', '  ```', ...tail.split(/\r?\n/u).slice(-15).map(line => `  ${line}`), '  ```')
+    if (tail !== '')
+      lines.push(
+        '  输出的尾巴：',
+        '  ```',
+        ...tail
+          .split(/\r?\n/u)
+          .slice(-15)
+          .map(line => `  ${line}`),
+        '  ```',
+      )
   }
   for (const item of gate.unverified) {
     lines.push('', `- 第 ${item.req} 条：没有 check，判不了（unverified）`)
@@ -110,4 +122,3 @@ export function renderQaFrontMatter(meta = {}) {
   lines.push('---')
   return lines.join('\n')
 }
-

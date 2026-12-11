@@ -16,13 +16,13 @@
         # ── 四阶模型：默认全部留空 ──
         # 留空 = 子会话继承主对话当前用的模型，你在界面顶部切哪个就跟着用哪个。
         # 想单独指定就写模型名，或用 /flow-set 实施 <模型>。
-        intentModel: ''
-        planModel: ''
-        buildModel: ''
-        checkModel: ''
-        planProvider: ''
-        buildProvider: ''
-        checkProvider: ''
+        intentModel: ""
+        planModel: ""
+        buildModel: ""
+        checkModel: ""
+        planProvider: ""
+        buildProvider: ""
+        checkProvider: ""
         maxRework: 2
         maxConcurrentProjects: 2
         maxStageRetries: 2
@@ -30,11 +30,11 @@
         stageTimeoutMs: 900000
         staleLockMs: 1800000
         snapshotEnabled: true
-        snapshotExcludes: ''
+        snapshotExcludes: ""
         # ── 目录 ──
         # flowRoot 留空 = 跟着当前工作区走；该放哪由 flowRootOf 决定
         # （系统盘上会自动挪到别的盘）。填绝对路径就把工作流固定到一个地方。
-        flowRoot: ''
+        flowRoot: ""
         # 目录门控：off（默认，不拦）/ auto / strict（只认「工作流」目录）。
         flowGate: off
 
@@ -70,7 +70,7 @@
         # 价目表 JSON，键是模型名，值是每百万 token 的美元价：
         #   '{"hy4flash":{"input":0.14,"output":0.28}}'
         # 留空则按最贵一档兜底估算，宁可估高
-        priceTable: ''
+        priceTable: ""
 
         # ── 完成证据包 Completion_Evidence.json ──
         # requirement_met 只看这条命令的 exit code，跑通必须配。

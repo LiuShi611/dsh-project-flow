@@ -19,30 +19,20 @@
  */
 
 /** 分数门槛，和插件里原有的 INTENT_CONFIDENCE_FLOOR 对齐。 */
-export const SCORE_FLOOR = 95
-
 /**
- * 一条结论最少要几个字（去掉标点空白后算）。
+ * 门控的共享常量住在 shared/：分数门槛、五个维度、维度 key。
  *
- * 这是为了拦住把「已确认」「OK」「无问题」写进去凑数的——代码判不了
- * 文字有没有营养，但能判它够不够长。6 个字已经是很松的下限，
- * 认真写一句结论随手就超过。
+ * 为什么不在这个文件里定义：分层规则要求 shared/ 不依赖上层，而
+ * shared/constants.mjs 要用 SCORE_FLOOR 和 DIMENSIONS。放在这里定义、
+ * 让 shared 反过来 import 上层，那条规则就破了。真正住处是 shared/intent.mjs。
+ *
+ * 这个文件仍然原样导出它们（下面那行 re-export），所以老调用方一行都不用改。
+ * 注意 import 与 export 是两件事：`export … from` 不会在本模块里建本地绑定，
+ * 而这个文件自己要读 SCORE_FLOOR，所以两条都得写。
  */
-export const MIN_CONCLUSION_LENGTH = 6
+import { DIMENSION_KEYS, DIMENSIONS, MIN_CONCLUSION_LENGTH, SCORE_FLOOR, isFillerConclusion } from './shared/intent.mjs'
 
-/**
- * 五个核心维度。顺序即输出顺序，UI 和提示词都按这个来。
- * key 用英文，方便模型稳定输出；给人看的中文名放 label。
- */
-export const DIMENSIONS = [
-  { key: 'permissions', label: '权限', hint: '谁来做、要不要授权、账号和凭证归谁、有没有动不到的东西' },
-  { key: 'concurrency', label: '并发', hint: '同时几个人用、会不会撞车、要不要排队或加锁、量级多大' },
-  { key: 'edge_cases', label: '异常边界', hint: '出错怎么办、空数据、超时、重试、失败能不能回滚' },
-  { key: 'stack', label: '技术栈', hint: '用什么语言框架、跑在哪、能不能加依赖、跟现有代码怎么接' },
-  { key: 'data_flow', label: '数据流向', hint: '数据从哪来到哪去、存哪儿、谁能读、要不要脱敏或留存' },
-]
-
-export const DIMENSION_KEYS = DIMENSIONS.map(d => d.key)
+export { DIMENSION_KEYS, DIMENSIONS, MIN_CONCLUSION_LENGTH, SCORE_FLOOR } from './shared/intent.mjs'
 
 /**
  * 就绪度评估的输入结构。
@@ -90,7 +80,7 @@ export function extractReadiness(text) {
     try {
       return JSON.parse(trimmed.slice(start, end + 1))
     } catch {
-      continue
+      // ignore invalid JSON candidate
     }
   }
   return undefined
@@ -109,9 +99,24 @@ export function normalizeLine(value, cap = 200) {
  * 空串不算；去掉空白和标点后不够 MIN_CONCLUSION_LENGTH 个字也不算——
  * 「已确认。」这类凑数的话在这一步就被拦下，而不是等质检才发现。
  */
-export function isFilled(line) {
+/**
+ * 这条结论算不算「真的写了」。
+ *
+ * 三道，一道比一道严：
+ *   1. 空串不算；
+ *   2. 去掉空白和标点后不够 MIN_CONCLUSION_LENGTH 个字不算——「已确认。」这类
+ *      凑数的话在这一步就被拦下；
+ *   3. **基本只由套话构成**的不算（RT-011 / RT-003）：「已确认没问题」六个字，
+ *      正好越过门槛；`aaaaaaaaaaaa`、同一句复制五遍、「权限相关的事情都已经
+ *      确认过了」也一样。判据在 `isFillerConclusion`。
+ *
+ * @param {string} line
+ * @param {string} [dimensionLabel] 这一维度的中文名。给了就能判「照抄维度名」。
+ */
+export function isFilled(line, dimensionLabel) {
   if (line === '') return false
-  return line.replace(/[\s\p{P}]/gu, '').length >= MIN_CONCLUSION_LENGTH
+  if (line.replace(/[\s\p{P}]/gu, '').length < MIN_CONCLUSION_LENGTH) return false
+  return isFillerConclusion(line, { dimensionLabel }) !== true
 }
 
 /**
@@ -126,17 +131,17 @@ export function isFilled(line) {
  *   lines 归一化后的结论（键永远是五个维度）；empty 是没写的；vague 是写了但太笼统的。
  */
 export function blindspotGaps(blindspots) {
-  const record = blindspots !== null && typeof blindspots === 'object' && !Array.isArray(blindspots)
-    ? blindspots
-    : {}
+  const record = blindspots !== null && typeof blindspots === 'object' && !Array.isArray(blindspots) ? blindspots : {}
   const lines = {}
   const empty = []
   const vague = []
   for (const dim of DIMENSIONS) {
     const line = normalizeLine(record[dim.key])
     lines[dim.key] = line
+    // 把维度名一起传下去：`权限相关的事情都已经确认过了` 这种照抄维度名的填充，
+    // 只有知道这一维叫什么才判得出来。
     if (line === '') empty.push(dim.key)
-    else if (!isFilled(line)) vague.push(dim.key)
+    else if (!isFilled(line, dim.label)) vague.push(dim.key)
   }
   return { lines, empty, vague, gaps: empty.length + vague.length }
 }
@@ -164,14 +169,16 @@ function normalizeList(value, cap = 12) {
 
 /** 判断一个对象是不是已经裁决过的 verdict。 */
 function isVerdict(value) {
-  return value !== null
-    && typeof value === 'object'
-    && typeof value.ready === 'boolean'
-    && typeof value.uiState === 'string'
-    && typeof value.score === 'number'
-    && Array.isArray(value.emptyBlindspots)
-    && Array.isArray(value.vagueBlindspots)
-    && Array.isArray(value.assumptions)
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof value.ready === 'boolean' &&
+    typeof value.uiState === 'string' &&
+    typeof value.score === 'number' &&
+    Array.isArray(value.emptyBlindspots) &&
+    Array.isArray(value.vagueBlindspots) &&
+    Array.isArray(value.assumptions)
+  )
 }
 
 /**
@@ -179,7 +186,7 @@ function isVerdict(value) {
  *
  * @returns {{
  *   ready:boolean, score:number|null, floor:number,
- *   blindspots:Record<string,string>, emptyBlindspots:string[],
+ *   blindspots:Record<string,string>, emptyBlindspots:string[], vagueBlindspots:string[],
  *   emptyLabels:string[], assumptions:string[], reason:string, uiState:string,
  *   unmet:string[]
  * }}
@@ -202,7 +209,8 @@ export function evaluateReadiness(raw) {
       emptyLabels: DIMENSIONS.map(d => d.label),
       assumptions: [],
       unmet: ['还没有交需求完备度自查表'],
-      reason: '模型没有交《需求完备度自查表》。先让它输出包含 score、blindspots、assumptions 的 JSON，再谈能不能进下一步。',
+      reason:
+        '模型没有交《需求完备度自查表》。先让它输出包含 score、blindspots、assumptions 的 JSON，再谈能不能进下一步。',
       uiState: 'missing',
     }
   }
@@ -253,8 +261,12 @@ export function evaluateReadiness(raw) {
   const gapsPresent = emptyBlindspots.length > 0 || vagueBlindspots.length > 0
 
   if (scoreShort) unmet.push(`score 只有 ${score ?? '（缺失）'}，没到 ${SCORE_FLOOR}`)
-  if (emptyBlindspots.length > 0) unmet.push(`这 ${emptyBlindspots.length} 个维度还没有结论：${emptyBlindspots.map(dimensionLabel).join('、')}`)
-  if (vagueBlindspots.length > 0) unmet.push(`这 ${vagueBlindspots.length} 个维度写得太笼统，要说具体结论：${vagueBlindspots.map(dimensionLabel).join('、')}`)
+  if (emptyBlindspots.length > 0)
+    unmet.push(`这 ${emptyBlindspots.length} 个维度还没有结论：${emptyBlindspots.map(dimensionLabel).join('、')}`)
+  if (vagueBlindspots.length > 0)
+    unmet.push(
+      `这 ${vagueBlindspots.length} 个维度写得太笼统，要说具体结论：${vagueBlindspots.map(dimensionLabel).join('、')}`,
+    )
 
   if (scoreShort || gapsPresent) {
     return {
@@ -282,9 +294,10 @@ export function evaluateReadiness(raw) {
     emptyLabels: [],
     assumptions,
     unmet: [],
-    reason: assumptions.length === 0
-      ? `分数 ${score} 达标，五个盲区全部有结论，门控已解锁。`
-      : `分数 ${score} 达标，五个盲区全部有结论，门控已解锁；另有 ${assumptions.length} 条假设妥协，验收时要逐条核。`,
+    reason:
+      assumptions.length === 0
+        ? `分数 ${score} 达标，五个盲区全部有结论，门控已解锁。`
+        : `分数 ${score} 达标，五个盲区全部有结论，门控已解锁；另有 ${assumptions.length} 条假设妥协，验收时要逐条核。`,
     uiState: 'ready',
   }
 }
@@ -297,15 +310,15 @@ export function evaluateReadiness(raw) {
  * 其余一律拦。这样模型以后新增工具也不会漏网，不必跟着工具清单改代码。
  */
 export const PROGRESS_TOOLS = new Set([
-  'project_run',      // 一旦跑起来就是三段子会话，最贵的一步
-  'project_resume',   // 从磁盘状态接力，等于承认意图已定
+  'project_run', // 一旦跑起来就是三段子会话，最贵的一步
+  'project_resume', // 从磁盘状态接力，等于承认意图已定
   'project_rollback', // 回滚不只是查，会真改文件
 ])
 
 /** 意图还没澄清完，这些工具仍然放行：不推进、只读、只提问。 */
 export const ALLOWED_WHILE_BLOCKED = new Set([
   'ask_user_question',
-  'project_readiness',
+  'project_context',
   'project_status',
   'project_doctor',
   'project_snapshots',
@@ -326,12 +339,13 @@ export function guardToolCall({ toolName, readiness }) {
   const verdict = evaluateReadiness(readiness)
   if (verdict.ready) return { allow: true }
 
-  const nextSteps = verdict.emptyLabels.length > 0
-    ? [
-        `缺结论的维度：${verdict.emptyLabels.join('、')}。用 ask_user_question 一次问一个，问一个填一个。`,
-        '每个维度要写出具体结论，不是写「已确认」这种空话。',
-      ]
-    : [`把 score 提到 ${SCORE_FLOOR} 再交一次。`]
+  const nextSteps =
+    verdict.emptyLabels.length > 0
+      ? [
+          `缺结论的维度：${verdict.emptyLabels.join('、')}。用 ask_user_question 一次问一个，问一个填一个。`,
+          '每个维度要写出具体结论，不是写「已确认」这种空话。',
+        ]
+      : [`把 score 提到 ${SCORE_FLOOR} 再交一次。`]
 
   if (PROGRESS_TOOLS.has(toolName)) {
     return {
@@ -363,31 +377,6 @@ export function guardToolCall({ toolName, readiness }) {
   return { allow: true }
 }
 
-/**
- * 文本层正则兜底：有些人绕过工具、直接在回复里宣布「开始规划」。
- * 读到这种宣告且门控未过，就把回复改写成追问提示。
- */
-const ADVANCE_CLAIMS = [
-  /(?:开始|进入|进入第?[二三四2-4]段|直接)(?:规划|实施|动手|开工)/u,
-  /(?:就按这个|按这个思路|那我)(?:直接)?(?:做|开工|开始)/u,
-  /^\s*(?:好的|收到|明白)[，,].*(?:我这就|马上)(?:开始|动手)/u,
-]
-
-export function interceptAdvanceClaim({ text, readiness }) {
-  const verdict = evaluateReadiness(readiness)
-  if (verdict.ready) return { block: false }
-  const claimed = ADVANCE_CLAIMS.some(re => re.test(text ?? ''))
-  if (!claimed) return { block: false }
-  return {
-    block: true,
-    message: [
-      '门控拦截：你刚才宣布进入下一步，但自查表还没清零。',
-      verdict.reason,
-      '先问用户一个具体问题，再重新填表。',
-    ].join('\n'),
-  }
-}
-
 /** UI 按钮状态：只有 ready 才允许高亮并且可点。 */
 export function buttonState(readiness) {
   const verdict = evaluateReadiness(readiness)
@@ -398,6 +387,7 @@ export function buttonState(readiness) {
     malformed: '评估格式有误',
   }
   return {
+    uiState: verdict.uiState,
     visible: verdict.uiState !== 'missing',
     highlighted: verdict.ready,
     disabled: !verdict.ready,
@@ -411,5 +401,3 @@ export function buttonState(readiness) {
     assumptions: verdict.assumptions,
   }
 }
-
-

@@ -8,8 +8,7 @@
  *   flow init   [--out task.json] [--force]
  *   flow run    [--spec task.json] [--cwd <目录>] [--project <名字>]
  *               [--model <模型>] [--sandbox read-only|workspace-write|danger-full-access]
- *               [--mode safe|quick] [--max-rework 2] [--dry-run]
- *
+ *               [--mode safe|quick|lite] [--max-rework 2] [--dry-run] *
  * task.json 长这样（`flow init` 会写一份）：
  *
  *   {
@@ -44,25 +43,27 @@ import { Watchdog } from '../watchdog.mjs'
 import { exitCodeOf, report } from './receipt.mjs'
 import { renderHtml, renderMarkdown } from './report.mjs'
 import { stateDir, stripBom } from '../shared/util.mjs'
+import { normalizeLocale } from '../shared/i18n/index.mjs'
 
 const SANDBOX_MODES = ['read-only', 'workspace-write', 'danger-full-access']
 
 /** 数改动文件时不算进去的目录：产物和临时状态不是「改了项目」。 */
 const NOT_PROJECT_CHANGES = ['.project-flow/', '.flow-home/', 'node_modules/']
 
-const TEMPLATE = `${JSON.stringify({
-  intent: '给这个项目加一个健康检查接口',
-  requirements: [
-    '访问 /health 返回 JSON，里面 status 是 ok',
-    '现有测试全部还能跑过',
-  ],
-  checks: [
-    { req: 1, check: 'node -e "process.exit(0)"', checkExit: 0 },
-    { req: 2, check: 'npm test', checkExit: 0 },
-  ],
-  constraints: '只改实现和测试，CI 配置和依赖锁文件不要动',
-  forbidden: ['.env', 'secrets/'],
-}, null, 2)}\n`
+const TEMPLATE = `${JSON.stringify(
+  {
+    intent: '给这个项目加一个健康检查接口',
+    requirements: ['访问 /health 返回 JSON，里面 status 是 ok', '现有测试全部还能跑过'],
+    checks: [
+      { req: 1, check: 'node -e "process.exit(0)"', checkExit: 0 },
+      { req: 2, check: 'npm test', checkExit: 0 },
+    ],
+    constraints: '只改实现和测试，CI 配置和依赖锁文件不要动',
+    forbidden: ['.env', 'secrets/'],
+  },
+  null,
+  2,
+)}\n`
 
 function usage(code = 0) {
   const text = `flow —— 在 DSH 之外跑同一套四阶流水（宿主是 Codex CLI）
@@ -79,7 +80,10 @@ run 的选项
   --model <模型>     传给 codex 的模型，留空用 codex 自己的配置
   --sandbox <模式>   ${SANDBOX_MODES.join(' / ')}
                      默认 workspace-write（能写工作区，碰不到外面）
-  --mode <模式>      safe（默认，四阶）或 quick（跳过规划和质检子会话）
+  --mode <模式>      safe（默认，四阶）/ quick（跳过规划和质检子会话）/
+                     lite（更轻：没写判据也能跑，结论只标未验证）
+  --lang <语言>      zh-CN（默认）或 en，只影响报告与账单的措辞；
+                     机读字段（证据包键名、枚举值）不翻译
   --max-rework <n>   最多返工几次，默认 2
   --allow-unverified 一条 check 都没有时，允许按质检的判断算过
                      默认不许：没有可执行判据就不判 PASS，停机等补判据
@@ -114,8 +118,13 @@ function parseArgs(argv) {
       continue
     }
     const key = token.slice(2)
-    if (key === 'dry-run' || key === 'help' || key === 'force' || key === 'allow-unverified'
-      || key === 'strict-verification') {
+    if (
+      key === 'dry-run' ||
+      key === 'help' ||
+      key === 'force' ||
+      key === 'allow-unverified' ||
+      key === 'strict-verification'
+    ) {
       out[key] = true
       continue
     }
@@ -255,7 +264,9 @@ function codexVersionOf(bin) {
   })
   if (result.error !== undefined) return { ok: false, detail: String(result.error.message ?? result.error) }
   if (result.status !== 0) return { ok: false, detail: `跑 --version 退出码 ${result.status}` }
-  const first = String(result.stdout ?? '').trim().split(/\r?\n/u)[0]
+  const first = String(result.stdout ?? '')
+    .trim()
+    .split(/\r?\n/u)[0]
   return { ok: true, detail: first === '' ? '能跑，但没报版本号' : first }
 }
 
@@ -289,9 +300,10 @@ function writableOk(dir) {
 }
 
 function dshConfigOk() {
-  const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== ''
-    ? process.env.DSH_HOME
-    : join(homedir(), '.dsh')
+  const home =
+    typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== ''
+      ? process.env.DSH_HOME
+      : join(homedir(), '.dsh')
   const path = join(home, 'project-flow.json')
   if (!existsSync(path)) return { ok: true, skipped: true, detail: `没有 ${path}，全用包里的默认值` }
   try {
@@ -347,7 +359,9 @@ async function cmdDoctor(args) {
 
   // ⑤ 沙箱
   lines.push(row('ok', 'sandbox 可选值', SANDBOX_MODES.join(' / ')))
-  lines.push(row('warn', 'sandbox 现状', '能不能写只有真跑一次才知道；默认 workspace-write，写不进去就换 danger-full-access'))
+  lines.push(
+    row('warn', 'sandbox 现状', '能不能写只有真跑一次才知道；默认 workspace-write，写不进去就换 danger-full-access'),
+  )
 
   // ⑥ DSH 配置
   const config = dshConfigOk()
@@ -370,9 +384,11 @@ async function cmdDoctor(args) {
     // 有 blocker 时更要给下一步。以前这里只列问题就走人，读完还是不知道
     // 该先干哪件事——CI 上（没有 codex）跑出来就是这个样子。
     lines.push('')
-    lines.push('下一步 —— 按上面几条逐个解决，再跑一次 flow doctor 确认；'
-      + '只缺 codex 的话，装完 Codex CLI 或者用 CODEX_CLI_PATH 指过去就行，'
-      + 'DSH 插件本身不依赖它。')
+    lines.push(
+      '下一步 —— 按上面几条逐个解决，再跑一次 flow doctor 确认；' +
+        '只缺 codex 的话，装完 Codex CLI 或者用 CODEX_CLI_PATH 指过去就行，' +
+        'DSH 插件本身不依赖它。',
+    )
   }
   process.stdout.write(`${lines.join('\n')}\n`)
   process.exit(blockers.length === 0 ? 0 : 1)
@@ -392,11 +408,13 @@ function cmdInit(args) {
     process.stderr.write(`写不了 ${out}（${kind}）：${error?.message ?? error}\n下一步：${next}\n`)
     process.exit(2)
   }
-  process.stdout.write(`${out} 写好了。\n\n`
-    + '接下来：\n'
-    + '  1. 把 intent 改成要做的事，requirements 一条一行写成人能判对错的样子\n'
-    + '  2. checks 里第几条对应第几条要求，命令退出码 0 就算过\n'
-    + '  3. flow run --dry-run 看环境，再 flow run\n')
+  process.stdout.write(
+    `${out} 写好了。\n\n` +
+      '接下来：\n' +
+      '  1. 把 intent 改成要做的事，requirements 一条一行写成人能判对错的样子\n' +
+      '  2. checks 里第几条对应第几条要求，命令退出码 0 就算过\n' +
+      '  3. flow run --dry-run 看环境，再 flow run\n',
+  )
   process.exit(0)
 }
 
@@ -413,16 +431,11 @@ async function cmdRun(args) {
   // 是新手最自然的顺序，不该因为他没记住那个参数就报错。
   const specPath = typeof args.spec === 'string' ? resolve(cwd, args.spec) : join(cwd, 'task.json')
   if (!existsSync(specPath)) {
-    process.stderr.write(
-      `找不到任务书：${specPath}\n`
-      + '先跑 flow init 生成一份，或者用 --spec 指到你的文件。\n',
-    )
+    process.stderr.write(`找不到任务书：${specPath}\n` + '先跑 flow init 生成一份，或者用 --spec 指到你的文件。\n')
     process.exit(2)
   }
 
-  const project = typeof args.project === 'string' && args.project !== ''
-    ? args.project
-    : basename(cwd)
+  const project = typeof args.project === 'string' && args.project !== '' ? args.project : basename(cwd)
 
   const spec = readSpec(specPath)
 
@@ -440,7 +453,7 @@ async function cmdRun(args) {
     deliveryMode: args.mode ?? spec.mode ?? 'safe',
     maxRework: args['max-rework'] !== undefined ? Number(args['max-rework']) : 2,
     watchdogEnabled: true,
-    // quick 模式下把窗口放得比默认更松一点：codex 的流本来就密，
+    // 轻量模式下窗口放得比默认更松一点：codex 的流本来就密，
     // 会触发的多半是真卡住，不是渲染慢。
     snapshotEnabled: true,
   })
@@ -467,19 +480,19 @@ async function cmdRun(args) {
     }))
 
   // 拦不拦，跟 DSH 那条路保持一致：一条 check 都没有的活放行，
-// 一部分有、一部分没有才拦。理由写在 pipeline 里同一处决策旁边——
-// 「帮我修一下登录问题」这种活用户写不出 check，在第一步拦住等于只服务熟手；
-// 但已经在写判据的人漏了一条，那就是真漏。
-const noneAtAll = covered.length === 0
+  // 一部分有、一部分没有才拦。理由写在 pipeline 里同一处决策旁边——
+  // 「帮我修一下登录问题」这种活用户写不出 check，在第一步拦住等于只服务熟手；
+  // 但已经在写判据的人漏了一条，那就是真漏。
+  const noneAtAll = covered.length === 0
 
   if (uncovered.length > 0 && settings.allowUnverified !== true && !noneAtAll) {
     process.stderr.write(
-      `\n有 ${uncovered.length} 条要求没写 check，而另外 ${covered.length} 条写了——差的那几条是真漏：\n`
-      + uncovered.map(item => `  第 ${item.req} 条：${item.text === '' ? '（空）' : item.text}`).join('\n')
-      + '\n\n补齐了再跑，或者按下面的第二条路明说这次不验：\n'
-      + '  1. 给这几条补上 check（task.json 的 checks 里加 { "req": 3, "check": "…" }，'
-      + '也可以直接写在 requirements 那一行后面：`要求文本 || check: 命令`）\n'
-      + '  2. 确实写不出命令的活（纯文档、纯汇报），加 --allow-unverified 明说这次按模型判断算过\n',
+      `\n有 ${uncovered.length} 条要求没写 check，而另外 ${covered.length} 条写了——差的那几条是真漏：\n` +
+        uncovered.map(item => `  第 ${item.req} 条：${item.text === '' ? '（空）' : item.text}`).join('\n') +
+        '\n\n补齐了再跑，或者按下面的第二条路明说这次不验：\n' +
+        '  1. 给这几条补上 check（task.json 的 checks 里加 { "req": 3, "check": "…" }，' +
+        '也可以直接写在 requirements 那一行后面：`要求文本 || check: 命令`）\n' +
+        '  2. 确实写不出命令的活（纯文档、纯汇报），加 --allow-unverified 明说这次按模型判断算过\n',
     )
     process.exit(2)
   }
@@ -488,12 +501,12 @@ const noneAtAll = covered.length === 0
   const bin = findCodexBinary()
   if (bin === '') {
     process.stderr.write(
-      '找不到 codex 可执行文件。\n'
-      + '查过这三个位置：环境变量 CODEX_CLI_PATH、PATH 上的 codex、'
-      + '%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\<build>\\codex.exe\n'
-      + '装了 Codex 桌面版的话，CLI 二进制一般就在上面那个目录里；'
-      + '用 npm 装的话先看 npm bin 在不在 PATH 上。\n'
-      + '跑 flow doctor 可以逐项看到底卡在哪。\n',
+      '找不到 codex 可执行文件。\n' +
+        '查过这三个位置：环境变量 CODEX_CLI_PATH、PATH 上的 codex、' +
+        '%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\<build>\\codex.exe\n' +
+        '装了 Codex 桌面版的话，CLI 二进制一般就在上面那个目录里；' +
+        '用 npm 装的话先看 npm bin 在不在 PATH 上。\n' +
+        '跑 flow doctor 可以逐项看到底卡在哪。\n',
     )
     process.exit(2)
   }
@@ -517,9 +530,9 @@ const noneAtAll = covered.length === 0
   if (uncovered.length > 0) {
     process.stdout.write(
       noneAtAll
-        ? `\n注意：这次一条 check 都没写。放行，但结论只会是「未验证」——`
-          + `质检说过了也标 passed_unverified，证据包里 requirement_met 仍是 false。\n`
-          + `想让它可验证，下次给要求加一条 check（写「跑什么能看到结果」就行）。\n`
+        ? `\n注意：这次一条 check 都没写。放行，但结论只会是「未验证」——` +
+            `质检说过了也标 passed_unverified，证据包里 requirement_met 仍是 false。\n` +
+            `想让它可验证，下次给要求加一条 check（写「跑什么能看到结果」就行）。\n`
         : `\n注意：${uncovered.length} 条要求没写 check，按 --allow-unverified 放行，结论会是「没验外部判据」。\n`,
     )
   }
@@ -556,9 +569,9 @@ const noneAtAll = covered.length === 0
     onImage: info => {
       if (info.skipped === 0) return
       process.stderr.write(
-        `\n有 ${info.skipped} 张图片没能传给 codex（这个内容块里找不到 base64 数据）。\n`
-        + 'codex 能收图，但得是真实文件；认不出的块只能跳过。'
-        + '如果这阶的活依赖看图，先把图存成文件再在 prompt 里给路径。\n\n',
+        `\n有 ${info.skipped} 张图片没能传给 codex（这个内容块里找不到 base64 数据）。\n` +
+          'codex 能收图，但得是真实文件；认不出的块只能跳过。' +
+          '如果这阶的活依赖看图，先把图存成文件再在 prompt 里给路径。\n\n',
       )
     },
   })
@@ -598,12 +611,15 @@ const noneAtAll = covered.length === 0
   // 报告里会标出来，免得人以为两个数是一回事。
   const fromRun = Number.isInteger(result?.filesChanged) ? result.filesChanged : undefined
   const strict = args['strict-verification'] === true || settings.strictVerification === true
-  process.stdout.write(report(result, {
-    files: fromRun === undefined ? filesChangedOf(cwd) : fromRun,
-    filesFromRun: fromRun !== undefined,
-    strict,
-    rollback: rollbackOf(cwd, project),
-  }))
+  process.stdout.write(
+    report(result, {
+      files: fromRun === undefined ? filesChangedOf(cwd) : fromRun,
+      filesFromRun: fromRun !== undefined,
+      strict,
+      rollback: rollbackOf(cwd, project),
+      locale: settings.locale,
+    }),
+  )
 
   // 两个花费数分开摆：插件的预算是按字符估的（它拿不到 token 数），
   // codex 自己报的是真账。把估算值单独标出来，别让人以为那就是账单。
@@ -665,9 +681,10 @@ function cmdReport(args) {
 
   const picked = pickProject(cwd, args)
   if (picked.project === '') {
-    const list = picked.dirs.length === 0
-      ? `（${join(cwd, '.project-flow')} 不存在，或者里面没有项目）`
-      : `现有的：${picked.dirs.join('、')}`
+    const list =
+      picked.dirs.length === 0
+        ? `（${join(cwd, '.project-flow')} 不存在，或者里面没有项目）`
+        : `现有的：${picked.dirs.join('、')}`
     process.stderr.write(`不知道要看哪个项目。用 --project <名字> 指定。\n${list}\n`)
     process.exit(2)
   }
@@ -676,13 +693,20 @@ function cmdReport(args) {
   const evidence = readJsonFile(join(dir, 'Completion_Evidence.json'))
   if (evidence === undefined) {
     process.stderr.write(
-      `这个项目还没有证据包：${dir}\n`
-      + '证据包只在质检通过之后才生成，跑到验收再来看。\n'
-      + '（中途停下的情况看 Next_Step.md，那里写着停在哪、为什么停。）\n',
+      `这个项目还没有证据包：${dir}\n` +
+        '证据包只在质检通过之后才生成，跑到验收再来看。\n' +
+        '（中途停下的情况看 Next_Step.md，那里写着停在哪、为什么停。）\n',
     )
     process.exit(2)
   }
-  const meta = { state: readJsonFile(join(dir, 'state.json')) ?? {} }
+  // 报告的语言跟配置走；`--lang en` 可以临时覆盖一次，不用改配置文件。
+  // CLI 这条路上没有 DSH 那份配置，所以 settingsOf() 读的是 cwd 下自己的
+  // .flow-home —— `flow run` 那边也是这么设的，两边口径一致。
+  const langArg = typeof args.lang === 'string' && args.lang !== '' ? args.lang : undefined
+  const meta = {
+    state: readJsonFile(join(dir, 'state.json')) ?? {},
+    locale: normalizeLocale(langArg ?? settingsOf().locale),
+  }
 
   let text
   if (formatRaw === 'json') text = `${JSON.stringify(evidence, null, 2)}\n`

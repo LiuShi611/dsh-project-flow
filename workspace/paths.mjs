@@ -1,9 +1,9 @@
 /**
  * 路径与门控：工作流根在哪、要不要拦、会话 cwd 怎么解析。
  */
-import { isAbsolute, resolve, join, sep, relative, basename, dirname } from 'node:path'
+import { isAbsolute, resolve, join, sep, relative, basename, dirname, posix } from 'node:path'
 import { blindspotGaps, dimensionLabel } from '../gate.mjs'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, readFile } from 'node:fs/promises'
 import { tmpdir, homedir } from 'node:os'
 import { FLOW_DIR_NAME, FLOW_GATE_MODES, INTENT_CONFIDENCE_FLOOR, LAST_ROOT_FILE } from '../shared/constants.mjs'
@@ -42,7 +42,9 @@ export function assertNoEmptyBlindspots(blindspots) {
   const parts = []
   if (gap.empty.length > 0) parts.push(`还没结论：${gap.empty.map(dimensionLabel).join('、')}`)
   if (gap.vague.length > 0) {
-    parts.push(`写得太笼统，要说具体：${gap.vague.map(key => `${dimensionLabel(key)}（「${gap.lines[key]}」）`).join('、')}`)
+    parts.push(
+      `写得太笼统，要说具体：${gap.vague.map(key => `${dimensionLabel(key)}（「${gap.lines[key]}」）`).join('、')}`,
+    )
   }
   throw new Error(
     [
@@ -59,9 +61,9 @@ export function assertNoEmptyBlindspots(blindspots) {
 export function assertIntentConverged(confirmation) {
   if (confirmation === undefined || confirmation === null) {
     throw new Error(
-      '还没问过用户就想开跑。先问清意图：用 ask_user_question 一次问一个问题，'
-      + `问到有把握为止（至少问到 ${INTENT_CONFIDENCE_FLOOR} 分信心），`
-      + '再把 intentConfidence、questionsAsked、assumptions 传给 project_run。',
+      '还没问过用户就想开跑。先问清意图：用 ask_user_question 一次问一个问题，' +
+        `问到有把握为止（至少问到 ${INTENT_CONFIDENCE_FLOOR} 分信心），` +
+        '再把 intentConfidence、questionsAsked、assumptions 传给 project_run。',
     )
   }
 
@@ -73,9 +75,9 @@ export function assertIntentConverged(confirmation) {
   const confidence = confirmation.confidence
   if (confidence === undefined || confidence === null) {
     throw new Error(
-      '还没有 intentConfidence：说明第 1 段还没走。先问清意图——用 ask_user_question '
-      + `一次只问一个问题，问到有把握为止（至少 ${INTENT_CONFIDENCE_FLOOR} 分），`
-      + '再带上 intentConfidence、questionsAsked、assumptions 调 project_run。',
+      '还没有 intentConfidence：说明第 1 段还没走。先问清意图——用 ask_user_question ' +
+        `一次只问一个问题，问到有把握为止（至少 ${INTENT_CONFIDENCE_FLOOR} 分），` +
+        '再带上 intentConfidence、questionsAsked、assumptions 调 project_run。',
     )
   }
   if (typeof confidence !== 'number' || !Number.isFinite(confidence)) {
@@ -107,17 +109,17 @@ export function assertIntentConverged(confirmation) {
 
   if (confidence < INTENT_CONFIDENCE_FLOOR) {
     throw new Error(
-      `intentConfidence 只有 ${confidence}，没到 ${INTENT_CONFIDENCE_FLOOR}。`
-      + '继续问，别接着往下跑——规划段拿到的意图越含糊，实施段跑偏得越远，返工也救不回来。'
-      + '把还差的那几点问清楚，或者让用户明确说「就按这个做，别再问了」再用 override 放行。',
+      `intentConfidence 只有 ${confidence}，没到 ${INTENT_CONFIDENCE_FLOOR}。` +
+        '继续问，别接着往下跑——规划段拿到的意图越含糊，实施段跑偏得越远，返工也救不回来。' +
+        '把还差的那几点问清楚，或者让用户明确说「就按这个做，别再问了」再用 override 放行。',
     )
   }
 
   const asked = confirmation.questionsAsked
   if (typeof asked !== 'number' || !Number.isInteger(asked) || asked < 1) {
     throw new Error(
-      'questionsAsked 至少要是 1：一条都没问过就宣称有把握，通常是把猜测当成了事实。'
-      + '真的一问都不用问（用户已经把要求写成了清单），把用户原话说清楚再传 1。',
+      'questionsAsked 至少要是 1：一条都没问过就宣称有把握，通常是把猜测当成了事实。' +
+        '真的一问都不用问（用户已经把要求写成了清单），把用户原话说清楚再传 1。',
     )
   }
 
@@ -133,34 +135,233 @@ export function assertIntentConverged(confirmation) {
   }
 }
 
+/**
+ * 记住「这个 agent 的需求已经问清了」。
+ *
+ * 记的是 `{ readiness, intentKey }` 而不是裸的 readiness，因为按 agent 存
+ * 没有失效条件（RT-011）：同一个 agent 跑完一个项目之后，`lastReadinessOf`
+ * 永远返回上一轮那份「已就绪」，于是换一个**全新的意图**再调 project_run 时，
+ * 门控直接放行——那正是这道门存在的意义。
+ *
+ * `intentKey` 是意图的归一化指纹：换了意图就自然对不上，等于自动失效，
+ * 不需要谁主动清。
+ */
 export function rememberReadiness(agent, readiness) {
   if (agent === undefined || agent === null || typeof agent !== 'object') return
-  pfState.readinessByAgent.set(agent, readiness)
+  const record = { readiness, intentKey: intentKeyOf(readiness?.intent) }
+  pfState.readinessByAgent.set(agent, record)
+  pfState.lastReadiness = readiness
 }
 
-export function lastReadinessOf(exec) {
+/**
+ * 意图指纹：去掉空白和标点、统一小写。
+ *
+ * 不要求逐字相同——用户说「把登录修好」和「修一下登录」，在门控眼里是
+ * 同一件事，不该重新问一遍。但「把登录修好」和「写个 README」必须分得开。
+ */
+function intentKeyOf(intent) {
+  const text = typeof intent === 'string' ? intent : ''
+  return text.toLowerCase().replace(/[\s，。；：、,.;:!?！？"'“”‘’（）()《》「」【】]/gu, '')
+}
+
+/**
+ * 读回就绪度。
+ *
+ * @param {{agent?: object}} exec 工具执行上下文（`agent` 是宿主给的句柄）
+ * @param {string} [intent] 这一次要做的意图。给了就只在「和记住的那个意图
+ *   算同一件事」时才认就绪；不给就沿用老行为（只按 agent 取）。
+ *   门控那条路一定会传——不传等于这道闸又白设了。
+ */
+export function lastReadinessOf(exec, intent) {
   const agent = exec?.agent
   if (agent === undefined || agent === null || typeof agent !== 'object') return undefined
-  return pfState.readinessByAgent.get(agent)
+  // readinessByAgent 是 WeakMap<object, …>，TS 从外面看不出键类型，
+  // 这里显式当成对象键用。
+  const record = pfState.readinessByAgent.get(/** @type {object} */ (agent))
+  if (record === undefined) return undefined
+  // 老格式（直接存 readiness，没有 intentKey）：兼容读，但只在不问意图时认。
+  if (record.readiness === undefined) return intent === undefined ? record : undefined
+  if (intent === undefined) return record.readiness
+  return record.intentKey === intentKeyOf(intent) ? record.readiness : undefined
 }
 
-export function hitsForbidden(filePath, forbidden) {
+/**
+ * 把路径归一成「可比的形式」：斜杠、去尾斜杠、小写、剥 `./`、吃掉 `..`。
+ *
+ * 为什么要 `..` 这一层（RT-034②）：规则里写的是 `../outside.txt`，
+ * 实施段写的是 `sub/../../outside.txt`——同一个文件两种写法，字面比不出来。
+ * `path.posix.normalize` 正好干这件事，且不吃掉开头的 `../`。
+ */
+function normalizeForCompare(value) {
+  const slashed = String(value ?? '')
+    .replace(/\\+/gu, '/')
+    .replace(/^\.\//u, '')
+  const normalized = posix.normalize(slashed)
+  return normalized.replace(/\/+$/u, '').toLowerCase()
+}
+
+/** 相对路径的绝对化：以 cwd 为基准，再剥掉工作区前缀，好跟相对规则比。 */
+function relativeToCwd(cwd, target) {
+  const rel = relative(resolve(cwd), resolve(target))
+  // 跨盘符时 relative 会给出绝对路径，那本身就意味着「在工作区之外」
+  const inside = rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) && !/^[a-zA-Z]:/u.test(rel)
+  return { inside, rel: rel.replace(/\\/gu, '/') }
+}
+
+/**
+ * 这个路径（含它的每一级父目录）真实落在哪儿。
+ *
+ * 逐级往上 realpath：链路中间任何一段是 symlink/junction，只有把**那一段**
+ * 解出来才知道后面往哪走。整条路径一次 realpath 在路径末尾不存在时会抛，
+ * 那时就退到父目录——父目录是链接，同样算越界。
+ *
+ * @returns {{real: string, resolvedAny: boolean}} resolvedAny=false 表示一级都没解析出来
+ */
+function realLocationOf(absPath) {
+  let probe = resolve(absPath)
+  const tail = []
+  for (let depth = 0; depth < 64; depth += 1) {
+    try {
+      const real = realpathSync(probe)
+      return { real: tail.length === 0 ? real : join(real, ...tail.slice().reverse()), resolvedAny: true }
+    } catch {
+      const parent = dirname(probe)
+      if (parent === probe) break
+      tail.push(basename(probe))
+      probe = parent
+    }
+  }
+  return { real: resolve(absPath), resolvedAny: false }
+}
+
+/**
+ * 这条路径有没有碰到 `forbidden` 里的规则。
+ *
+ * 修了三处（RT-034）：
+ *
+ *   ① **`./` 前缀**：`./secret/keep.txt` 和 `secret/keep.txt` 是同一个文件，
+ *      原来字面比不出来。
+ *   ② **`..` 跳转**：`sub/../../outside.txt` 归一之后就是 `../outside.txt`。
+ *   ③ **符号链接 / junction**：工作区里建一个 `link` 指向工作区外，实施段写
+ *      `link/keep.txt`，git 只会把它报成 `link/keep.txt`——一个看着完全在
+ *      工作区里的新路径，规则一条都对不上，于是台账、越界检测、契约校验
+ *      三处全看不出这是工作区外。所以这里要拿**真实位置**去比。
+ *
+ * @param filePath 待判定的路径（相对或绝对）
+ * @param forbidden 规则清单（相对或绝对都认）
+ * @param cwd 工作区根，相对路径以它为基准；不给就按进程 cwd
+ * @returns 命中的那条规则原文；没命中返回 ''
+ */
+export function hitsForbidden(filePath, forbidden, cwd) {
   if (typeof filePath !== 'string' || filePath === '') return ''
-  const norm = value => value.replace(/\\+/gu, '/').replace(/\/+$/u, '').toLowerCase()
-  const target = norm(filePath)
-  for (const entry of Array.isArray(forbidden) ? forbidden : []) {
-    const rule = norm(String(entry))
+  const base = typeof cwd === 'string' && cwd !== '' ? cwd : process.cwd()
+  const list = (Array.isArray(forbidden) ? forbidden : []).map(String).filter(rule => rule !== '')
+  if (list.length === 0) return ''
+
+  const target = normalizeForCompare(filePath)
+  if (target === '') return ''
+
+  // ── 第一层：纯字符串（快，覆盖大写/反斜杠/./ /.. 四种写法）──
+  for (const entry of list) {
+    const rule = normalizeForCompare(entry)
     if (rule === '') continue
-    if (target === rule || target.startsWith(`${rule}/`)) return String(entry)
+    if (target === rule || target.startsWith(`${rule}/`)) return entry
+  }
+
+  // ── 第二层：真实位置 ──
+  //
+  // 关键的一步是把两边都落到「真实路径」再比：规则那边可能写的是工作区外的
+  // 真实位置（`../outside/keep.txt`），而实施段报的是工作区里的链接路径
+  // （`link/keep.txt`）。只有都 realpath 过，两个名字才会指到同一个地方。
+  const abs = isAbsolute(filePath) ? resolve(filePath) : resolve(base, filePath)
+  const where = realLocationOf(abs)
+  if (where.resolvedAny) {
+    const realTarget = normalizeForCompare(where.real)
+    const realRel = relativeToCwd(base, where.real)
+    // 真实位置已经跑出工作区：不管规则怎么写，这都不是「工作区里的改动」
+    if (realRel.inside === false) {
+      const hitRule = list.find(entry => {
+        const ruleAbs = isAbsolute(entry) ? resolve(entry) : resolve(base, entry)
+        const ruleReal = realLocationOf(ruleAbs)
+        const a = normalizeForCompare(ruleReal.resolvedAny ? ruleReal.real : ruleAbs)
+        return realTarget === a || realTarget.startsWith(`${a}/`) || a.startsWith(`${realTarget}/`)
+      })
+      if (hitRule !== undefined) return hitRule
+      const outsideRule = list.find(entry => {
+        const ruleAbs = isAbsolute(entry) ? resolve(entry) : resolve(base, entry)
+        const ruleRel = relativeToCwd(base, ruleAbs)
+        return ruleRel.inside === false
+      })
+      if (outsideRule !== undefined) return outsideRule
+    }
+    for (const entry of list) {
+      const ruleAbs = isAbsolute(entry) ? resolve(entry) : resolve(base, entry)
+      const ruleReal = realLocationOf(ruleAbs)
+      const a = normalizeForCompare(ruleReal.resolvedAny ? ruleReal.real : ruleAbs)
+      if (a !== '' && (realTarget === a || realTarget.startsWith(`${a}/`))) return entry
+    }
+  }
+
+  // ── 第三层：junction 那种「同一文件、两种写法」──
+  //
+  // 工作区里 `link` 指向工作区外，实施段写 `link/keep.txt`，git 只会把它报成
+  // `link/keep.txt`——一个看着完全在工作区里的新路径。第二层的 realpath 在
+  // 这条路上解不完（`link` 的父级不在 base 下时逐级退到底也拼不出真实位置），
+  // 所以再补一条形状判据。
+  //
+  // 三个条件同时成立才判「碰了」，收得够紧：
+  //   (a) 待判路径至少两段（单个文件名不参与）；
+  //   (b) 这个路径按 base 解析出来**不存在**（说明它是经链接过去的名字）；
+  //   (c) 规则里有绝对路径、且那条规则本身落在 base 之外、末段与之逐字相同。
+  //
+  // 判错的代价是「多报一条，让人自己看一眼」；判漏的代价是工作区外的文件
+  // 被悄悄改掉、台账/越界/契约三处全看不出。两个方向不对等，所以选多报。
+  {
+    const segments = target.split('/').filter(part => part !== '' && part !== '.')
+    if (segments.length >= 2 && existsSync(abs) === false) {
+      const leaf = segments.at(-1)
+      for (const entry of list) {
+        if (!isAbsolute(entry)) continue
+        const ruleAbs = resolve(entry)
+        if (relativeToCwd(base, ruleAbs).inside !== false) continue
+        const ruleLeaf = normalizeForCompare(ruleAbs).split('/').filter(Boolean).at(-1)
+        if (ruleLeaf === leaf) return entry
+      }
+    }
   }
   return ''
 }
 
+/** 这条路径按字面是否落在 cwd 里面（不看链接）。 */
+export function isInsideWorkspace(cwd, filePath) {
+  const abs = isAbsolute(filePath) ? resolve(filePath) : resolve(cwd, filePath)
+  return relativeToCwd(cwd, abs).inside && relativeToCwd(cwd, realLocationOf(abs).real).inside
+}
+
+/**
+ * 把 `workbuddy kimi-k3.1-pro` 这种「路由 + 空格 + 模型」的写法拆成两段。
+ *
+ * 为什么需要：DSH 的 startActivation 要的是 agentOptions.provider 和
+ * agentOptions.model 两个字段，只传 model 它会拿父路由去找这个名字，
+ * 结果就是「has no configured model」——明明模型列表里列得好好的。
+ *
+ * 而人配这种东西最自然的写法就是照抄界面上的「路由 模型」。
+ * 配置里 provider 留空、model 写成 `workbuddy kimi-k3.1-pro`，是最容易踩的一种。
+ */
+function splitModelRoute(raw) {
+  const text = String(raw ?? '').trim()
+  if (text === '') return { provider: '', model: '' }
+  const hit = /^([a-z0-9][a-z0-9_-]*)\s+(.+)$/iu.exec(text)
+  if (hit === null) return { provider: '', model: text }
+  return { provider: hit[1], model: hit[2].trim() }
+}
+
 export function stageModelOf(settings, flow, stageNo, fallback) {
   const phase = flow?.phases?.[stageNo - 1]
-  const configured = phase !== undefined && phase !== null && typeof phase.model === 'object' && phase.model !== null
-    ? phase.model
-    : null
+  const configured =
+    phase !== undefined && phase !== null && typeof phase.model === 'object' && phase.model !== null
+      ? phase.model
+      : null
   const fromPhase = key => {
     if (configured === null) return ''
     const value = configured[key]
@@ -168,12 +369,20 @@ export function stageModelOf(settings, flow, stageNo, fallback) {
   }
   const phaseProvider = fromPhase('provider')
   const phaseModel = fromPhase('model')
+  const rawModel = phaseModel !== '' ? phaseModel : fallback.model
+  const rawProvider = phaseProvider !== '' ? phaseProvider : fallback.llmProvider
+  // 模型名自带路由前缀时以它为准：`workbuddy kimi-k3.1-pro` 拆成
+  // provider=workbuddy / model=kimi-k3.1-pro。已经分开写的原样用。
+  const split = splitModelRoute(rawModel)
+  const finalProvider = rawProvider !== '' ? rawProvider : split.provider
+  const finalModel = split.provider !== '' ? split.model : rawModel
   return {
     provider: settings.provider,
-    llmProvider: phaseProvider !== '' ? phaseProvider : fallback.llmProvider,
-    model: phaseModel !== '' ? phaseModel : fallback.model,
+    llmProvider: finalProvider,
+    model: finalModel,
     // 这个模型是 flow.yaml 指定的，还是配置里来的——回退日志要说清是谁的锅。
-    source: phaseModel !== '' ? 'flow.yaml' : fallback.llmProvider === '' && fallback.model === '' ? 'inherit' : 'config',
+    source:
+      phaseModel !== '' ? 'flow.yaml' : fallback.llmProvider === '' && fallback.model === '' ? 'inherit' : 'config',
   }
 }
 
@@ -200,7 +409,9 @@ export function assertProjectName(project) {
 export function onSystemDrive(target) {
   if (process.platform !== 'win32') return false
   const system = (process.env.SystemDrive ?? 'C:').replace(/[\\/]+$/u, '').toLowerCase()
-  const normalized = String(target ?? '').replace(/\\+/gu, '/').toLowerCase()
+  const normalized = String(target ?? '')
+    .replace(/\\+/gu, '/')
+    .toLowerCase()
   return normalized === system.toLowerCase() || normalized.startsWith(`${system.toLowerCase()}/`)
 }
 
@@ -284,9 +495,7 @@ export function flowGateMessage(cwd, settings) {
   return [
     `这个目录不是工作流目录，工作模式只在「${FLOW_DIR_NAME}」里开。`,
     `应该在：${target}`,
-    configured
-      ? '（位置来自配置项 flowRoot。）'
-      : `（flowGate=strict，只认当前工作区下的「${FLOW_DIR_NAME}」目录。）`,
+    configured ? '（位置来自配置项 flowRoot。）' : `（flowGate=strict，只认当前工作区下的「${FLOW_DIR_NAME}」目录。）`,
     '',
     configured
       ? '把工作区切到上面那个目录再开。配置里写死了绝对路径，插件不会替你在别处另起一个。'
@@ -397,4 +606,3 @@ export async function watchRootOf(cwd, settings) {
   const root = flowAncestor(cwd)
   return root === '' ? cwd : root
 }
-

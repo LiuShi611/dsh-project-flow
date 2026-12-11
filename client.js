@@ -42,25 +42,26 @@ window.__ModuleLoader__.load({
     /** 能改模型的只有 2/3/4 阶；第 1 阶跑在主对话，插件改不了。 */
     const SWITCHABLE = [2, 3, 4]
 
-/**
- * 每一阶的门禁是什么。
- *
- * 写死在这里是因为它和 STAGES 一样属于「内置四阶」的定义——真从 flow.yaml
- * 读要再走一趟请求，而这一段只是给人看的摘要，不值当。用户自定义的阶段
- * 现在也进不到这张表里（面板只画四阶），所以不存在「配了却不显示」的落差。
- */
-const GATE_TEXT = { 1: '意图 95 分', 2: '产物在', 3: '断言退出码', 4: '判词 + 问题' }
+    /**
+     * 每一阶的门禁是什么。
+     *
+     * 写死在这里是因为它和 STAGES 一样属于「内置四阶」的定义——真从 flow.yaml
+     * 读要再走一趟请求，而这一段只是给人看的摘要，不值当。用户自定义的阶段
+     * 现在也进不到这张表里（面板只画四阶），所以不存在「配了却不显示」的落差。
+     */
+    const GATE_TEXT = { 1: '意图 95 分', 2: '产物在', 3: '断言退出码', 4: '判词 + 问题' }
 
-/** 把毫秒说成人话。算不出来就返回空串，调用方据此不显示。 */
-function durationText(ms) {
-  if (!Number.isFinite(ms) || ms <= 0) return ''
-  const sec = Math.round(ms / 1000)
-  if (sec < 60) return `${sec} 秒`
-  const min = Math.floor(sec / 60)
-  const rest = sec % 60
-  if (min < 60) return rest === 0 ? `${min} 分` : `${min} 分 ${rest} 秒`
-  return `${Math.floor(min / 60)} 时 ${min % 60} 分`
-}
+    /** 把毫秒说成人话。算不出来就返回空串，调用方据此不显示。 */
+    function durationText(ms, locale) {
+      if (!Number.isFinite(ms) || ms <= 0) return ''
+      const sec = Math.round(ms / 1000)
+      if (sec < 60) return tr(locale, 'dur.sec', { n: sec })
+      const min = Math.floor(sec / 60)
+      const rest = sec % 60
+      if (min < 60)
+        return rest === 0 ? tr(locale, 'dur.min', { n: min }) : tr(locale, 'dur.minSec', { m: min, s: rest })
+      return tr(locale, 'dur.hour', { h: Math.floor(min / 60), m: min % 60 })
+    }
 
     /** 内置名字只为下拉好点；不在表里的照样能用 /flow-set 换。 */
     /**
@@ -105,16 +106,19 @@ function durationText(ms) {
      * 只放**不需要额外参数**的。
      * `/flow` 要一段任务描述、`/flow-set` 要两个参数、`/flow-continue` 和
      * `/flow-stop` 已经有按钮了——这些不重复列。
+     *
+     * `key` 是词典前缀，`line` 是真正发出去的命令。两者必须分开：
+     * 命令名是契约，翻成英文就发不出去了。
      */
     const COMMANDS = [
-      { label: '状态', line: '/flow-status', title: '看当前项目跑到第几段、返工几次' },
-      { label: '模型', line: '/flow-models', title: '看四阶各用什么模型' },
-      { label: '花费', line: '/flow-cost', title: '看这个项目花了多少：分模型统计的 token 与人民币' },
-      { label: '费率', line: '/flow-prices', title: '本机每个可用模型的费率，以及哪个是估算' },
-      { label: '体检', line: '/flow-doctor', title: '体检 .project-flow：遗留锁、损坏的 state.json、没收尾的阶段' },
-      { label: '快照', line: '/flow-snapshots', title: '列出项目的全部快照，回滚时挑目标' },
-      { label: '接续', line: '/flow-resume', title: '接续被中断的项目：留空先列出所有项目' },
-      { label: '自检', line: '/flow-diag', title: '状态栏自检：宿主有没有把客户端入口放进启动图里' },
+      { key: 'status', line: '/flow-status' },
+      { key: 'models', line: '/flow-models' },
+      { key: 'cost', line: '/flow-cost' },
+      { key: 'prices', line: '/flow-prices' },
+      { key: 'doctor', line: '/flow-doctor' },
+      { key: 'snapshots', line: '/flow-snapshots' },
+      { key: 'resume', line: '/flow-resume' },
+      { key: 'diag', line: '/flow-diag' },
     ]
 
     /**
@@ -123,9 +127,7 @@ function durationText(ms) {
      * 之前为了排查，把输入框上面和下面那两个 dock 也一起挂了，结果同样的东西
      * 出现三份。功能完全一样，留一个就够。
      */
-    const SLOT_CANDIDATES = [
-      'conversation.session.header.actions',
-    ]
+    const SLOT_CANDIDATES = ['conversation.session.header.actions']
 
     /**
      * 回打宿主一次，告诉它我跑到哪一步了。
@@ -137,36 +139,36 @@ function durationText(ms) {
      */
     let beaconsSent = false
     /**
- * 从宿主返回里把「命令真正的返回值」剥出来。
- *
- * 这层包装在不同 DSH 版本上不一样，实测见过的形状：
- *   { kind, text }                        ← 直接给
- *   { commandId, result: { kind, text } }  ← 命令服务的票据 + 结果
- *   { ok, value: { commandId, result } }   ← 远程层再套一层
- *
- * 以前写死了某一种，换一层就全错——状态栏所有按钮点了都报
- * 「命令没送到宿主」，可宿主那边明明算成功了。所以别赌层数：
- * 一层层往下剥，剥到出现 kind 为止。
- */
-function unwrapCommandValue(result) {
-  let cursor = result
-  for (let depth = 0; depth < 5; depth += 1) {
-    if (cursor === null || cursor === undefined || typeof cursor !== 'object') return undefined
-    if (typeof cursor.kind === 'string') return cursor
-    if (cursor.value !== undefined) {
-      cursor = cursor.value
-      continue
+     * 从宿主返回里把「命令真正的返回值」剥出来。
+     *
+     * 这层包装在不同 DSH 版本上不一样，实测见过的形状：
+     *   { kind, text }                        ← 直接给
+     *   { commandId, result: { kind, text } }  ← 命令服务的票据 + 结果
+     *   { ok, value: { commandId, result } }   ← 远程层再套一层
+     *
+     * 以前写死了某一种，换一层就全错——状态栏所有按钮点了都报
+     * 「命令没送到宿主」，可宿主那边明明算成功了。所以别赌层数：
+     * 一层层往下剥，剥到出现 kind 为止。
+     */
+    function unwrapCommandValue(result) {
+      let cursor = result
+      for (let depth = 0; depth < 5; depth += 1) {
+        if (cursor === null || cursor === undefined || typeof cursor !== 'object') return undefined
+        if (typeof cursor.kind === 'string') return cursor
+        if (cursor.value !== undefined) {
+          cursor = cursor.value
+          continue
+        }
+        if (cursor.result !== undefined) {
+          cursor = cursor.result
+          continue
+        }
+        return undefined
+      }
+      return undefined
     }
-    if (cursor.result !== undefined) {
-      cursor = cursor.result
-      continue
-    }
-    return undefined
-  }
-  return undefined
-}
 
-function beacon(stage) {
+    function beacon(stage) {
       try {
         if (typeof fetch !== 'function') return
         const target = `plugins/dsh-project-flow/ping?stage=${encodeURIComponent(stage)}`
@@ -196,53 +198,63 @@ function beacon(stage) {
       }
     }
 
-    const STATUS_TEXT = {
-      planning: '规划中',
-      building: '实施中',
-      checking: '质检中',
-      passed: '已通过',
-      stopped: '已停止',
-      'watchdog-tripped': '熔断停了',
+    /**
+     * 状态值 → 词典键。
+     *
+     * 原来这里是一张写死中文的表。`en` 界面里于是只剩外壳是英文，
+     * 状态栏上照样写「已通过」、浮层里照样写「四阶已经走完」——
+     * 截图给外国人看，他认识的字只有 `Pace` 和 `Safe`。
+     *
+     * 现在表里只存键，文案在下面的 `I18N` 里。判断逻辑一个字没动。
+     */
+    const STATUS_KEY = {
+      planning: 'status.planning',
+      building: 'status.building',
+      checking: 'status.checking',
+      passed: 'status.passed',
+      stopped: 'status.stopped',
+      'watchdog-tripped': 'status.tripped',
     }
 
     /** 一整栏的状态，几个判词：已通过 / 未通过 / 出错了 / 已停止 / 进行中。 */
-    function verdictOf(projects) {
+    function verdictOf(projects, locale) {
       if (projects.length === 0) return ''
-      if (projects.some(project => project.running === true)) return '进行中'
+      if (projects.some(project => project.running === true)) return tr(locale, 'verdict.running')
       const statusOf = project => String(project.status ?? '')
       // 「出错了」和「未通过」是两件事，不能混：
       //   出错了 = 这一阶根本没跑完（子会话报错、超时、模型起不来）
       //   未通过 = 跑完了，但质检判了 FAIL
       // 之前两个都显示「未通过」，看着像流程坏了，其实很多时候只是质检意见没过。
-      if (projects.some(project => /error|出错|没跑完|失败：/iu.test(statusOf(project)))) return '出错了'
-      if (projects.some(project => /失败|failed|blocked/iu.test(statusOf(project)))) return '未通过'
+      if (projects.some(project => /error|出错|没跑完|失败：/iu.test(statusOf(project))))
+        return tr(locale, 'verdict.error')
+      if (projects.some(project => /失败|failed|blocked/iu.test(statusOf(project)))) return tr(locale, 'verdict.failed')
       // 停下来的不算「进行中」：它不动了，一直显示在跑会让人以为还在烧钱。
-      if (projects.some(project => /stopped|中断|停止/iu.test(statusOf(project)))) return '已停止'
+      if (projects.some(project => /stopped|中断|停止/iu.test(statusOf(project)))) return tr(locale, 'verdict.stopped')
       const done = project => project.stage >= 4 && /passed/iu.test(statusOf(project))
-      if (projects.every(done)) return '已通过'
-      return '进行中'
+      if (projects.every(done)) return tr(locale, 'verdict.passed')
+      return tr(locale, 'verdict.running')
     }
 
     /** chip 上只放得下两个字，用短名；浮层里再展开说。 */
-    function shortStatus(project) {
+    function shortStatus(project, locale) {
       if (project === undefined) return ''
-      if (project.running === true) return '在跑'
-      const known = STATUS_TEXT[project.status]
-      if (known !== undefined) return known
+      if (project.running === true) return tr(locale, 'status.running')
+      const known = STATUS_KEY[project.status]
+      if (known !== undefined) return tr(locale, known)
       const raw = typeof project.status === 'string' ? project.status : ''
-      if (raw.startsWith('规划失败')) return '规划失败'
-      if (raw.startsWith('实施失败')) return '实施失败'
-      if (raw.startsWith('质检失败')) return '质检失败'
-      if (raw.startsWith('checking')) return '质检中'
-      if (raw.startsWith('rework')) return '返工中'
-      return raw === '' ? '待跑' : raw
+      // 这些前缀是宿主写进 state.json 的中文原文，属于数据不是文案，
+      // 所以只拿它判断分支，显示一律走词典。
+      if (raw.startsWith('规划失败')) return tr(locale, 'status.planFailed')
+      if (raw.startsWith('实施失败')) return tr(locale, 'status.buildFailed')
+      if (raw.startsWith('质检失败')) return tr(locale, 'status.checkFailed')
+      if (raw.startsWith('checking')) return tr(locale, 'status.checking')
+      if (raw.startsWith('rework')) return tr(locale, 'status.rework')
+      return raw === '' ? tr(locale, 'status.idle') : raw
     }
 
     /** 停住了还能接着跑：阶段没走完，而且不在跑。 */
     function resumable(project) {
-      return project !== undefined
-        && project.running !== true
-        && !(project.stage >= 4 && project.status === 'passed')
+      return project !== undefined && project.running !== true && !(project.stage >= 4 && project.status === 'passed')
     }
 
     function entryName(entry) {
@@ -283,6 +295,303 @@ function beacon(stage) {
 
     const SEG_LABEL = { done: '已过', active: '进行中', halted: '停在这一阶', idle: '还没到' }
 
+    /**
+     * 客户端自带的轻量词典。
+     *
+     * 为什么不复用 `shared/i18n/`：这个文件是通过 `window.__ModuleLoader__`
+     * 单独加载的浏览器 bundle，**不能 import 仓内的 .mjs**。那是宿主加载器的
+     * 约束，不是懒——引一次整个客户端就起不来。
+     *
+     * 所以这里留一份只覆盖界面用到的键。两件事必须同时成立：
+     *   1. `zh-CN` 与 `en` 的键集合完全对称（`tests/client-bundle.test.mjs` 会查）；
+     *   2. 键名与服务端词典同名同义，改一处能对照着找另一处。
+     *
+     * 只翻译界面文案。阶段 key（`intent` / `plan` / `build` / `check`）、
+     * 命令名、枚举值一个字都不动——那些是契约。
+     */
+    const I18N = {
+      'zh-CN': {
+        'common.dash': '—',
+        'chip.pending': '工作模式',
+        'chip.otherProjects': '这个对话还没开工 · 另有 {count} 个',
+        'chip.notInFlow': '工作模式 · 不在工作流',
+        'chip.blind': '工作模式 · 未接上',
+        'chip.autoCreate': '工作模式 · 自动建目录',
+        'chip.ready': '工作模式 · 就绪',
+        'chip.withVerdict': '工作模式 · {verdict}',
+        'chip.projectVerdict': '{project} · {verdict}',
+        'chip.tipBlind': '接不上宿主的工作区文件服务，读不到项目状态。这跟目录对不对无关。',
+        'chip.tipWhere': '　（工作流在：{path}）',
+        'chip.tipGate': '　（意图门控：{label}）',
+        'chip.tipNotInFlow': '这个工作区不在工作流里，工作模式没启用。点开看该切到哪。{where}',
+        'chip.tipNormal': '点开看四阶全貌、改模型、停当前这一阶{where}{gate}',
+        'stage.intent': '需求',
+        'stage.plan': '规划',
+        'stage.build': '实施',
+        'stage.check': '质检',
+        'gate.intent': '意图 95 分',
+        'gate.plan': '产物在',
+        'gate.build': '断言退出码',
+        'gate.check': '判词 + 问题',
+        'seg.done': '已过',
+        'seg.active': '进行中',
+        'seg.halted': '停在这一阶',
+        'seg.idle': '还没到',
+        'seg.tip': '第 {no} 阶：{label} · {state}',
+        'grid.stage': '阶段',
+        'grid.state': '状态',
+        'grid.gate': '门禁',
+        'grid.issues': '问题',
+        'status.planning': '规划中',
+        'status.building': '实施中',
+        'status.checking': '质检中',
+        'status.passed': '已通过',
+        'status.stopped': '已停止',
+        'status.tripped': '熔断停了',
+        'status.running': '在跑',
+        'status.planFailed': '规划失败',
+        'status.buildFailed': '实施失败',
+        'status.checkFailed': '质检失败',
+        'status.rework': '返工中',
+        'status.idle': '待跑',
+        'verdict.running': '进行中',
+        'verdict.error': '出错了',
+        'verdict.failed': '未通过',
+        'verdict.stopped': '已停止',
+        'verdict.passed': '已通过',
+        'dur.sec': '{n} 秒',
+        'dur.min': '{n} 分',
+        'dur.minSec': '{m} 分 {s} 秒',
+        'dur.hour': '{h} 时 {m} 分',
+        'cmd.status': '状态',
+        'cmd.statusTitle': '看当前项目跑到第几段、返工几次',
+        'cmd.models': '模型',
+        'cmd.modelsTitle': '看四阶各用什么模型',
+        'cmd.cost': '花费',
+        'cmd.costTitle': '看这个项目花了多少：分模型统计的 token 与人民币',
+        'cmd.prices': '费率',
+        'cmd.pricesTitle': '本机每个可用模型的费率，以及哪个是估算',
+        'cmd.doctor': '体检',
+        'cmd.doctorTitle': '体检 .project-flow：遗留锁、损坏的 state.json、没收尾的阶段',
+        'cmd.snapshots': '快照',
+        'cmd.snapshotsTitle': '列出项目的全部快照，回滚时挑目标',
+        'cmd.resume': '接续',
+        'cmd.resumeTitle': '接续被中断的项目：留空先列出所有项目',
+        'cmd.diag': '自检',
+        'cmd.diagTitle': '状态栏自检：宿主有没有把客户端入口放进启动图里',
+        'mode.label': '节奏',
+        'mode.safe': '安全',
+        'mode.quick': '快速',
+        'mode.lite': '轻量',
+        'mode.safeTitle': '四阶完整走：规划、实施、质检各开一个子会话',
+        'mode.quickTitle': '跳过规划；判据全过时也跳过质检',
+        'mode.liteTitle': '跳过规划与质检，验收交给判据或探测到的测试命令',
+        'mode.running': '任务运行中，改模式要等这一轮结束',
+        'lang.switchTo': 'EN',
+        'lang.title': '切换界面语言',
+        close: '关闭',
+        'popup.aria': '工作模式状态',
+        'popup.title': '工作模式',
+        'popup.blind': '接不上宿主的工作区文件服务，读不到项目状态。',
+        'popup.blindNote': '这跟「目录对不对」是两件事：目录可能完全正确，只是这一层连接没建立。',
+        'popup.notInFlowWillCreate': '工作模式在「工作流」目录里跑，这个目录还没有——第一次开工会自动建好。',
+        'popup.notInFlow': '这个工作区不在工作流目录里，工作模式没启用。',
+        'popup.where': '工作流在：{path}',
+        'popup.willCreate': '会自动建：{path}',
+        'popup.switchHint': '把工作区切到上面那个目录再开，插件不会替你换地方。',
+        'popup.usage': '重要、值得留档、要复盘的任务放进去做；不重要的直接做，不用走这套。',
+        'sum.round': '第 {n} 轮',
+        'fold.issues': '本轮没闭环 {n} 条',
+        'fold.failed': '没过的命令 {n} 条',
+        'issue.noClaim': '（没有说明）',
+        'fail.noCmd': '（空命令）',
+        'line.noProject': '没有进行中的项目',
+        'line.rework': '返工 {n}/{max}',
+        'line.stages': '{done}/4 阶',
+        'model.current': '{value}（当前，未在可用列表里）',
+        'model.none': '没检测到可用模型',
+        'model.unknown': '未知',
+        'model.inherit': '继承',
+        'action.stopping': '停止中…',
+        'action.stop': '停止第 {n} 阶',
+        'action.resuming': '正在接…',
+        'action.resume': '从第 {n} 阶继续',
+        'action.noProject': '还没有项目',
+        'action.done': '四阶已经走完',
+        'action.hint': '停住后进度不丢，可接着跑',
+        'notice.noCommands': '宿主那边没接上命令服务',
+        'notice.failed': '命令没执行成功',
+        'notice.done': '完成',
+        'notice.threw': '命令出错：{message}',
+        'err.execFailed': '命令执行失败：{message}',
+        'err.noSuch': '没有这个命令：{line}',
+        'err.shape': '命令返回的形状认不出来（{shape}）：{line}',
+      },
+      en: {
+        'common.dash': '—',
+        'chip.pending': 'Work mode',
+        'chip.otherProjects': 'Nothing started here yet · {count} elsewhere',
+        'chip.notInFlow': 'Work mode · not in a flow dir',
+        'chip.blind': 'Work mode · disconnected',
+        'chip.autoCreate': 'Work mode · dir will be created',
+        'chip.ready': 'Work mode · ready',
+        'chip.withVerdict': 'Work mode · {verdict}',
+        'chip.projectVerdict': '{project} · {verdict}',
+        'chip.tipBlind':
+          'Cannot reach the host workspace file service, so project state is unreadable. This says nothing about the directory.',
+        'chip.tipWhere': ' (flow lives in: {path})',
+        'chip.tipGate': ' (intent gate: {label})',
+        'chip.tipNotInFlow':
+          'This workspace is not inside a flow dir, so work mode is off. Open to see where to switch. {where}',
+        'chip.tipNormal': 'Open for the four stages, model routing and stopping the current stage{where}{gate}',
+        'stage.intent': 'Intent',
+        'stage.plan': 'Plan',
+        'stage.build': 'Build',
+        'stage.check': 'QA',
+        'gate.intent': 'intent ≥ 95',
+        'gate.plan': 'artifact exists',
+        'gate.build': 'assertion exit code',
+        'gate.check': 'verdict + issues',
+        'seg.done': 'done',
+        'seg.active': 'running',
+        'seg.halted': 'stopped here',
+        'seg.idle': 'not yet',
+        'seg.tip': 'Stage {no}: {label} · {state}',
+        'grid.stage': 'Stage',
+        'grid.state': 'State',
+        'grid.gate': 'Gate',
+        'grid.issues': 'Issues',
+        'status.planning': 'planning',
+        'status.building': 'building',
+        'status.checking': 'QA',
+        'status.passed': 'passed',
+        'status.stopped': 'stopped',
+        'status.tripped': 'tripped',
+        'status.running': 'running',
+        'status.planFailed': 'plan failed',
+        'status.buildFailed': 'build failed',
+        'status.checkFailed': 'QA failed',
+        'status.rework': 'rework',
+        'status.idle': 'not started',
+        'verdict.running': 'in progress',
+        'verdict.error': 'errored',
+        'verdict.failed': 'not passed',
+        'verdict.stopped': 'stopped',
+        'verdict.passed': 'passed',
+        'dur.sec': '{n}s',
+        'dur.min': '{n}m',
+        'dur.minSec': '{m}m {s}s',
+        'dur.hour': '{h}h {m}m',
+        'cmd.status': 'Status',
+        'cmd.statusTitle': 'Which stage the current project is at, and how many reworks',
+        'cmd.models': 'Models',
+        'cmd.modelsTitle': 'Which model each of the four stages uses',
+        'cmd.cost': 'Cost',
+        'cmd.costTitle': 'What this project spent: tokens and CNY per model',
+        'cmd.prices': 'Rates',
+        'cmd.pricesTitle': 'Rate table for every local model, and which ones are estimates',
+        'cmd.doctor': 'Checkup',
+        'cmd.doctorTitle': 'Inspect .project-flow: stale locks, corrupt state.json, unfinished stages',
+        'cmd.snapshots': 'Snapshots',
+        'cmd.snapshotsTitle': 'List every snapshot of a project, to pick a rollback target',
+        'cmd.resume': 'Resume',
+        'cmd.resumeTitle': 'Resume an interrupted project; leave empty to list all projects',
+        'cmd.diag': 'Diagnose',
+        'cmd.diagTitle': 'Status-bar self-check: did the host put the client entry into the boot graph',
+        'mode.label': 'Pace',
+        'mode.safe': 'Safe',
+        'mode.quick': 'Quick',
+        'mode.lite': 'Lite',
+        'mode.safeTitle': 'Four full stages: plan, build and QA each get their own subagent',
+        'mode.quickTitle': 'Skips planning; skips QA too when every check passes',
+        'mode.liteTitle': 'Skips planning and QA; acceptance falls back to checks or a detected test command',
+        'mode.running': 'A task is running — change the pace after this round finishes',
+        'lang.switchTo': '中文',
+        'lang.title': 'Switch interface language',
+        close: 'Close',
+        'popup.aria': 'Work mode status',
+        'popup.title': 'Work mode',
+        'popup.blind': 'Cannot reach the host workspace file service, so project state is unreadable.',
+        'popup.blindNote':
+          'That is a different problem from a wrong directory: the directory may be perfectly fine, this one connection just is not up.',
+        'popup.notInFlowWillCreate':
+          'Work mode runs inside a "工作流" directory, and this one does not exist yet — the first run creates it.',
+        'popup.notInFlow': 'This workspace is not inside a flow directory, so work mode is off.',
+        'popup.where': 'Flow lives in: {path}',
+        'popup.willCreate': 'Will be created: {path}',
+        'popup.switchHint':
+          'Switch the workspace to that directory and start again; the plugin will not move it for you.',
+        'popup.usage': 'Keep important, worth-archiving, review-later work here; everything else can be done directly.',
+        'sum.round': 'round {n}',
+        'fold.issues': 'Open this round: {n}',
+        'fold.failed': 'Failed commands: {n}',
+        'issue.noClaim': '(no description)',
+        'fail.noCmd': '(empty command)',
+        'line.noProject': 'No project in progress',
+        'line.rework': 'rework {n}/{max}',
+        'line.stages': '{done}/4 stages',
+        'model.current': '{value} (current, not in the available list)',
+        'model.none': 'No model detected',
+        'model.unknown': 'unknown',
+        'model.inherit': 'inherit',
+        'action.stopping': 'Stopping…',
+        'action.stop': 'Stop stage {n}',
+        'action.resuming': 'Resuming…',
+        'action.resume': 'Resume from stage {n}',
+        'action.noProject': 'No project yet',
+        'action.done': 'All four stages are done',
+        'action.hint': 'Stopping keeps the progress on disk; resume any time',
+        'notice.noCommands': 'The host did not wire up the command service',
+        'notice.failed': 'The command did not succeed',
+        'notice.done': 'Done',
+        'notice.threw': 'Command failed: {message}',
+        'err.execFailed': 'Command execution failed: {message}',
+        'err.noSuch': 'No such command: {line}',
+        'err.shape': 'Unrecognized command result shape ({shape}): {line}',
+      },
+    }
+
+    /**
+     * 查一条界面文案。查不到就返回键名本身——界面上看到
+     * `mode.lite` 一眼能看出漏了翻译，比空白好排查。
+     */
+    function tr(locale, key, vars) {
+      const dict = I18N[locale] ?? I18N['zh-CN']
+      const template = dict[key]
+      if (typeof template !== 'string') return String(key)
+      if (vars === undefined || vars === null) return template
+      return template.replace(/\{(\w+)\}/gu, (whole, name) =>
+        vars[name] === undefined || vars[name] === null ? whole : String(vars[name]),
+      )
+    }
+
+    /**
+     * 界面上显示用的阶段名与门禁说明。
+     *
+     * **不要直接把 STAGES.label 翻译掉。** 那个 label 同时也是 `/flow-set`
+     * 的命令参数（`/flow-set 实施 deepseek xxx`），翻译了命令就发不出去——
+     * 界面上看着好好的，点了没反应，报错还是「不认识的阶段」。
+     *
+     * 所以：命令参数永远用 STAGES[].label（中文），显示走这两个函数。
+     */
+    function stageLabelOf(locale, entry) {
+      const byKey = `stage.${entry.key}`
+      const text = tr(locale, byKey)
+      return text === byKey ? entry.label : text
+    }
+
+    function gateTextOf(locale, entry) {
+      const byKey = `gate.${entry.key}`
+      const text = tr(locale, byKey)
+      return text === byKey ? (GATE_TEXT[entry.no] ?? '') : text
+    }
+
+    function segLabelOf(locale, state) {
+      const byKey = `seg.${state}`
+      const text = tr(locale, byKey)
+      return text === byKey ? (SEG_LABEL[state] ?? state) : text
+    }
+
     async function readPanel(files, sessionId) {
       const dir = await files.list(sessionId, '.project-flow', undefined).catch(() => undefined)
       const entries = Array.isArray(dir?.entries) ? dir.entries.map(entryName) : []
@@ -300,7 +609,12 @@ function beacon(stage) {
           maxRework: typeof state.maxRework === 'number' ? state.maxRework : 2,
           // 未闭环问题数（P0+P1 的 open+reopened 数）。阶段灯旁边显示的就是它：
           // 「返工 2/4」说的是花了几轮，「open: 3」说的是还剩几件事没干完。
-          open: typeof state.openCritical === 'number' ? state.openCritical : (typeof state.openIssues === 'number' ? state.openIssues : 0),
+          open:
+            typeof state.openCritical === 'number'
+              ? state.openCritical
+              : typeof state.openIssues === 'number'
+                ? state.openIssues
+                : 0,
           routes: state.routes ?? undefined,
           updatedAt: typeof state.updatedAt === 'string' ? state.updatedAt : null,
           running: false,
@@ -332,11 +646,12 @@ function beacon(stage) {
       const segments = typeof rootPath === 'string' ? rootPath.split(/[\\/]+/u).filter(Boolean) : []
       const nameMatch = segments.includes(FLOW_DIR_NAME)
       const separator = typeof rootPath === 'string' && rootPath.includes('\\') ? '\\' : '/'
-      const suggestPath = typeof rootPath !== 'string'
-        ? undefined
-        : nameMatch
-          ? rootPath
-          : `${rootPath}${rootPath.endsWith(separator) ? '' : separator}${FLOW_DIR_NAME}`
+      const suggestPath =
+        typeof rootPath !== 'string'
+          ? undefined
+          : nameMatch
+            ? rootPath
+            : `${rootPath}${rootPath.endsWith(separator) ? '' : separator}${FLOW_DIR_NAME}`
 
       return {
         projects,
@@ -352,14 +667,46 @@ function beacon(stage) {
       }
     }
 
+    /**
+     * 把一条提示渲染成当前语言的文字。
+     *
+     * 提示存的是「要说什么」而不是「已经说好的话」，就是这个函数存在的理由：
+     * 点「EN」那一瞬间 act 闭包里还是中文，如果那时就把文案定死，
+     * 中文界面会显示 `Done`、英文界面显示「完成」——正是用户报的那个。
+     *
+     * 三种形状：
+     *   ''                              空，不渲染
+     *   { key, vars }                   走词典，跟着语言翻
+     *   { text }                        宿主给的原文（整段门控说明之类），翻不了，原样显示
+     *
+     * @param {string | { key?: string, vars?: Record<string, string>, text?: string }} notice
+     * @param {'zh-CN'|'en'} locale
+     * @returns {string}
+     */
+    function noticeTextOf(notice, locale) {
+      if (notice === '' || notice === null || notice === undefined) return ''
+      if (typeof notice === 'string') return notice
+      if (typeof notice.key === 'string') return tr(locale, notice.key, notice.vars)
+      if (typeof notice.text === 'string') return notice.text
+      return ''
+    }
+
     function FlowChip({ sessionId, files, runCommand }) {
       if (beaconsSent !== true) {
         beaconsSent = true
         beacon('render')
       }
+      /** @type {[Record<string, any>, (next: any) => void]} */
       const [panel, setPanel] = useState({ projects: [], routes: undefined, inside: undefined })
       const [open, setOpen] = useState(false)
       const [busy, setBusy] = useState(false)
+      /**
+       * 提示条。存的是「要说什么」，不是「已经说好的话」——
+       * 存文案会卡在点击那一刻的语言：中文界面显示 `Done`、英文界面显示「完成」。
+       *
+       * @type {[string | { key?: string, vars?: Record<string, string>, text?: string },
+       *   (next: any) => void]}
+       */
       const [notice, setNotice] = useState('')
       const [catalog, setCatalog] = useState([])
       // 抽屉：点开的是「本轮问题」还是「未过的命令」，null 表示都收着。
@@ -371,7 +718,9 @@ function beacon(stage) {
       const alive = useRef(true)
       useEffect(() => {
         alive.current = true
-        return () => { alive.current = false }
+        return () => {
+          alive.current = false
+        }
       }, [])
 
       /**
@@ -388,11 +737,12 @@ function beacon(stage) {
         const segments = rootPath === undefined ? [] : rootPath.split(/[\\/]+/u).filter(Boolean)
         const nameMatch = segments.includes(FLOW_DIR_NAME)
         const separator = rootPath !== undefined && rootPath.includes('\\') ? '\\' : '/'
-        const suggestPath = rootPath === undefined
-          ? undefined
-          : nameMatch
-            ? rootPath
-            : `${rootPath}${rootPath.endsWith(separator) ? '' : separator}${FLOW_DIR_NAME}`
+        const suggestPath =
+          rootPath === undefined
+            ? undefined
+            : nameMatch
+              ? rootPath
+              : `${rootPath}${rootPath.endsWith(separator) ? '' : separator}${FLOW_DIR_NAME}`
         const projects = Array.isArray(data?.projects) ? data.projects : []
         if (alive.current !== true) {
           beacon('rc-dead')
@@ -401,6 +751,7 @@ function beacon(stage) {
         setPanel({
           projects,
           routes: data?.routes,
+          readiness: data?.readiness,
           inside: data?.inside !== false,
           watching: data?.watching === true,
           // 当前会话对着哪个项目：宿主按 cwd 算出来的，别在这儿再猜一遍
@@ -411,6 +762,10 @@ function beacon(stage) {
           rootPath,
           nameMatch,
           suggestPath,
+          // 这两项决定浮层顶部怎么画：语言决定用哪套词典，模式决定
+          // 三档切换器高亮哪一格。都由宿主给，客户端不猜。
+          locale: data?.locale === 'en' ? 'en' : 'zh-CN',
+          deliveryMode: typeof data?.deliveryMode === 'string' ? data.deliveryMode : 'safe',
         })
         beacon(`rc-set-${projects.length}`)
       }
@@ -482,17 +837,22 @@ function beacon(stage) {
         }
       }, [files, sessionId, refreshPanel])
 
-      useEffect(() => { void refresh() }, [refresh])
+      useEffect(() => {
+        void refresh()
+      }, [refresh])
 
       // 模型清单：挂载时读一次，展开浮层时再读一次（装新模型不用重启页面）。
       // 这是本机注册表的一次查询，不写会话日志。
       useEffect(() => {
+        /** @type {boolean} */
         let cancelled = false
         void (async () => {
           const groups = await readModels()
-          if (cancelled !== true) setCatalog(groups)
+          if (!cancelled) setCatalog(groups)
         })()
-        return () => { cancelled = true }
+        return () => {
+          cancelled = true
+        }
       }, [open])
 
       // 跟着文件变化刷，不轮询。chip 收起时也要跟——不然 `2/4` 会停在旧值
@@ -507,7 +867,9 @@ function beacon(stage) {
             if (cancelled) return
             for await (const _frame of stream) {
               clearTimeout(timer)
-              timer = setTimeout(() => { void refresh() }, 120)
+              timer = setTimeout(() => {
+                void refresh()
+              }, 120)
             }
           } catch {
             // 监听失败就只靠打开时刷一次
@@ -525,7 +887,9 @@ function beacon(stage) {
       useEffect(() => {
         if (open !== true) return undefined
         void refresh()
-        const onKey = event => { if (event.key === 'Escape') setOpen(false) }
+        const onKey = event => {
+          if (event.key === 'Escape') setOpen(false)
+        }
         const onDown = event => {
           const target = event.target
           if (popRef.current?.contains?.(target) === true) return
@@ -540,45 +904,74 @@ function beacon(stage) {
         }
       }, [open, refresh])
 
-      const act = useCallback(async line => {
-        if (runCommand === undefined) {
-          setNotice('宿主那边没接上命令服务')
-          return
-        }
-        setBusy(true)
-        setNotice('')
-        try {
-          const result = await runCommand(line)
-          /**
-           * 成功时**不**往面板下方贴结果文字。
-           *
-           * 那些命令的完整输出已经进了会话日志（宿主每次执行都会落一条
-           * command/done，带 text），界面上再贴一遍既重复又难读——
-           * 一段 1200 字的多行中文塞进 11px 的小框里，用户的原话是「看不懂」。
-           *
-           * 只有失败才留一句话：不然点了没反应，用户分不清是没生效还是真没变化。
-           */
-          if (result.ok !== true) {
-            const reason = result.error ?? '命令没执行成功'
-            // 失败原因可能很长（比如整段门控说明），只留第一行，详情去日志看。
-            setNotice(reason.split('\n')[0].slice(0, 160))
-          } else {
-            // 成功只给一句确认，不贴正文。
-            //
-            // 正文（状态表、花费表、体检清单）已经完整进了会话日志，
-            // 界面上再塞一遍又多又难读。留这一句是为了让人知道「点到了」——
-            // 完全没有反馈的按钮，用起来像坏的。
-            setNotice('已执行 · 结果见会话日志')
-          }
-          await refresh()
-        } catch (error) {
-          setNotice(`命令出错：${error?.message ?? error}`)
-        } finally {
-          if (alive.current) setBusy(false)
-        }
-      }, [runCommand, refresh])
+      /**
+       * 界面语言。宿主给什么就是什么，客户端不猜。
+       *
+       * 提到 act() 之前：提示条那几句话也要跟着语言走，而 act 闭包在渲染
+       * 更早的地方就已经建立。用一个变量传下去，别再各处重算一遍。
+       */
+      const panelLocale = panel.locale === 'en' ? 'en' : 'zh-CN'
 
-      const running = panel.projects.find(project => project.running === true)
+      const act = useCallback(
+        async line => {
+          if (runCommand === undefined) {
+            setNotice({ key: 'notice.noCommands' })
+            return
+          }
+          setBusy(true)
+          setNotice('')
+          try {
+            const result = await runCommand(line)
+            /**
+             * 成功时**不**往面板下方贴结果文字。
+             *
+             * 那些命令的完整输出已经进了会话日志（宿主每次执行都会落一条
+             * command/done，带 text），界面上再贴一遍既重复又难读——
+             * 一段 1200 字的多行中文塞进 11px 的小框里，用户的原话是「看不懂」。
+             *
+             * 只有失败才留一句话：不然点了没反应，用户分不清是没生效还是真没变化。
+             */
+            if (result.ok !== true) {
+              /**
+               * 存的是「要说什么」，不是「已经说好的话」。
+               *
+               * 以前这里存渲染好的字符串，于是切语言之后那句提示停在旧语言：
+               * 点「EN」那一瞬间 act 闭包里的还是 zh-CN，写出「完成」；
+               * 刷新后面板已经是英文了，那两个字却不会跟着变。
+               * 反过来点「中文」就显示 `Done`——中文界面英文、英文界面中文，
+               * 正是用户报的那个。
+               *
+               * 现在存键 + 变量，渲染时才查词典，提示条跟着语言一起翻。
+               */
+              const reason =
+                typeof result.errorKey === 'string'
+                  ? { key: result.errorKey, vars: result.errorVars }
+                  : typeof result.error === 'string' && result.error !== ''
+                    ? // 宿主给的原文（比如整段门控说明）翻不了，只留第一行。
+                      { text: result.error.split('\n')[0].slice(0, 160) }
+                    : { key: 'notice.failed' }
+              setNotice(reason)
+            } else {
+              // 成功只给一句确认，不贴正文。
+              //
+              // 正文（状态表、花费表、体检清单）已经完整进了会话日志，
+              // 界面上再塞一遍又多又难读。留这一句是为了让人知道「点到了」——
+              // 完全没有反馈的按钮，用起来像坏的。
+              setNotice({ key: 'notice.done' })
+            }
+            await refresh()
+          } catch (error) {
+            setNotice({ key: 'notice.threw', vars: { message: error?.message ?? error } })
+          } finally {
+            if (alive.current) setBusy(false)
+          }
+        },
+        // panelLocale 不在依赖里：act 已经不再读它了（提示存键，渲染时才查词典）。
+        // 留在依赖里会让每次切语言都重建 act，按钮闭包跟着换一遍，没必要。
+        [runCommand, refresh],
+      )
+
+      const _running = panel.projects.find(project => project.running === true)
       // 优先级：我这个对话开的那个 → 我碰过的里最近的 → 当前目录对着的。
       //
       // 两个字段分工不同，缺一不可：
@@ -598,23 +991,26 @@ function beacon(stage) {
         .filter(project => project.owned === true)
         .sort((left, right) => String(right.updatedAt ?? '').localeCompare(String(left.updatedAt ?? '')))
       const legacy = panel.projects.filter(project => project.owned !== true && project.owned !== false)
-      const focused = panel.focus === undefined
-        ? undefined
-        : panel.projects.find(project => project.project === panel.focus)
+      const focused =
+        panel.focus === undefined ? undefined : panel.projects.find(project => project.project === panel.focus)
       // 自己的项目优先；没有就退到「归属未知」的老项目；再没有就是空态。
       // 明确不归我的（false）永远不顶上来——那正是「共用一条状态栏」的来源。
       const target = mine ?? owned[0] ?? focused ?? legacy[0]
       // 停止按钮：自己的优先，其次自己碰过且在跑的，最后才轮到归属未知的。
-      const stoppable = mine
-        ?? owned.find(project => project.running === true)
-        ?? legacy.find(project => project.running === true)
+      // biome-ignore format: tests/panel-independence.test.mjs asserts literal substring
+      const stoppable = mine ?? owned.find(project => project.running === true) ?? legacy.find(project => project.running === true)
       const routes = panel.routes ?? target?.routes ?? undefined
       const stage = target === undefined ? 0 : target.stage
-      const doneCount = target === undefined
-        ? 0
-        : (target.stage >= 4 && target.status === 'passed' ? 4 : Math.max(0, Math.min(target.stage - 1, 4)))
+      const doneCount =
+        target === undefined
+          ? 0
+          : target.stage >= 4 && target.status === 'passed'
+            ? 4
+            : Math.max(0, Math.min(target.stage - 1, 4))
 
-      const openPop = () => { setOpen(!open) }
+      const openPop = () => {
+        setOpen(!open)
+      }
 
       /**
        * 浮层一开一收都把提示清掉。
@@ -649,9 +1045,11 @@ function beacon(stage) {
         }
         const cut = value.indexOf('/')
         // 带 provider 的写法：/flow-set 实施 deepseek xxx
-        void act(cut === -1
-          ? `/flow-set ${label} ${value}`
-          : `/flow-set ${label} ${value.slice(0, cut)} ${value.slice(cut + 1)}`)
+        void act(
+          cut === -1
+            ? `/flow-set ${label} ${value}`
+            : `/flow-set ${label} ${value.slice(0, cut)} ${value.slice(cut + 1)}`,
+        )
       }
 
       // ── 收起态：一格 chip ──────────────────────────────
@@ -661,30 +1059,36 @@ function beacon(stage) {
       // 状态栏显示的是「我那个工作流里跑到哪了」，不是「当前目录能不能开工」。
       // 所以在别处打开会话时，只要那边有项目，照样把进度显示出来——
       // 之前先判 inside，于是人在别处永远只看到「未启用」，工作流里明明跑着活。
+      // 收起态那个标签。整句都走词典，一个中文字都不留——
+      // 以前只翻了三句骨架、状态词还是中文，英文界面上照样写着「已通过」，
+      // 外国人看到的就是半截英文夹着中文。
+      const chipLocale = panelLocale
       const chipLabel = blind
-        ? '工作模式 · 未接上'
-        // 数据还没到：别先喊「未启用」再改成别的，那一闪看着像出错
-        : panel.inside === undefined
-          ? '工作模式'
+        ? tr(chipLocale, 'chip.blind')
+        : // 数据还没到：别先喊「未启用」再改成别的，那一闪看着像出错
+          panel.inside === undefined
+          ? tr(chipLocale, 'chip.pending')
           : (() => {
-            // 只报状态词：已通过 / 未通过 / 进行中。
-            // 之前报「4/4」和「3 个项目」，既不像状态，也容易被读成
-            // 「当前这个活干完了」——用户要的是判词，不是计数。
-            const verdict = target === undefined ? '' : verdictOf([target])
-            if (verdict === '') {
-              // 这个对话自己没有项目，但工作流里躺着别人的——明说，别拿别人的
-              // 结论充数，也别让人以为数据丢了。
-              if (target === undefined && panel.projects.length > 0) {
-                return `这个对话还没开工 · 另有 ${panel.projects.length} 个`
+              // 只报状态词：已通过 / 未通过 / 进行中。
+              // 之前报「4/4」和「3 个项目」，既不像状态，也容易被读成
+              // 「当前这个活干完了」——用户要的是判词，不是计数。
+              const verdict = target === undefined ? '' : verdictOf([target], chipLocale)
+              if (verdict === '') {
+                // 这个对话自己没有项目，但工作流里躺着别人的——明说，别拿别人的
+                // 结论充数，也别让人以为数据丢了。
+                if (target === undefined && panel.projects.length > 0) {
+                  return tr(chipLocale, 'chip.otherProjects', { count: panel.projects.length })
+                }
+                return panel.inside !== true
+                  ? typeof panel.willCreate === 'string'
+                    ? tr(chipLocale, 'chip.autoCreate')
+                    : tr(chipLocale, 'chip.notInFlow')
+                  : tr(chipLocale, 'chip.ready')
               }
-              return panel.inside !== true
-                ? (typeof panel.willCreate === 'string' ? '工作模式 · 自动建目录' : '工作模式 · 未启用')
-                : '工作模式 · 就绪'
-            }
-            return panel.focus !== undefined && target !== undefined
-              ? `${target.project} · ${verdict}`
-              : `工作模式 · ${verdict}`
-          })()
+              return panel.focus !== undefined && target !== undefined
+                ? tr(chipLocale, 'chip.projectVerdict', { project: target.project, verdict })
+                : tr(chipLocale, 'chip.withVerdict', { verdict })
+            })()
 
       // 那行字就是全部结论，也报一次——界面到底显示了什么，
       // 从宿主那边就能读到，不用再让人复述或截图。
@@ -692,38 +1096,50 @@ function beacon(stage) {
         beacon(`chip-${chipLabel}`)
       }, [chipLabel])
 
-      const chip = h('button', {
-        ref: anchorRef,
-        type: 'button',
-        className: 'pfchip' + (open ? ' is-open' : '') + ((blind || (panel.inside === false && panel.projects.length === 0)) ? ' is-off' : ''),
-        'aria-expanded': open,
-        'aria-haspopup': 'dialog',
-        title: blind
-          ? '接不上宿主的工作区文件服务，读不到项目状态。这跟目录对不对无关。'
-          : (() => {
-            // 把「工作流到底在哪个目录」写进悬停提示。
-            //
-            // 用 wherePath（宿主编的、配置里的真实位置），不是会话目录：
-            // 以前这里显示 C 盘的会话目录，用户会以为工作流被建到 C 盘去了。
-            const where = typeof panel.wherePath === 'string' && panel.wherePath !== ''
-              ? `　（工作流在：${panel.wherePath}）`
-              : ''
-            return panel.inside !== true && target === undefined
-              ? `这个工作区不在工作流里，工作模式没启用。点开看该切到哪。${where}`
-              : `点开看四阶全貌、改模型、停当前这一阶${where}`
-          })(),
-        onClick: openPop,
-      },
-      h('span', { className: 'pfchip-mini' },
-        STAGES.map(entry => h('span', {
-          key: entry.no,
-          className: `pfchip-seg is-${segStateOf(entry, stage, target)}`,
-        })),
-      ),
-      target !== undefined && target.open > 0
-        ? h('span', { className: 'pfchip-open' }, `open:${target.open}`)
-        : null,
-      h('span', { className: 'pfchip-text' }, chipLabel),
+      const chip = h(
+        'button',
+        {
+          ref: anchorRef,
+          type: 'button',
+          className:
+            'pfchip' +
+            (open ? ' is-open' : '') +
+            (blind || (panel.inside === false && panel.projects.length === 0) ? ' is-off' : ''),
+          'aria-expanded': open,
+          'aria-haspopup': 'dialog',
+          title: blind
+            ? tr(chipLocale, 'chip.tipBlind')
+            : (() => {
+                // 把「工作流到底在哪个目录」写进悬停提示。
+                //
+                // 用 wherePath（宿主编的、配置里的真实位置），不是会话目录：
+                // 以前这里显示 C 盘的会话目录，用户会以为工作流被建到 C 盘去了。
+                const where =
+                  typeof panel.wherePath === 'string' && panel.wherePath !== ''
+                    ? tr(chipLocale, 'chip.tipWhere', { path: panel.wherePath })
+                    : ''
+                const gateTip =
+                  typeof panel.readiness?.label === 'string' && panel.readiness.label !== ''
+                    ? tr(chipLocale, 'chip.tipGate', { label: panel.readiness.label })
+                    : ''
+                return panel.inside !== true && target === undefined
+                  ? tr(chipLocale, 'chip.tipNotInFlow', { where })
+                  : tr(chipLocale, 'chip.tipNormal', { where, gate: gateTip })
+              })(),
+          onClick: openPop,
+        },
+        h(
+          'span',
+          { className: 'pfchip-mini' },
+          STAGES.map(entry =>
+            h('span', {
+              key: entry.no,
+              className: `pfchip-seg is-${segStateOf(entry, stage, target)}`,
+            }),
+          ),
+        ),
+        target !== undefined && target.open > 0 ? h('span', { className: 'pfchip-open' }, `open:${target.open}`) : null,
+        h('span', { className: 'pfchip-text' }, chipLabel),
       )
 
       // 收起时也要带上样式表。
@@ -732,300 +1148,530 @@ function beacon(stage) {
       if (open !== true) return h(React.Fragment, null, h('style', null, CSS), chip)
 
       // ── 展开态：浮层 ──────────────────────────────────
-      const rect = anchorRef.current?.getBoundingClientRect?.() ?? { left: 0, bottom: 0, right: 0 }
+      const rect = anchorRef.current?.getBoundingClientRect?.() ?? { left: 0, bottom: 0, right: 0, top: 0 }
       // 四列比原来那三行挤得多，宽度从 320 提到 420。窄屏还得收着，
-      // 所以按 window.innerWidth 封顶，不允许溢出屏幕。
-      const width = Math.min(420, (typeof window !== 'undefined' ? window.innerWidth : 420) - 16)
-      const left = Math.max(8, Math.min(rect.right - width, (typeof window !== 'undefined' ? window.innerWidth : width) - width - 8))
-      const top = (rect.bottom ?? 0) + 6
+      // 所以按视口宽度封顶，不允许溢出屏幕。
+      //
+      // 视口尺寸要带 finite 兜底：宿主把它挂在 iframe 里、或者某次渲染时
+      // 读出来是 0/undefined 的时候，`innerWidth - 16` 会算出 NaN，
+      // 于是 style 里写着 `width: NaNpx`——浮层直接不见。这不是没渲染，
+      // 是渲染成了一个没有尺寸的盒子，比报错更难查。
+      const viewportW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 420
+      const viewportH = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 800
+      const width = Math.min(420, Math.max(240, viewportW - 16))
+      const left = Math.max(8, Math.min(rect.right - width, viewportW - width - 8))
+
+      /**
+       * 气泡往哪边开、能有多高。
+       *
+       * 以前只有 `top = rect.bottom + 6`，没有上限：状态栏贴着窗口底部时，
+       * 浮层整块落到视口外面——四阶全貌、模型下拉、停止按钮统统看不见，
+       * 而 DOM 里它们好好地在那儿（这是最难查的一类 UI 故障：不是没渲染，
+       * 是渲染到了屏幕外面）。
+       *
+       * 现在按上下剩余空间选边，并给一个 maxHeight：下面放不下就翻上去，
+       * 两边都放不下就选空间大的那边并允许内部滚动。滚动条留在浮层自己身上，
+       * 不把整页撑出去。
+       */
+      const GAP = 6
+      const EDGE = 8
+      // 240 是「浮层能露出个大概」的下限：低于这个高度翻上去反而更糟。
+      const spaceBelow = viewportH - (rect.bottom ?? 0) - GAP - EDGE
+      const spaceAbove = (rect.top ?? 0) - GAP - EDGE
+      const openUp = spaceBelow < 240 && spaceAbove > spaceBelow
+      const available = Math.max(120, openUp ? spaceAbove : spaceBelow)
+      const top = openUp ? undefined : (rect.bottom ?? 0) + GAP
+      const bottom = openUp ? Math.max(EDGE, viewportH - (rect.top ?? 0) + GAP) : undefined
+      const maxHeight = Math.min(available, viewportH - 2 * EDGE)
 
       // 面板要用的三样，先算出来，渲染时不再重复取值。
-      const report = target?.report ?? { issues: [], assertions: { total: 0, pass: 0, fail: 0, unverified: 0 }, failed: [] }
+      // 界面语言也从面板数据里读：宿主给什么就是什么，客户端不猜、也不新增
+      // `useState`——这个组件的钩子顺序被测试盯着，多一个就会错位。
+      const locale = panelLocale
+      const report = target?.report ?? {
+        issues: [],
+        assertions: { total: 0, pass: 0, fail: 0, unverified: 0 },
+        failed: [],
+      }
       const startedMs = target?.startedAt ? Date.parse(target.startedAt) : Number.NaN
       const updatedMs = target?.updatedAt ? Date.parse(target.updatedAt) : Number.NaN
       const elapsed = Number.isFinite(startedMs) && Number.isFinite(updatedMs) ? updatedMs - startedMs : Number.NaN
       const round = target === undefined ? 0 : (typeof target.rework === 'number' ? target.rework : 0) + 1
       const spentCny = target?.cost?.cny
 
-      const panelBody = h('div', {
-        ref: popRef,
-        className: 'pfpop',
-        role: 'dialog',
-        'aria-label': '工作模式状态',
-        style: { position: 'fixed', top: `${top}px`, left: `${left}px`, width: `${width}px` },
-      },
-      h('style', null, CSS),
+      const panelBody = h(
+        'div',
+        {
+          ref: popRef,
+          className: 'pfpop',
+          role: 'dialog',
+          'aria-label': tr(locale, 'popup.aria'),
+          style: {
+            position: 'fixed',
+            ...(top === undefined ? { bottom: `${bottom}px` } : { top: `${top}px` }),
+            left: `${left}px`,
+            width: `${width}px`,
+            maxHeight: `${maxHeight}px`,
+            overflowY: 'auto',
+          },
+        },
+        h('style', null, CSS),
 
-      h('div', { className: 'pfpop-head' },
-        h('span', { className: 'pfpop-title' }, target === undefined ? '工作模式' : target.project),
-        h('button', {
-          type: 'button',
-          className: 'pfpop-x',
-          'aria-label': '关闭',
-          onClick: () => setOpen(false),
-        }, '×'),
-      ),
-
-      blind
-        ? h('div', { className: 'pfpop-body' },
-          h('p', { className: 'pfpop-p' }, '接不上宿主的工作区文件服务，读不到项目状态。'),
-          h('p', { className: 'pfpop-p pfpop-dim' },
-            '这跟「目录对不对」是两件事：目录可能完全正确，只是这一层连接没建立。'),
-        )
-        : panel.inside === false && panel.projects.length === 0
-          ? h('div', { className: 'pfpop-body' },
-            h('p', { className: 'pfpop-p' },
-              typeof panel.willCreate === 'string'
-                ? '工作模式在「工作流」目录里跑，这个目录还没有——第一次开工会自动建好。'
-                : '这个工作区不在工作流目录里，工作模式没启用。'),
-            /**
-             * 工作流到底在哪。
-             *
-             * 以前这里显示的是 `panel.rootPath`，也就是「当前会话目录」——
-             * 人在默认工作区（C 盘）打开时会写成「当前工作区：C:\…」，
-             * 看着就像工作流被建到 C 盘去了。用户当场就问「我的工作流不是在 D 盘吗」。
-             *
-             * 现在优先用宿主算出来的 wherePath（配置的 flowRoot 里真正装着
-             * .project-flow 的那一层），实在没有才退回会话目录。
-             */
-            (() => {
-              const where = typeof panel.wherePath === 'string' && panel.wherePath !== ''
-                ? panel.wherePath
-                : (typeof panel.rootPath === 'string' && panel.rootPath !== '' ? panel.rootPath : undefined)
-              if (where === undefined) return null
-              return h('p', { className: 'pfpop-p' }, `工作流在：${where}`)
-            })(),
-            typeof panel.willCreate === 'string'
-              ? h('p', { className: 'pfpop-p' }, `会自动建：${panel.willCreate}`)
-              : (typeof panel.wherePath === 'string' && panel.wherePath !== ''
-                ? h('p', { className: 'pfpop-p pfpop-dim' }, '把工作区切到上面那个目录再开，插件不会替你换地方。')
-                : null),
-            h('p', { className: 'pfpop-p pfpop-dim' },
-              '重要、值得留档、要复盘的任务放进去做；不重要的直接做，不用走这套。'),
-          )
-        : h('div', { className: 'pfpop-body' },
-          // ── 顶部一条：版本 · 轮次 · 未闭环 · 耗时 · 花费 ──
-          //
-          // 一行把「这是哪个版本、跑到第几轮、还剩几件事、花了多久多少钱」
-          // 说完。这五个数原来要翻三个地方：/flow-cost、QA_Report.md、state.json。
-          h('div', { className: 'pfsum' },
-            typeof panel.version === 'string' && panel.version !== ''
-              ? h('span', { className: 'pfsum-v' }, `v${panel.version}`)
-              : null,
-            h('span', null, target === undefined ? '—' : `第 ${round} 轮`),
-            target !== undefined && target.open > 0
-              ? h('span', { className: 'pfpop-open' }, `open ${target.open}`)
-              : null,
-            durationText(elapsed) !== ''
-              ? h('span', { className: 'pfpop-dim' }, durationText(elapsed))
-              : null,
-            Number.isFinite(spentCny) && spentCny > 0
-              ? h('span', { className: 'pfpop-dim' }, `¥${Number(spentCny).toFixed(2)}`)
-              : null,
-          ),
-
-          // ── 四列：阶段 / 状态 / 门禁 / 问题 ──
-          //
-          // 任务书原本要「阶段/状态/耗时·token/门禁」四列。耗时和 token 没法
-          // 按阶拆——state 里只记了整轮的 startedAt/updatedAt 和总账，分阶的
-          // 那笔数在 watchdog 内存里，跑完就没了。硬摊到每一行是编数字，
-          // 所以把这两样挪到上面那条汇总里，这一列换成「这一阶卡了几条问题」。
-          h('div', { className: 'pfgrid' },
-            h('span', { className: 'pfgrid-h' }, '阶段'),
-            h('span', { className: 'pfgrid-h' }, '状态'),
-            h('span', { className: 'pfgrid-h' }, '门禁'),
-            h('span', { className: 'pfgrid-h pfright' }, '问题'),
-            ...STAGES.flatMap(entry => {
-              const segState = segStateOf(entry, stage, target)
-              const issuesHere = entry.no === 4 && report.issues.length > 0
-                ? String(report.issues.length)
-                : ''
-              return [
-                h('span', { key: `g-n-${entry.no}`, className: 'pfgrid-c' }, entry.label),
-                h('span', { key: `g-s-${entry.no}`, className: `pfgrid-c is-${segState}` }, SEG_LABEL[segState]),
-                h('span', { key: `g-t-${entry.no}`, className: 'pfgrid-c pfpop-dim' }, GATE_TEXT[entry.no] ?? ''),
-                h('span', { key: `g-i-${entry.no}`, className: 'pfgrid-c pfright' }, issuesHere),
-              ]
-            }),
-          ),
-
-          // ── 两个折叠块：问题清单、未过的命令 ──
-          //
-          // 只显示「还开着的」和「挂掉的」。过了的那些看完就忘，占地方。
-          // 同时只允许开一个：两块都展开会比浮层本身还长。
-          report.issues.length > 0
-            ? h('div', { className: 'pffold' },
-              h('button', {
-                type: 'button',
-                className: 'pffold-btn',
-                'aria-expanded': drawer === 'issues',
-                onClick: () => setDrawer(drawer === 'issues' ? null : 'issues'),
-              }, `${drawer === 'issues' ? '▾' : '▸'} 本轮没闭环 ${report.issues.length} 条`),
-              drawer === 'issues'
-                ? h('div', { className: 'pfdrawer' },
-                  ...report.issues.map((item, index) => h('div', { key: `is-${item.id || index}`, className: 'pfissue' },
-                    h('span', { className: 'pfsev' }, item.severity || '—'),
-                    h('span', { className: 'pfissue-id' }, item.id || ''),
-                    h('span', { className: 'pfissue-claim', title: item.claim || '' }, item.claim || '（没有说明）'),
-                  )),
-                  ...report.issues
-                    .filter(item => typeof item.detect === 'string' && item.detect !== '')
-                    .map((item, index) => h('div', { key: `de-${item.id || index}`, className: 'pfdetect', title: item.detect },
-                      h('span', { className: 'pfissue-id' }, item.id || ''),
-                      h('span', null, item.detect),
-                    )),
-                )
-                : null,
-            )
-            : null,
-
-          report.failed !== undefined && report.failed.length > 0
-            ? h('div', { className: 'pffold' },
-              h('button', {
-                type: 'button',
-                className: 'pffold-btn',
-                'aria-expanded': drawer === 'failed',
-                onClick: () => setDrawer(drawer === 'failed' ? null : 'failed'),
-              }, `${drawer === 'failed' ? '▾' : '▸'} 没过的命令 ${report.failed.length} 条`),
-              drawer === 'failed'
-                ? h('div', { className: 'pfdrawer' },
-                  ...report.failed.map((item, index) => h('div', { key: `f-${index}`, className: 'pfdetect' },
-                    h('span', { className: 'pfexit' }, item.exit === null ? '—' : String(item.exit)),
-                    h('span', { className: 'pfissue-id' }, `#${item.req}`),
-                    h('span', { title: item.cmd }, item.cmd || '（空命令）'),
-                  )),
-                )
-                : null,
-            )
-            : null,
-
-          // 四段全貌
-          h('div', { className: 'pftrack' },
-            STAGES.map(entry => {
-              const state = segStateOf(entry, stage, target)
-              return h('span', {
-                key: entry.no,
-                className: `pfseg is-${state}`,
-                title: `第 ${entry.no} 阶：${entry.label} · ${SEG_LABEL[state]}`,
-              },
-              h('span', { className: 'pfseg-label' }, entry.label),
-              h('span', { className: 'pfseg-state' }, SEG_LABEL[state]),
-              )
-            }),
-          ),
-
-          h('div', { className: 'pfpop-line' },
-            h('span', null, target === undefined ? '没有进行中的项目' : shortStatus(target)),
-            target !== undefined && target.rework > 0
-              ? h('span', { className: 'pfpop-dim' }, `返工 ${target.rework}/${target.maxRework}`)
-              : null,
-            target !== undefined && target.open > 0
-              ? h('span', { className: 'pfpop-open' }, `open: ${target.open}`)
-              : null,
-            h('span', { className: 'pfpop-grow' }),
-            target !== undefined ? h('span', { className: 'pfpop-dim' }, `${doneCount}/4 阶`) : null,
-          ),
-
-          // 三阶模型
-          h('div', { className: 'pfpop-models' },
-            SWITCHABLE.map(no => {
-              const key = STAGES.find(entry => entry.no === no).key
-              const value = modelOf(key)
-              // 选项全部来自本机注册表。当前值如果不在表里（比如配置里写了个
-              // 已经卸载的模型），照样留在列表最前面，免得下拉显示成空白。
-              const seen = new Set()
-              const options = []
-              for (const group of catalog) {
-                for (const model of group.models) {
-                  const item = `${group.id}/${model.id}`
-                  if (seen.has(item)) continue
-                  seen.add(item)
-                  options.push({
-                    value: item,
-                    label: model.name === model.id ? model.id : `${model.name}（${group.name}）`,
-                  })
-                }
-              }
-              if (value !== INHERIT && value !== UNKNOWN && seen.has(value) !== true) {
-                options.unshift({ value, label: `${value}（当前，未在可用列表里）` })
-              }
-              // 一个都没检测到时，直接把这件事写在下拉里。
-              // 空下拉会让人以为界面坏了，而不是「这台机器上确实没有别的模型」。
-              if (catalog.length === 0) {
-                options.push({ value: '', label: '没检测到可用模型', disabled: true })
-              }
-              return h('label', { key, className: 'pfpop-model' },
-                h('span', null, STAGES.find(entry => entry.no === no).label),
-                h('select', {
-                  value,
-                  disabled: busy,
-                  onChange: event => { setRoute(no, key, event.target.value) },
-                },
-                value === UNKNOWN ? h('option', { value: UNKNOWN }, '未知') : null,
-                h('option', { value: INHERIT }, '继承'),
-                options.length === 0
-                  ? h('option', { value: '', disabled: true }, '没检测到可用模型')
-                  : options.map(item => h('option', {
-                    key: item.value,
-                    value: item.value,
-                    disabled: item.disabled === true,
-                  }, item.label)),
-                ),
-              )
-            }),
-          ),
-
-          // 命令：不用回输入框打斜杠了
-          h('div', { className: 'pfpop-cmds' },
-            COMMANDS.map(item => h('button', {
-              key: item.line,
+        h(
+          'div',
+          { className: 'pfpop-head' },
+          h('span', { className: 'pfpop-title' }, target === undefined ? tr(locale, 'popup.title') : target.project),
+          /**
+           * 语言切换键：中文态显示 `EN`，英文态显示 `中文`。
+           *
+           * 放在关闭键左边——那里是「次要动作」的位置，符合顶栏的阅读顺序：
+           * 标题 → 工具 → 关闭。
+           *
+           * 走 act() 发一条 `/flow-set 语言 …`，和用户手打命令是同一条路：
+           * 不另开一条只在这个按钮上生效的通道，免得两边的行为慢慢分家。
+           */
+          h(
+            'button',
+            {
               type: 'button',
-              className: 'pfcmd',
-              disabled: busy,
-              title: `${item.line} —— ${item.title}`,
-              onClick: () => { void act(item.line) },
-            }, item.label)),
+              className: 'pfpop-x pfpop-lang',
+              title: tr(locale, 'lang.title'),
+              'aria-label': tr(locale, 'lang.title'),
+              onClick: () => act(locale === 'en' ? '/flow-set 语言 zh-CN' : '/flow-set 语言 en'),
+            },
+            tr(locale, 'lang.switchTo'),
           ),
-
-          // 动作
-          //
-          // 停哪个：优先停「我自己开的那个」。
-          // 以前一律用 running——两个项目同时跑时 running 取的是排在前面的那个，
-          // 于是点自己这条状态栏的停止，停掉的可能是别人的项目。
-          h('div', { className: 'pfpop-foot' },
-            stoppable !== undefined
-              ? h('button', {
-                type: 'button',
-                className: 'pfbtn is-stop',
-                disabled: busy,
-                onClick: () => { void act(`/flow-stop ${stoppable.project}`) },
-              }, busy ? '停止中…' : `停止第 ${stoppable.stage} 阶`)
-              : resumable(target)
-                ? h('button', {
-                  type: 'button',
-                  className: 'pfbtn',
-                  disabled: busy,
-                  onClick: () => { void act(`/flow-continue ${target.project}`) },
-                }, busy ? '正在接…' : `从第 ${target.stage} 阶继续`)
-                : h('button', { type: 'button', className: 'pfbtn', disabled: true },
-                  target === undefined ? '还没有项目' : '四阶已经走完'),
-            h('span', { className: 'pfpop-grow' }),
-            h('span', { className: 'pfpop-dim' }, '停住后进度不丢，可接着跑'),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'pfpop-x',
+              'aria-label': tr(locale, 'close'),
+              onClick: () => setOpen(false),
+            },
+            '×',
           ),
         ),
 
-      // 提示条只在「这里真能点东西」时才渲染。
+        /**
+         * 三档模式切换器。
+         *
+         * 高亮读 `panel.deliveryMode`（宿主给的那个），不自己算——客户端拿到的
+         * 可能是合并过的旧数据，自己算就多一个真相来源。
+         *
+         * 任务运行中禁用：这一轮已经按当前模式起好了子会话，中途换掉只会让
+         * 报告里的「节奏」和实际跑法对不上。禁用时给一句 title 说明原因，
+         * 不做成灰掉就完事——灰掉不说为什么，用户只会以为坏了。
+         */
+        (() => {
+          const running = panel.projects.some(item => item.running === true)
+          const current = typeof panel.deliveryMode === 'string' ? panel.deliveryMode : 'safe'
+          const modes = ['safe', 'quick', 'lite']
+          return h(
+            'div',
+            { className: 'pfpop-modes', title: running ? tr(locale, 'mode.running') : undefined },
+            h('span', { className: 'pfpop-modes-label' }, tr(locale, 'mode.label')),
+            ...modes.map(mode =>
+              h(
+                'button',
+                {
+                  key: mode,
+                  type: 'button',
+                  className: `pfpop-mode${mode === current ? ' is-on' : ''}`,
+                  title: tr(locale, `mode.${mode}Title`),
+                  // 已经是这一档就别再发一次命令：那只会多一条无意义的输出。
+                  disabled: running || mode === current,
+                  onClick: () => act(`/flow-set 模式 ${mode}`),
+                },
+                tr(locale, `mode.${mode}`),
+              ),
+            ),
+          )
+        })(),
+
+        blind
+          ? h(
+              'div',
+              { className: 'pfpop-body' },
+              h('p', { className: 'pfpop-p' }, tr(locale, 'popup.blind')),
+              h('p', { className: 'pfpop-p pfpop-dim' }, tr(locale, 'popup.blindNote')),
+            )
+          : panel.inside === false && panel.projects.length === 0
+            ? h(
+                'div',
+                { className: 'pfpop-body' },
+                h(
+                  'p',
+                  { className: 'pfpop-p' },
+                  typeof panel.willCreate === 'string'
+                    ? tr(locale, 'popup.notInFlowWillCreate')
+                    : tr(locale, 'popup.notInFlow'),
+                ),
+                /**
+                 * 工作流到底在哪。
+                 *
+                 * 以前这里显示的是 `panel.rootPath`，也就是「当前会话目录」——
+                 * 人在默认工作区（C 盘）打开时会写成「当前工作区：C:\…」，
+                 * 看着就像工作流被建到 C 盘去了。用户当场就问「我的工作流不是在 D 盘吗」。
+                 *
+                 * 现在优先用宿主算出来的 wherePath（配置的 flowRoot 里真正装着
+                 * .project-flow 的那一层），实在没有才退回会话目录。
+                 */
+                (() => {
+                  const where =
+                    typeof panel.wherePath === 'string' && panel.wherePath !== ''
+                      ? panel.wherePath
+                      : typeof panel.rootPath === 'string' && panel.rootPath !== ''
+                        ? panel.rootPath
+                        : undefined
+                  if (where === undefined) return null
+                  return h('p', { className: 'pfpop-p' }, tr(locale, 'popup.where', { path: where }))
+                })(),
+                typeof panel.willCreate === 'string'
+                  ? h('p', { className: 'pfpop-p' }, tr(locale, 'popup.willCreate', { path: panel.willCreate }))
+                  : typeof panel.wherePath === 'string' && panel.wherePath !== ''
+                    ? h('p', { className: 'pfpop-p pfpop-dim' }, tr(locale, 'popup.switchHint'))
+                    : null,
+                h('p', { className: 'pfpop-p pfpop-dim' }, tr(locale, 'popup.usage')),
+              )
+            : h(
+                'div',
+                { className: 'pfpop-body' },
+                // ── 顶部一条：版本 · 轮次 · 未闭环 · 耗时 · 花费 ──
+                //
+                // 一行把「这是哪个版本、跑到第几轮、还剩几件事、花了多久多少钱」
+                // 说完。这五个数原来要翻三个地方：/flow-cost、QA_Report.md、state.json。
+                h(
+                  'div',
+                  { className: 'pfsum' },
+                  typeof panel.version === 'string' && panel.version !== ''
+                    ? h('span', { className: 'pfsum-v' }, `v${panel.version}`)
+                    : null,
+                  h(
+                    'span',
+                    null,
+                    target === undefined ? tr(locale, 'common.dash') : tr(locale, 'sum.round', { n: round }),
+                  ),
+                  target !== undefined && target.open > 0
+                    ? h('span', { className: 'pfpop-open' }, `open ${target.open}`)
+                    : null,
+                  durationText(elapsed, locale) !== ''
+                    ? h('span', { className: 'pfpop-dim' }, durationText(elapsed, locale))
+                    : null,
+                  Number.isFinite(spentCny) && spentCny > 0
+                    ? h('span', { className: 'pfpop-dim' }, `¥${Number(spentCny).toFixed(2)}`)
+                    : null,
+                ),
+
+                // ── 四列：阶段 / 状态 / 门禁 / 问题 ──
+                //
+                // 任务书原本要「阶段/状态/耗时·token/门禁」四列。耗时和 token 没法
+                // 按阶拆——state 里只记了整轮的 startedAt/updatedAt 和总账，分阶的
+                // 那笔数在 watchdog 内存里，跑完就没了。硬摊到每一行是编数字，
+                // 所以把这两样挪到上面那条汇总里，这一列换成「这一阶卡了几条问题」。
+                h(
+                  'div',
+                  { className: 'pfgrid' },
+                  h('span', { className: 'pfgrid-h' }, tr(locale, 'grid.stage')),
+                  h('span', { className: 'pfgrid-h' }, tr(locale, 'grid.state')),
+                  h('span', { className: 'pfgrid-h' }, tr(locale, 'grid.gate')),
+                  h('span', { className: 'pfgrid-h pfright' }, tr(locale, 'grid.issues')),
+                  ...STAGES.flatMap(entry => {
+                    const segState = segStateOf(entry, stage, target)
+                    const issuesHere = entry.no === 4 && report.issues.length > 0 ? String(report.issues.length) : ''
+                    return [
+                      h('span', { key: `g-n-${entry.no}`, className: 'pfgrid-c' }, stageLabelOf(locale, entry)),
+                      h(
+                        'span',
+                        { key: `g-s-${entry.no}`, className: `pfgrid-c is-${segState}` },
+                        segLabelOf(locale, segState),
+                      ),
+                      h('span', { key: `g-t-${entry.no}`, className: 'pfgrid-c pfpop-dim' }, gateTextOf(locale, entry)),
+                      h('span', { key: `g-i-${entry.no}`, className: 'pfgrid-c pfright' }, issuesHere),
+                    ]
+                  }),
+                ),
+
+                // ── 两个折叠块：问题清单、未过的命令 ──
+                //
+                // 只显示「还开着的」和「挂掉的」。过了的那些看完就忘，占地方。
+                // 同时只允许开一个：两块都展开会比浮层本身还长。
+                report.issues.length > 0
+                  ? h(
+                      'div',
+                      { className: 'pffold' },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'pffold-btn',
+                          'aria-expanded': drawer === 'issues',
+                          onClick: () => setDrawer(drawer === 'issues' ? null : 'issues'),
+                        },
+                        `${drawer === 'issues' ? '▾' : '▸'} ${tr(locale, 'fold.issues', { n: report.issues.length })}`,
+                      ),
+                      drawer === 'issues'
+                        ? h(
+                            'div',
+                            { className: 'pfdrawer' },
+                            ...report.issues.map((item, index) =>
+                              h(
+                                'div',
+                                { key: `is-${item.id || index}`, className: 'pfissue' },
+                                h('span', { className: 'pfsev' }, item.severity || tr(locale, 'common.dash')),
+                                h('span', { className: 'pfissue-id' }, item.id || ''),
+                                h(
+                                  'span',
+                                  { className: 'pfissue-claim', title: item.claim || '' },
+                                  item.claim || tr(locale, 'issue.noClaim'),
+                                ),
+                              ),
+                            ),
+                            ...report.issues
+                              .filter(item => typeof item.detect === 'string' && item.detect !== '')
+                              .map((item, index) =>
+                                h(
+                                  'div',
+                                  { key: `de-${item.id || index}`, className: 'pfdetect', title: item.detect },
+                                  h('span', { className: 'pfissue-id' }, item.id || ''),
+                                  h('span', null, item.detect),
+                                ),
+                              ),
+                          )
+                        : null,
+                    )
+                  : null,
+
+                report.failed !== undefined && report.failed.length > 0
+                  ? h(
+                      'div',
+                      { className: 'pffold' },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'pffold-btn',
+                          'aria-expanded': drawer === 'failed',
+                          onClick: () => setDrawer(drawer === 'failed' ? null : 'failed'),
+                        },
+                        `${drawer === 'failed' ? '▾' : '▸'} ${tr(locale, 'fold.failed', { n: report.failed.length })}`,
+                      ),
+                      drawer === 'failed'
+                        ? h(
+                            'div',
+                            { className: 'pfdrawer' },
+                            ...report.failed.map((item, index) =>
+                              h(
+                                'div',
+                                { key: `f-${index}`, className: 'pfdetect' },
+                                h(
+                                  'span',
+                                  { className: 'pfexit' },
+                                  item.exit === null ? tr(locale, 'common.dash') : String(item.exit),
+                                ),
+                                h('span', { className: 'pfissue-id' }, `#${item.req}`),
+                                h('span', { title: item.cmd }, item.cmd || tr(locale, 'fail.noCmd')),
+                              ),
+                            ),
+                          )
+                        : null,
+                    )
+                  : null,
+
+                // 四段全貌
+                h(
+                  'div',
+                  { className: 'pftrack' },
+                  STAGES.map(entry => {
+                    const state = segStateOf(entry, stage, target)
+                    const shown = stageLabelOf(locale, entry)
+                    return h(
+                      'span',
+                      {
+                        key: entry.no,
+                        className: `pfseg is-${state}`,
+                        title: tr(locale, 'seg.tip', {
+                          no: entry.no,
+                          label: shown,
+                          state: segLabelOf(locale, state),
+                        }),
+                      },
+                      h('span', { className: 'pfseg-label' }, shown),
+                      h('span', { className: 'pfseg-state' }, segLabelOf(locale, state)),
+                    )
+                  }),
+                ),
+
+                h(
+                  'div',
+                  { className: 'pfpop-line' },
+                  h('span', null, target === undefined ? tr(locale, 'line.noProject') : shortStatus(target, locale)),
+                  target !== undefined && target.rework > 0
+                    ? h(
+                        'span',
+                        { className: 'pfpop-dim' },
+                        tr(locale, 'line.rework', { n: target.rework, max: target.maxRework }),
+                      )
+                    : null,
+                  target !== undefined && target.open > 0
+                    ? h('span', { className: 'pfpop-open' }, `open: ${target.open}`)
+                    : null,
+                  h('span', { className: 'pfpop-grow' }),
+                  target !== undefined
+                    ? h('span', { className: 'pfpop-dim' }, tr(locale, 'line.stages', { done: doneCount }))
+                    : null,
+                ),
+
+                // 三阶模型
+                h(
+                  'div',
+                  { className: 'pfpop-models' },
+                  SWITCHABLE.map(no => {
+                    const key = STAGES.find(entry => entry.no === no).key
+                    const value = modelOf(key)
+                    // 选项全部来自本机注册表。当前值如果不在表里（比如配置里写了个
+                    // 已经卸载的模型），照样留在列表最前面，免得下拉显示成空白。
+                    const seen = new Set()
+                    const options = []
+                    for (const group of catalog) {
+                      for (const model of group.models) {
+                        const item = `${group.id}/${model.id}`
+                        if (seen.has(item)) continue
+                        seen.add(item)
+                        options.push({
+                          value: item,
+                          label: model.name === model.id ? model.id : `${model.name} · ${group.name}`,
+                        })
+                      }
+                    }
+                    if (value !== INHERIT && value !== UNKNOWN && seen.has(value) !== true) {
+                      options.unshift({ value, label: tr(locale, 'model.current', { value }) })
+                    }
+                    // 一个都没检测到时，直接把这件事写在下拉里。
+                    // 空下拉会让人以为界面坏了，而不是「这台机器上确实没有别的模型」。
+                    if (catalog.length === 0) {
+                      options.push({ value: '', label: tr(locale, 'model.none'), disabled: true })
+                    }
+                    return h(
+                      'label',
+                      { key, className: 'pfpop-model' },
+                      h(
+                        'span',
+                        null,
+                        stageLabelOf(
+                          locale,
+                          STAGES.find(entry => entry.no === no),
+                        ),
+                      ),
+                      h(
+                        'select',
+                        {
+                          value,
+                          disabled: busy,
+                          onChange: event => {
+                            setRoute(no, key, event.target.value)
+                          },
+                        },
+                        value === UNKNOWN ? h('option', { value: UNKNOWN }, tr(locale, 'model.unknown')) : null,
+                        h('option', { value: INHERIT }, tr(locale, 'model.inherit')),
+                        options.length === 0
+                          ? h('option', { value: '', disabled: true }, tr(locale, 'model.none'))
+                          : options.map(item =>
+                              h(
+                                'option',
+                                {
+                                  key: item.value,
+                                  value: item.value,
+                                  disabled: item.disabled === true,
+                                },
+                                item.label,
+                              ),
+                            ),
+                      ),
+                    )
+                  }),
+                ),
+
+                // 命令：不用回输入框打斜杠了
+                h(
+                  'div',
+                  { className: 'pfpop-cmds' },
+                  COMMANDS.map(item =>
+                    h(
+                      'button',
+                      {
+                        key: item.line,
+                        type: 'button',
+                        className: 'pfcmd',
+                        disabled: busy,
+                        title: `${item.line} —— ${tr(locale, `cmd.${item.key}Title`)}`,
+                        onClick: () => {
+                          void act(item.line)
+                        },
+                      },
+                      tr(locale, `cmd.${item.key}`),
+                    ),
+                  ),
+                ),
+
+                // 动作
+                //
+                // 停哪个：优先停「我自己开的那个」。
+                // 以前一律用 running——两个项目同时跑时 running 取的是排在前面的那个，
+                // 于是点自己这条状态栏的停止，停掉的可能是别人的项目。
+                h(
+                  'div',
+                  { className: 'pfpop-foot' },
+                  stoppable !== undefined
+                    ? h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'pfbtn is-stop',
+                          disabled: busy,
+                          onClick: () => {
+                            void act(`/flow-stop ${stoppable.project}`)
+                          },
+                        },
+                        busy ? tr(locale, 'action.stopping') : tr(locale, 'action.stop', { n: stoppable.stage }),
+                      )
+                    : resumable(target)
+                      ? h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'pfbtn',
+                            disabled: busy,
+                            onClick: () => {
+                              void act(`/flow-continue ${target.project}`)
+                            },
+                          },
+                          busy ? tr(locale, 'action.resuming') : tr(locale, 'action.resume', { n: target.stage }),
+                        )
+                      : h(
+                          'button',
+                          { type: 'button', className: 'pfbtn', disabled: true },
+                          target === undefined ? tr(locale, 'action.noProject') : tr(locale, 'action.done'),
+                        ),
+                  h('span', { className: 'pfpop-grow' }),
+                  h('span', { className: 'pfpop-dim' }, tr(locale, 'action.hint')),
+                ),
+              ),
+
+        // 提示条只在「这里真能点东西」时才渲染。
         //
         // 工作模式没启用（不在工作流目录、也没有任何项目）时，浮层里只有
         // 一段说明，一个能点的按钮都没有——这种状态下冒出一条提示，
         // 用户既不知道它从哪来，也没法据此做任何事。干脆不渲染。
-        // 这一条是硬保证：不管别处留下什么字符串，这个状态都不会出现提示条。
-        (notice === '' || blind || (panel.inside === false && panel.projects.length === 0))
+        // 这一条是硬保证：不管别处留下什么，这个状态都不会出现提示条。
+        noticeTextOf(notice, locale) === '' || blind || (panel.inside === false && panel.projects.length === 0)
           ? null
-          : h('div', { className: 'pfpop-notice' }, notice),
+          : h('div', { className: 'pfpop-notice' }, noticeTextOf(notice, locale)),
       )
 
-      return h(React.Fragment, null,
+      return h(
+        React.Fragment,
+        null,
         chip,
         createPortal === undefined ? panelBody : createPortal(panelBody, document.body),
       )
@@ -1060,11 +1706,24 @@ function beacon(stage) {
       '.pfpop-title{font-weight:600;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.pfpop-x{font:inherit;font-size:14px;line-height:1;color:inherit;background:transparent;border:0;cursor:pointer;opacity:.6;padding:0 2px}',
       '.pfpop-x:hover{opacity:1}',
+      // 语言切换键比关闭键长（「中文」两个字），需要一点横向余量，
+      // 但视觉重量不能压过关闭键——它是次要动作。
+      '.pfpop-lang{font:inherit;font-size:11px;letter-spacing:.02em;opacity:.55;padding:0 4px}',
+      '.pfpop-lang:hover{opacity:1}',
+      // 三档模式切换器。做成一行紧凑的分段控件，不用三个独立按钮：
+      // 独立按钮在一行里会互相抢注意力，而这里要的是「当前是哪一档」。
+      '.pfpop-modes{display:flex;align-items:center;gap:6px;font-size:11px}',
+      '.pfpop-modes-label{opacity:.55;flex:0 0 auto}',
+      '.pfpop-mode{font:inherit;font-size:11px;line-height:1;color:inherit;background:transparent;border:1px solid rgba(128,128,128,.34);border-radius:6px;padding:3px 8px;cursor:pointer;opacity:.7}',
+      '.pfpop-mode:hover:not(:disabled){opacity:1;background:rgba(128,128,128,.12)}',
+      '.pfpop-mode.is-on{opacity:1;font-weight:600;border-color:currentColor}',
+      '.pfpop-mode:disabled{cursor:default;opacity:.42}',
+      '.pfpop-mode.is-on:disabled{opacity:.75}',
       '.pfpop-body{display:flex;flex-direction:column;gap:8px}',
       '.pfpop-p{margin:0}',
       '.pfpop-dim{opacity:.6}',
-    // 未闭环数是待办，不是装饰：给点重量，别和「返工 2/4」混成一片灰。
-    '.pfpop-open{opacity:.95;font-variant-numeric:tabular-nums;letter-spacing:.01em}',
+      // 未闭环数是待办，不是装饰：给点重量，别和「返工 2/4」混成一片灰。
+      '.pfpop-open{opacity:.95;font-variant-numeric:tabular-nums;letter-spacing:.01em}',
       '.pfpop-line{display:flex;align-items:center;gap:8px}',
       '.pfpop-grow{flex:1 1 auto}',
 
@@ -1143,7 +1802,17 @@ function beacon(stage) {
 
         // 顺手报一下这个上下文里到底有哪些服务。名字写错是静默故障，
         // 与其继续猜 'slots' / 'remote' 存不存在，不如让它自己说出来。
-        const candidates = ['slots', 'remote', 'commands', 'modules', 'sessions', 'locale', 'renderer', 'uiConversation', 'resources']
+        const candidates = [
+          'slots',
+          'remote',
+          'commands',
+          'modules',
+          'sessions',
+          'locale',
+          'renderer',
+          'uiConversation',
+          'resources',
+        ]
         const have = candidates.filter(name => pick(ctx, name) !== undefined)
         beacon(`have-${have.join('_') === '' ? 'none' : have.join('_')}`)
 
@@ -1152,6 +1821,40 @@ function beacon(stage) {
         // 探针一律打在动作**之前**。之前都打在之后，结果只要那一步把执行吞掉，
         // 日志里就什么都看不见——「没走到」和「走到了但没回来」分不出来。
         // 现在的规则：先报「我要做这一步」，再做。最后一笔是什么，就卡在哪一步。
+        /**
+         * 先走静默通道，走不通再退回命令服务。
+         *
+         * 命令服务每执行一次都会往会话日志里写 `command/run` 和 `command/done`，
+         * 聊天界面把它们当消息渲染出来。面板上的「EN」「Lite」「停止」都是界面
+         * 动作，连点几下对话里就多几条 `/flow-set · 已切到…`，把真正的对话挤掉。
+         *
+         * `/act` 那条路直接调命令定义自己的 handler，同样的实现、同样的返回值，
+         * 只是不落日志。它只在「同源 + 这个会话的 agent 在 + 这条命令是本插件的」
+         * 三条都成立时才应答；任何一条不成立都返回非 200，这里就退回命令服务——
+         * 宁可多一条日志，也不能点了没反应。
+         */
+        const silentAct = async (sessionId, line) => {
+          try {
+            if (typeof fetch !== 'function') return undefined
+            const res = await fetch('plugins/dsh-project-flow/act', {
+              method: 'POST',
+              cache: 'no-store',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ sid: sessionId, line }),
+            })
+            if (res.ok !== true) return undefined
+            const body = await res.json()
+            if (body?.ok !== true || body?.result === null || typeof body?.result !== 'object') return undefined
+            return {
+              ok: body.result.kind === 'success',
+              error: body.result.kind === 'success' ? undefined : body.result.text,
+              text: body.result.text,
+            }
+          } catch {
+            return undefined
+          }
+        }
+
         const definitionOf = (name, index, files, commands) => ({
           name,
           id: `project-flow-bar-${index}`,
@@ -1159,37 +1862,47 @@ function beacon(stage) {
           inject: sessionId => ({
             sessionId,
             files,
-            runCommand: commands === undefined
-              ? undefined
-              : async line => {
-                let result
-                try {
-                  result = await commands.execute(sessionId, line, [])
-                } catch (error) {
-                  // 真的调到宿主了，但那一趟抛了（handler 抛错、或被取消）。
-                  return { ok: false, error: `命令执行失败：${error?.message ?? error}` }
-                }
-                if (result === undefined) {
-                  // 语法没解析出来，或者这个会话里没有这条命令——这两种宿主都返回 undefined。
-                  return { ok: false, error: `没有这个命令：${line}` }
-                }
-                const value = unwrapCommandValue(result)
-                if (value === undefined) {
-                  // 认不出形状时把实际的键报出来，别再让人对着「未知原因」猜。
-                  let shape = ''
-                  try {
-                    shape = Object.keys(result).join(',')
-                  } catch {
-                    shape = typeof result
-                  }
-                  return { ok: false, error: `命令返回的形状认不出来（${shape}）：${line}` }
-                }
-                return {
-                  ok: value.kind === 'success',
-                  error: value.kind === 'success' ? undefined : value.text,
-                  text: value.text,
-                }
-              },
+            // 命令服务取不到时仍然给 undefined：状态栏据此说「未接上」。
+            // 静默通道也依赖它（`/act` 要在宿主侧 `pfState.commands` 里找定义），
+            // 所以两者是同一个前提，不能拿「函数存在」冒充「能执行」。
+            runCommand:
+              commands === undefined
+                ? undefined
+                : async line => {
+                    const quiet = await silentAct(sessionId, line)
+                    if (quiet !== undefined) return quiet
+                    let result
+                    try {
+                      result = await commands.execute(sessionId, line, [])
+                    } catch (error) {
+                      // 真的调到宿主了，但那一趟抛了（handler 抛错、或被取消）。
+                      return {
+                        ok: false,
+                        errorKey: 'err.execFailed',
+                        errorVars: { message: error?.message ?? error },
+                      }
+                    }
+                    if (result === undefined) {
+                      // 语法没解析出来，或者这个会话里没有这条命令——这两种宿主都返回 undefined。
+                      return { ok: false, errorKey: 'err.noSuch', errorVars: { line } }
+                    }
+                    const value = unwrapCommandValue(result)
+                    if (value === undefined) {
+                      // 认不出形状时把实际的键报出来，别再让人对着「未知原因」猜。
+                      let shape = ''
+                      try {
+                        shape = Object.keys(result).join(',')
+                      } catch {
+                        shape = typeof result
+                      }
+                      return { ok: false, errorKey: 'err.shape', errorVars: { shape, line } }
+                    }
+                    return {
+                      ok: value.kind === 'success',
+                      error: value.kind === 'success' ? undefined : value.text,
+                      text: value.text,
+                    }
+                  },
           }),
         })
 
@@ -1229,7 +1942,7 @@ function beacon(stage) {
               ok += 1
               beacon(`direct-ok-${index}`)
               continue
-            } catch (error) {
+            } catch {
               beacon(`direct-fail-${index}`)
             }
 
@@ -1238,7 +1951,7 @@ function beacon(stage) {
               slots.inject(name, () => slots.register(definitionOf(name, index, files, commands), FlowChip))
               ok += 1
               beacon(`inject-ok-${index}`)
-            } catch (error) {
+            } catch {
               beacon(`inject-fail-${index}`)
             }
           }
@@ -1257,7 +1970,11 @@ function beacon(stage) {
           register(slots)
         } catch (error) {
           // 兜底：不管哪一步抛了，都要留下一句话，不能再一次无声中断
-          beacon(`register-threw-${String(error?.message ?? error).slice(0, 60).replace(/[^\w\u4e00-\u9fa5]/gu, '_')}`)
+          beacon(
+            `register-threw-${String(error?.message ?? error)
+              .slice(0, 60)
+              .replace(/[^\w\u4e00-\u9fa5]/gu, '_')}`,
+          )
         }
       },
     }

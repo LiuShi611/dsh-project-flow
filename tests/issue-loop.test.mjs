@@ -86,8 +86,27 @@ test('模型给的 severity 不合法时按 P1 收着，空问题直接丢掉', 
 
 test('台账写进报告前置块再读回来，八条字段一个不少', () => {
   const issues = [
-    { id: 'Q-001', severity: 'P0', location: 'src/a.ts:12', claim: '空数组会抛错', evidence: 'diff 12', detect: 'node -e 1', pass: '返回 []', status: 'open', roundsOpen: 1 },
-    { id: 'Q-002', severity: 'P2', location: 'src/b.ts', claim: '命名不好', evidence: '自述', detect: '人工看', pass: '名字能读懂', status: 'closed' },
+    {
+      id: 'Q-001',
+      severity: 'P0',
+      location: 'src/a.ts:12',
+      claim: '空数组会抛错',
+      evidence: 'diff 12',
+      detect: 'node -e 1',
+      pass: '返回 []',
+      status: 'open',
+      roundsOpen: 1,
+    },
+    {
+      id: 'Q-002',
+      severity: 'P2',
+      location: 'src/b.ts',
+      claim: '命名不好',
+      evidence: '自述',
+      detect: '人工看',
+      pass: '名字能读懂',
+      status: 'closed',
+    },
   ]
   const block = renderQaFrontMatter({ verdict: 'FAIL', round: 1, issues, assertions: [] })
   const back = parseIssueBlock(block)
@@ -109,24 +128,37 @@ test('没有 issues 的报告也能读，读出来是空表', () => {
 // ── 跨轮合并 ──────────────────────────────────────────────────
 
 test('第一轮：三条新问题依次发号 Q-001 / Q-002 / Q-003', () => {
-  const ledger = mergeIssueRounds([], [
-    issue({ claim: '第一条' }),
-    issue({ claim: '第二条', location: 'src/b.ts:3' }),
-    issue({ claim: '第三条', location: 'src/c.ts:7' }),
-  ], DIFF)
-  assert.deepEqual(ledger.issues.map(item => item.id), ['Q-001', 'Q-002', 'Q-003'])
+  const ledger = mergeIssueRounds(
+    [],
+    [
+      issue({ claim: '第一条' }),
+      issue({ claim: '第二条', location: 'src/b.ts:3' }),
+      issue({ claim: '第三条', location: 'src/c.ts:7' }),
+    ],
+    DIFF,
+  )
+  assert.deepEqual(
+    ledger.issues.map(item => item.id),
+    ['Q-001', 'Q-002', 'Q-003'],
+  )
   assert.equal(ledger.openCount, 3)
 })
 
 test('第二轮只提 Q-002 修好：它的编号不变并 closed，另外两条仍是原来的号且 open', () => {
-  const round1 = mergeIssueRounds([], [
-    issue({ claim: '第一条' }),
-    issue({ claim: '第二条', location: 'src/b.ts:3' }),
-    issue({ claim: '第三条', location: 'src/c.ts:7' }),
-  ], DIFF)
-  const round2 = mergeIssueRounds(round1.issues, [
-    issue({ claim: '第二条', location: 'src/b.ts:3', resolved: true }),
-  ], DIFF)
+  const round1 = mergeIssueRounds(
+    [],
+    [
+      issue({ claim: '第一条' }),
+      issue({ claim: '第二条', location: 'src/b.ts:3' }),
+      issue({ claim: '第三条', location: 'src/c.ts:7' }),
+    ],
+    DIFF,
+  )
+  const round2 = mergeIssueRounds(
+    round1.issues,
+    [issue({ claim: '第二条', location: 'src/b.ts:3', resolved: true })],
+    DIFF,
+  )
   const byId = new Map(round2.issues.map(item => [item.id, item]))
   assert.equal(byId.get('Q-002').status, 'closed')
   assert.equal(byId.get('Q-001').status, 'open')
@@ -179,9 +211,7 @@ test('同一条问题连着三轮没闭环会被点名（stuck）', () => {
 })
 
 test('新问题不跟老问题抢号：接着最大号往后发', () => {
-  const previous = [
-    { ...issue({ claim: 'a' }), id: 'Q-007', status: 'open' },
-  ]
+  const previous = [{ ...issue({ claim: 'a' }), id: 'Q-007', status: 'open' }]
   const ledger = mergeIssueRounds(previous, [issue({ claim: 'b', location: 'src/b.ts:1' })], DIFF)
   assert.deepEqual(ledger.issues.map(item => item.id).sort(), ['Q-007', 'Q-008'])
 })
@@ -228,10 +258,13 @@ test('没有严重级列的表整张跳过，不许凭「第二格像 P0」猜',
 // ── 两份给人看的东西 ──────────────────────────────────────────
 
 test('修复台账一行一条：编号 → 改了什么 → 命令 → 结果', () => {
-  const text = renderFixLog([
-    { id: 'Q-002', change: '补了空数组判断', command: 'npm test -- a', result: '通过' },
-    { id: 'Q-001', change: '改了类型', command: 'npx tsc --noEmit', result: '还是 2 个错' },
-  ], 2)
+  const text = renderFixLog(
+    [
+      { id: 'Q-002', change: '补了空数组判断', command: 'npm test -- a', result: '通过' },
+      { id: 'Q-001', change: '改了类型', command: 'npx tsc --noEmit', result: '还是 2 个错' },
+    ],
+    2,
+  )
   assert.match(text, /^## 本轮修复（R2）/u)
   assert.match(text, /Q-002 → 补了空数组判断 → `npm test -- a` → 通过/u)
   assert.match(text, /Q-001 → 改了类型 → `npx tsc --noEmit` → 还是 2 个错/u)

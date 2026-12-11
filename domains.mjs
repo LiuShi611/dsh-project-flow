@@ -14,6 +14,10 @@
  *
  * 三层优先级：config 指定的 > 关键词检测到的 > software 兜底。
  */
+import { isMissingError } from './shared/fs.mjs'
+import { createLogger } from './shared/logger.mjs'
+
+const domainLog = createLogger('domains')
 
 /**
  * 内置领域。
@@ -51,27 +55,25 @@ export const BUILTIN_DOMAINS = [
     name: '前端与界面',
     keywords: /(前端|页面|组件|样式|响应式|交互|vue|react|小程序|h5|动画|布局)/iu,
     deliverables: ['可打开的页面或组件', '不同尺寸下的表现说明', '交互状态（悬停、禁用、错误、空态）'],
-    planNote: [
-      '写清信息层级：第一眼看到什么、第二步看什么。',
-      '写清响应式断点与每个断点下版式怎么变。',
-    ],
+    planNote: ['写清信息层级：第一眼看到什么、第二步看什么。', '写清响应式断点与每个断点下版式怎么变。'],
     buildRules: [
       '交互状态要齐：默认、悬停、按下、禁用、加载、错误、空。少一个就算没做完。',
       '空数据、超长文本、图片缺失三种情况都要有样子，不能一崩了之。',
       '左右边缘对齐成两条线，不靠卡片堆砌分组。',
     ],
-    qaChecks: [
-      '七种交互状态齐不齐',
-      '窄屏下会不会溢出错位、文字截断',
-      '空态与超长内容有没有处理，而不是空白一片',
-    ],
+    qaChecks: ['七种交互状态齐不齐', '窄屏下会不会溢出错位、文字截断', '空态与超长内容有没有处理，而不是空白一片'],
     vocabulary: [],
   },
   {
     id: 'fashion',
     name: '服装设计',
     keywords: /(服装|时装|成衣|版型|版片|打版|纸样|工艺单|面料|辅料|样衣|lookbook|走秀|系列|尺码表|号型|缝制)/iu,
-    deliverables: ['版片或纸样（含放码与缝份）', '工艺单（缝制顺序、针距、后整）', '尺码表 / 号型覆盖', '面料与辅料清单'],
+    deliverables: [
+      '版片或纸样（含放码与缝份）',
+      '工艺单（缝制顺序、针距、后整）',
+      '尺码表 / 号型覆盖',
+      '面料与辅料清单',
+    ],
     planNote: [
       '交付物按「版、工、料、码」四块写，缺一块任务书就不完整。',
       '写清版型依据：参照的是什么廓形或号型体系，放码按几档。',
@@ -100,7 +102,12 @@ export const BUILTIN_DOMAINS = [
     id: 'industrial',
     name: '工业制造',
     keywords: /(零件|装配|公差|材料|模具|加工|工艺|制造|结构件|钣金|注塑|cnc|焊接|图纸|bom|规格书)/iu,
-    deliverables: ['零件图 / 装配图（含关键尺寸与公差）', '材料与表面处理说明', 'BOM 清单', '可制造性说明（工艺、装夹、检测）'],
+    deliverables: [
+      '零件图 / 装配图（含关键尺寸与公差）',
+      '材料与表面处理说明',
+      'BOM 清单',
+      '可制造性说明（工艺、装夹、检测）',
+    ],
     planNote: [
       '交付物按「图、料、单、验」四块写：图纸、材料、BOM、检验方式。',
       '关键尺寸必须给公差，不给公差的尺寸在制造里等于没定义。',
@@ -173,12 +180,17 @@ export function detectDomainIn(domains, ...texts) {
 
 /** 领域定义里必须有的字段。用户自己写的 JSON 少一个就整条作废，不要半残着用。 */
 function isValidDomain(value) {
-  return value !== null
-    && typeof value === 'object'
-    && typeof value.id === 'string' && /^[a-z][a-z0-9-]{1,31}$/u.test(value.id)
-    && typeof value.name === 'string' && value.name !== ''
-    && Array.isArray(value.deliverables) && value.deliverables.length > 0
-    && value.deliverables.every(item => typeof item === 'string' && item !== '')
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof value.id === 'string' &&
+    /^[a-z][a-z0-9-]{1,31}$/u.test(value.id) &&
+    typeof value.name === 'string' &&
+    value.name !== '' &&
+    Array.isArray(value.deliverables) &&
+    value.deliverables.length > 0 &&
+    value.deliverables.every(item => typeof item === 'string' && item !== '')
+  )
 }
 
 /**
@@ -189,18 +201,25 @@ function isValidDomain(value) {
 function normalizeDomain(raw) {
   const keywords = Array.isArray(raw.keywords)
     ? raw.keywords.filter(word => typeof word === 'string' && word !== '')
-    : typeof raw.keywords === 'string' && raw.keywords !== '' ? [raw.keywords] : []
+    : typeof raw.keywords === 'string' && raw.keywords !== ''
+      ? [raw.keywords]
+      : []
   const strings = value => (Array.isArray(value) ? value.filter(item => typeof item === 'string' && item !== '') : [])
   return {
     id: raw.id,
     name: raw.name,
-    keywords: keywords.length === 0 ? /$^/u : new RegExp(keywords.map(word => word.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')).join('|'), 'iu'),
+    keywords:
+      keywords.length === 0
+        ? /$^/u
+        : new RegExp(keywords.map(word => word.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')).join('|'), 'iu'),
     deliverables: strings(raw.deliverables),
     planNote: strings(raw.planNote),
     buildRules: strings(raw.buildRules),
     qaChecks: strings(raw.qaChecks),
     vocabulary: Array.isArray(raw.vocabulary)
-      ? raw.vocabulary.filter(pair => Array.isArray(pair) && pair.length === 2 && pair.every(item => typeof item === 'string'))
+      ? raw.vocabulary.filter(
+          pair => Array.isArray(pair) && pair.length === 2 && pair.every(item => typeof item === 'string'),
+        )
       : [],
     custom: true,
   }
@@ -212,14 +231,18 @@ function normalizeDomain(raw) {
  * 一个文件一个领域，`.json` 结尾。坏文件跳过并记下来，不要因为用户写错一个
  * 字段就让整个插件起不来——这份配置是他自己加的，出错要说清而不是罢工。
  *
- * @returns {{ domains: object[], problems: string[] }}
+ * @returns {Promise<{ domains: Array<{ id: string, name: string, [key: string]: any }>, problems: string[] }>}
  */
 export async function loadUserDomains(readdir, readFile, dir) {
   if (typeof dir !== 'string' || dir === '') return { domains: [], problems: [] }
   let names = []
   try {
     names = (await readdir(dir)).filter(name => name.toLowerCase().endsWith('.json'))
-  } catch {
+  } catch (error) {
+    if (!isMissingError(error)) {
+      domainLog.warn(`读取领域目录失败：${dir}（${error?.code ?? error?.message ?? 'unknown'}）`)
+      return { domains: [], problems: [`${dir}: ${error?.code ?? error?.message ?? '读取失败'}`] }
+    }
     return { domains: [], problems: [] }
   }
   const domains = []
@@ -302,5 +325,9 @@ export function domainBuildRules(domain) {
 /** 质检阶：这一行当的验收项。 */
 export function domainQaChecks(domain) {
   if (domain === undefined || domain.qaChecks.length === 0) return ''
-  return ['', `## 「${domain.name}」的专业验收项（逐条核，命中即写进 reasons）`, ...domain.qaChecks.map(rule => `- ${rule}`)].join('\n')
+  return [
+    '',
+    `## 「${domain.name}」的专业验收项（逐条核，命中即写进 reasons）`,
+    ...domain.qaChecks.map(rule => `- ${rule}`),
+  ].join('\n')
 }

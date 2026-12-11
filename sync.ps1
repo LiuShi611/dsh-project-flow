@@ -1,8 +1,8 @@
 ﻿# 把源码目录同步到 profile 的 node_modules 副本，然后热重载插件。
 #
-# 这个插件是以 `file:D:\dsh-plugins\dsh-project-flow` 登记进 profile 的，但 pnpm
-# 落地时把文件复制了一份到 profiles\<profile>\node_modules\dsh-project-flow，
-# 不是软链。所以只改源码目录不会生效，必须同步过去。
+# 2026-12-11 起这一步不需要了：profile 里那个位置是目录联接（junction），直接
+# 指向源码 D:\工作流\dsh-project-flow，改源码就是改插件。脚本留着是给两种情况
+# 兜底：老机器上安装位还是复制件，以及 pnpm 重装把联接冲掉之后。
 #
 # 用法：  pwsh -File sync.ps1
 #         pwsh -File sync.ps1 -Profile desktop
@@ -19,6 +19,15 @@ $target = Join-Path $home_ "profiles\$Profile\node_modules\dsh-project-flow"
 
 if (-not (Test-Path $target)) {
   throw "找不到已安装的副本：$target`n先在插件管理器里装一次，或确认 profile 名对不对。"
+}
+
+# 安装位是目录联接时，它本身就是源码，再拷一遍纯属自伤（会把源码覆盖成源码）。
+$link = Get-Item $target -Force -ErrorAction SilentlyContinue
+if ($link -and $link.LinkType) {
+  Write-Host "安装位是 $($link.LinkType)：$target"
+  Write-Host "  -> $($link.Target)"
+  Write-Host '指向的就是源码，不需要同步。改完源码到插件管理器把 project-flow 关掉再打开即可。' -ForegroundColor Green
+  return
 }
 
 Write-Host "源：  $Source"

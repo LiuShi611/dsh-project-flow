@@ -14,11 +14,12 @@
  */
 
 import { execFile } from 'node:child_process'
-import { writeFile, readFile, readdir, stat, rename, rm } from 'node:fs/promises'
+import { readFile, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { FLOW_DIR_NAME } from './shared/constants.mjs'
-import { stripBom } from './shared/util.mjs'
+import { normalizeLocale, t } from './shared/i18n/index.mjs'
+import { stripBom, writeFileAtomic } from './shared/util.mjs'
 
 export const EVIDENCE_FILE = 'Completion_Evidence.json'
 // v2：加了 execution 段（宿主 / 版本 / 模型 / 沙箱 / 真实用量）。
@@ -78,7 +79,7 @@ async function pickPython(cwd) {
     } catch {
       continue
     }
-    if (!await fileWorks(exe, ['-V'], cwd)) continue
+    if (!(await fileWorks(exe, ['-V'], cwd))) continue
     // 路径带空格才加引号：cmd /c 会把裸引号吃掉，无空格时加了反而坏事。
     return exe.includes(' ') ? `"${exe}"` : exe
   }
@@ -122,8 +123,8 @@ async function detectIn(cwd) {
     if (await has(file)) return { command, why: `目录里有 ${file}` }
   }
 
-  const hasPytestConfig = await has('pytest.ini') || await has('conftest.py')
-    || await has('tox.ini') || await has('setup.cfg')
+  const hasPytestConfig =
+    (await has('pytest.ini')) || (await has('conftest.py')) || (await has('tox.ini')) || (await has('setup.cfg'))
 
   let entries = []
   try {
@@ -134,9 +135,7 @@ async function detectIn(cwd) {
   const pyTest = entries.find(name => /^test_.+\.py$/.test(name)) ?? entries.find(name => /_test\.py$/.test(name))
 
   if (hasPytestConfig || pyTest !== undefined) {
-    const pattern = pyTest === undefined
-      ? 'test_*.py'
-      : /^test_.+\.py$/.test(pyTest) ? 'test_*.py' : '*_test.py'
+    const pattern = pyTest === undefined ? 'test_*.py' : /^test_.+\.py$/.test(pyTest) ? 'test_*.py' : '*_test.py'
     const runner = hasPytestConfig ? '-m pytest -q' : `-m unittest discover -v -p ${pattern}`
     const why = hasPytestConfig ? '有 pytest 配置' : `目录里有 ${pyTest}`
     const py = await pickPython(cwd)
@@ -162,15 +161,27 @@ async function detectIn(cwd) {
 
 /** 扫一层子目录时跳过的目录，进去纯属浪费时间。 */
 const SKIP_DIRS = new Set([
-  'node_modules', '.git', '.project-flow', '.venv', 'venv',
-  '__pycache__', 'dist', 'build', 'out', 'target', '.next',
+  'node_modules',
+  '.git',
+  '.project-flow',
+  '.venv',
+  'venv',
+  '__pycache__',
+  'dist',
+  'build',
+  'out',
+  'target',
+  '.next',
 ])
 
 /** 两个路径是不是同一个目录。Windows 不分大小写，也容忍末尾斜杠和相对写法。 */
 function isSameDir(left, right) {
   if (typeof left !== 'string' || typeof right !== 'string') return false
   if (left.trim() === '' || right.trim() === '') return false
-  const norm = p => resolve(p).replace(/[\\/]+$/u, '').toLowerCase()
+  const norm = p =>
+    resolve(p)
+      .replace(/[\\/]+$/u, '')
+      .toLowerCase()
   try {
     return norm(left) === norm(right)
   } catch {
@@ -189,7 +200,7 @@ function isSameDir(left, right) {
  * （本机实测踩过：脚本和测试都在 csv2md/ 下，根目录干干净净，探测直接说没找到）。
  * 所以返回值多带一个 cwd，告诉调用方该在哪儿跑。
  *
- * @param options.flowRoot 当前工作流根目录。传了就在「往下扫一层」之前先判断
+ * @param {{ flowRoot?: string }} [options] 当前工作流根目录配置。传了就在「往下扫一层」之前先判断
  *   这一层是不是根本身：是的话子目录属于别的项目，扫了只会抓错人。
  */
 export async function detectTestCommand(cwd, options = {}) {
@@ -270,39 +281,41 @@ export function runTestCommand(command, cwd, timeoutMs = DEFAULT_TEST_TIMEOUT_MS
     const shell = isWindows ? 'cmd.exe' : '/bin/sh'
     const flag = isWindows ? '/c' : '-c'
 
-    execFile(shell, [flag, command], {
-      cwd,
-      timeout: timeoutMs,
-      maxBuffer: 4 * 1024 * 1024,
-      windowsHide: true,
-    }, (error, stdout, stderr) => {
-      const durationMs = Date.now() - startedAt
-      // 非零退出、超时、命令不存在都会走到 error 分支。
-      // exit code 0 是唯一算通过的情况，其余一律 false，不做推测。
-      const exitCode = error === null
-        ? 0
-        : typeof error.code === 'number'
-          ? error.code
-          : null
-      resolve({
-        command,
-        ran: true,
-        ok: exitCode === 0,
-        exitCode,
-        durationMs,
-        stdoutTail: String(stdout ?? '').slice(-4000),
-        stderrTail: String(stderr ?? '').slice(-4000),
-        reason: error === null
-          ? 'exit code 0'
-          : error.killed === true
-            ? `超过 ${Math.round(timeoutMs / 1000)} 秒被终止`
-            : exitCode === 9009 || exitCode === 127
-              // 命令本身就没找到。Windows 上这条最常见的原因是 python
-              // 指向了应用商店的占位程序，它退出码就是 9009。
-              ? `exit code ${exitCode}：命令没找到，把解释器全路径写进 testCommand 再跑`
-              : `exit code ${exitCode ?? '未知'}`,
-      })
-    })
+    execFile(
+      shell,
+      [flag, command],
+      {
+        cwd,
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => {
+        const durationMs = Date.now() - startedAt
+        // 非零退出、超时、命令不存在都会走到 error 分支。
+        // exit code 0 是唯一算通过的情况，其余一律 false，不做推测。
+        const exitCode = error === null ? 0 : typeof error.code === 'number' ? error.code : null
+        resolve({
+          command,
+          ran: true,
+          ok: exitCode === 0,
+          exitCode,
+          durationMs,
+          stdoutTail: String(stdout ?? '').slice(-4000),
+          stderrTail: String(stderr ?? '').slice(-4000),
+          reason:
+            error === null
+              ? 'exit code 0'
+              : error.killed === true
+                ? `超过 ${Math.round(timeoutMs / 1000)} 秒被终止`
+                : exitCode === 9009 || exitCode === 127
+                  ? // 命令本身就没找到。Windows 上这条最常见的原因是 python
+                    // 指向了应用商店的占位程序，它退出码就是 9009。
+                    `exit code ${exitCode}：命令没找到，把解释器全路径写进 testCommand 再跑`
+                  : `exit code ${exitCode ?? '未知'}`,
+        })
+      },
+    )
   })
 }
 
@@ -363,18 +376,19 @@ export async function collectFileChanges(gitRun, attempts, fallbackFiles) {
       const code = kindOf.get(path)
       return {
         path,
-        change: code === 'A'
-          ? 'added'
-          : code === 'D'
-            ? 'deleted'
-            : code === 'M' || code === 'T'
-              ? 'modified'
-              // 没拿到 name-status 时才退回去看行数
-              : Number(added) > 0 && Number(deleted) === 0
-                ? 'added'
-                : Number(added) === 0 && Number(deleted) > 0
-                  ? 'deleted'
-                  : 'modified',
+        change:
+          code === 'A'
+            ? 'added'
+            : code === 'D'
+              ? 'deleted'
+              : code === 'M' || code === 'T'
+                ? 'modified'
+                : // 没拿到 name-status 时才退回去看行数
+                  Number(added) > 0 && Number(deleted) === 0
+                  ? 'added'
+                  : Number(added) === 0 && Number(deleted) > 0
+                    ? 'deleted'
+                    : 'modified',
         added_lines: isBinary ? null : Number(added),
         deleted_lines: isBinary ? null : Number(deleted),
         measured: !isBinary,
@@ -429,15 +443,27 @@ export function costOf({ inputTokens, outputTokens, pricing, cnyRate }) {
  */
 export async function buildEvidence(input) {
   const {
-    project, artifacts, startedAt,
-    intent, requirements,
-    test, cost, counters, files, qa, assumptions, execution, budget,
+    project,
+    artifacts,
+    startedAt,
+    intent,
+    requirements,
+    test,
+    cost,
+    counters,
+    files,
+    qa,
+    assumptions,
+    execution,
+    budget,
   } = input
 
-  const risks = [...new Set([
-    ...(Array.isArray(qa?.acceptableRisks) ? qa.acceptableRisks : []),
-    ...(Array.isArray(assumptions) ? assumptions : []),
-  ])].filter(item => typeof item === 'string' && item.trim() !== '')
+  const risks = [
+    ...new Set([
+      ...(Array.isArray(qa?.acceptableRisks) ? qa.acceptableRisks : []),
+      ...(Array.isArray(assumptions) ? assumptions : []),
+    ]),
+  ].filter(item => typeof item === 'string' && item.trim() !== '')
 
   // 宿主有没有报真实用量，决定了 cost_incurred 那一段该怎么说话。
   //
@@ -451,11 +477,12 @@ export async function buildEvidence(input) {
   const usage = normalizeUsage(execution?.usage)
   const estimatedTokens = (cost?.inputTokens ?? 0) + (cost?.outputTokens ?? 0)
   const actualTokens = usage === null ? null : usage.input_tokens + usage.output_tokens
-  const usageNote = actualTokens === null
-    ? '子会话只返回文本、不返回 token 用量，这里按约 2.5 字符一 token 估算，与真实账单有偏差'
-    : `宿主报了真实用量（见 execution.usage）：实报 ${actualTokens} token，这里是按字符估的 ${estimatedTokens}`
-      + `（${estimatedTokens === 0 ? '没法比' : `约合实报的 ${Math.round((estimatedTokens / actualTokens) * 100)}%`}）。`
-      + '这个估算只覆盖会话正文，不含系统提示词和工具往返，别当账单用。'
+  const usageNote =
+    actualTokens === null
+      ? '子会话只返回文本、不返回 token 用量，这里按约 2.5 字符一 token 估算，与真实账单有偏差'
+      : `宿主报了真实用量（见 execution.usage）：实报 ${actualTokens} token，这里是按字符估的 ${estimatedTokens}` +
+        `（${estimatedTokens === 0 ? '没法比' : `约合实报的 ${Math.round((estimatedTokens / actualTokens) * 100)}%`}）。` +
+        '这个估算只覆盖会话正文，不含系统提示词和工具往返，别当账单用。'
 
   return {
     schema_version: EVIDENCE_SCHEMA_VERSION,
@@ -465,8 +492,14 @@ export async function buildEvidence(input) {
 
     // 1
     requirement_met: test?.ok === true,
+    // 验收口径有两种，别混成一种：
+    //   external_test        跑项目自己的测试命令（npm test / node --test …）
+    //   requirement_checks   判据本身就是可执行命令，以判据汇总说了算
+    // 第二种是 2026-12-10 补的：任务书里写着 4 条可执行 check、也都过了，
+    // 旧版本却去猜一条 `npm test`（本机没装，退出码 9009）把结论打成 false，
+    // 同一份证据包里 QA 写「断言 PASS｜过 4 / 未过 0」——自己打自己。
     requirement_source: {
-      kind: 'external_test',
+      kind: typeof test?.kind === 'string' && test.kind !== '' ? test.kind : 'external_test',
       command: test?.command ?? '',
       ran: test?.ran === true,
       exit_code: test?.exitCode ?? null,
@@ -490,6 +523,11 @@ export async function buildEvidence(input) {
       // 子会话不返回 token 用量时这是按字符估的；宿主报了真账时它是对照组。
       // 两种情况的说法不一样，见上面 usageNote 的注释。
       method: 'estimated_from_characters',
+      // 宿主没报真实用量时，这一格的所有金额都是估的，不是账单。
+      // 单给一个布尔位，报告和下游脚本不用去猜 method 字符串是什么意思。
+      // 实测低估 4.5–9.9 倍（AB-真实账-修正.md、AB-54.1-重算.md），
+      // 所以报告首页必须把这句话打出来，不能只缩在 precision_note 里。
+      estimated: actualTokens === null,
       usd_basis: 'plugin_price_table',
       usd_note: '金额 = token × 插件价目表折算。宿主只报 token，不报钱；这一格不是宿主编单。',
       precision_note: usageNote,
@@ -505,28 +543,31 @@ export async function buildEvidence(input) {
        *
        * 光给一个数看不出「这轮到底控住没有」，所以四个一起给。
        */
-      budget: budget === null || budget === undefined ? null : {
-        limit_usd: numOr(budget.limit_usd, 0),
-        usd_from_estimated_tokens: numOr(budget.estimated_usd, 0),
-        usd_from_actual_tokens: budget.actual_usd === null || budget.actual_usd === undefined
+      budget:
+        budget === null || budget === undefined
           ? null
-          : numOr(budget.actual_usd, 0),
-        enforced_usd: numOr(budget.enforced_usd, 0),
-        enforced_basis: typeof budget.basis === 'string' ? budget.basis : 'estimated',
-        exceeded: budget.exceeded === true,
-        /**
-         * 这个上限管到哪儿、管不到哪儿。
-         *
-         * 它是**每次调用前**熔断：pipeline 在 onAttempt 里查——也就是每起一次
-         * 子会话、每重试一次之前都会查，不是每个阶段只查一次。所以正在执行的
-         * 那一轮收不回来，实际花掉的钱可能比上限多一点。
-         *
-         * 字段名写 before_each_attempt 而不是 before_each_stage：后者会让人以为
-         * 一个阶段只查一次，而一阶里重试三次就是三次开销。
-         */
-        enforcement: 'before_each_attempt',
-        enforcement_note: '每次调用前熔断：超限后不再起新的子会话（含阶内重试），但正在跑的那一轮会跑完，所以实际可能略超上限。',
-      },
+          : {
+              limit_usd: numOr(budget.limit_usd, 0),
+              usd_from_estimated_tokens: numOr(budget.estimated_usd, 0),
+              usd_from_actual_tokens:
+                budget.actual_usd === null || budget.actual_usd === undefined ? null : numOr(budget.actual_usd, 0),
+              enforced_usd: numOr(budget.enforced_usd, 0),
+              enforced_basis: typeof budget.basis === 'string' ? budget.basis : 'estimated',
+              exceeded: budget.exceeded === true,
+              /**
+               * 这个上限管到哪儿、管不到哪儿。
+               *
+               * 它是**每次调用前**熔断：pipeline 在 onAttempt 里查——也就是每起一次
+               * 子会话、每重试一次之前都会查，不是每个阶段只查一次。所以正在执行的
+               * 那一轮收不回来，实际花掉的钱可能比上限多一点。
+               *
+               * 字段名写 before_each_attempt 而不是 before_each_stage：后者会让人以为
+               * 一个阶段只查一次，而一阶里重试三次就是三次开销。
+               */
+              enforcement: 'before_each_attempt',
+              enforcement_note:
+                '每次调用前熔断：超限后不再起新的子会话（含阶内重试），但正在跑的那一轮会跑完，所以实际可能略超上限。',
+            },
     },
 
     // 3
@@ -586,7 +627,32 @@ export async function buildEvidence(input) {
       mode: typeof execution?.mode === 'string' ? execution.mode : 'safe',
       usage,
     },
+
+    /**
+     * 这一轮在什么环境下跑的、哪些能力缺失、因此哪几个数字要打折。
+     *
+     * 以前这些探测结果只用来决定「能不能继续」（git 有没有、模型目录探到几个），
+     * 跑完就丢了。可这份报告是给人拿去做判断的——他得知道「回滚到底能不能用」
+     * 「这个金额是账单还是估算」。降级不写后果，等于把问题推给读报告的人。
+     *
+     * 每条都是 { available, consequence }；拿不到的写 'unknown'，不许写 false 蒙混。
+     */
+    capabilities: normalizeCapabilities(input.capabilities),
   }
+}
+
+function normalizeCapabilities(raw) {
+  const source = raw !== null && typeof raw === 'object' ? raw : {}
+  const out = {}
+  for (const [key, value] of Object.entries(source)) {
+    if (value === null || typeof value !== 'object') continue
+    const available = value.available === true ? true : value.available === false ? false : 'unknown'
+    out[key] = {
+      available,
+      consequence: typeof value.consequence === 'string' ? value.consequence : '',
+    }
+  }
+  return out
 }
 
 /**
@@ -631,23 +697,15 @@ function numOr(value, fallback) {
 /**
  * 落盘。文件名固定，覆盖写——每次读取都是最新一次验收的结果。
  *
- * 先写同目录临时文件再 rename：这个包被 status 之类的只读工具随时读，
- * 半截 JSON 会让它们报「证据包损坏」，而那是写的时候被杀造成的，
- * 不是内容有问题。rename 是原子的，最坏只是丢掉这次更新。
+ * 用 `shared/util.mjs` 的 `writeFileAtomic`，这里不再自己写一份 tmp+rename。
+ * 以前这里内联了一份：同样先写临时文件再 rename，同样在 Windows 上被占用时
+ * 退回覆盖，但两份的退避、清理、报错口径各写了一遍，改一处忘一处就让证据包
+ * 和 state.json 的可靠性分叉。原子写只留一个实现，这份是转调。
  */
 export async function writeEvidence(artifacts, evidence) {
   const path = join(artifacts, EVIDENCE_FILE)
   const text = `${JSON.stringify(evidence, null, 2)}\n`
-  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`
-  try {
-    await writeFile(tmp, text, 'utf8')
-    await rename(tmp, path)
-  } catch (error) {
-    // Windows 上目标被占着时 rename 会失败；退回直接覆盖，总比丢掉这次更新好
-    await writeFile(path, text, 'utf8')
-    await rm(tmp, { force: true }).catch(() => {})
-    if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error
-  }
+  await writeFileAtomic(path, text)
   return path
 }
 
@@ -667,8 +725,13 @@ export async function readEvidence(artifacts) {
  * 「跑了没过」和「压根没跑」。以前两支写法把没配 testCommand 的情况也印成
  * 「未通过」，同一条摘要里上半句写着 PASS、下半句写着未通过，自己打自己。
  * 现在按 requirement_source.ran 先分流，没跑就如实说没跑并给出原因。
+ *
+ * @param {Record<string, any>} evidence 证据包
+ * @param {string} path 证据包路径
+ * @param {{ locale?: string }} [options] 只影响措辞，不影响任何取值
  */
-export function evidenceSummary(evidence, path) {
+export function evidenceSummary(evidence, path, options = {}) {
+  const locale = normalizeLocale(options.locale)
   const cost = evidence.cost_incurred
   const retry = evidence.retry_count
   const source = evidence.requirement_source ?? {}
@@ -677,22 +740,41 @@ export function evidenceSummary(evidence, path) {
   let testLine
   if (source.ran !== true) {
     const note = typeof source.note === 'string' ? source.note.trim() : ''
-    testLine = `· 测试 未跑（原因：${note === '' ? '没有配置 testCommand' : note}）`
+    testLine = t(locale, 'summary.test.notRun', {
+      why: note === '' ? t(locale, 'summary.test.notRunNoCommand') : note,
+    })
   } else if (evidence.requirement_met === true) {
-    testLine = `· 测试 通过（exit ${exitCode ?? 0}）`
+    testLine =
+      source.kind === 'requirement_checks'
+        ? t(locale, 'summary.test.passedChecks')
+        : t(locale, 'summary.test.passed', { exit: exitCode ?? 0 })
   } else {
-    testLine = `· 测试 未通过（exit ${exitCode ?? '未知'}）`
+    testLine =
+      source.kind === 'requirement_checks'
+        ? t(locale, 'summary.test.failedChecks')
+        : t(locale, 'summary.test.failed', { exit: exitCode ?? '?' })
   }
 
   return [
-    `完成证据包：${path}`,
+    t(locale, 'summary.evidence', { path }),
     testLine,
     // 这个数是插件按字符估的，子会话拿不到 token 用量；必须写明白，
     // 否则会和下面 codex 自己实报的用量并排出现、被当成同一份账单。
-    `· 消耗约 ${cost.total_tokens} token ≈ ¥${cost.cny_from_estimated_tokens}`
-      + '（插件按字符估算，金额按价目表折算；不是宿主账单）',
-    `· 重试 ${retry.total} 次（阶内 ${retry.stage_retries ?? 0}，返工 ${retry.reworks}，回滚 ${retry.rollbacks}）`,
-    `· 改动 ${evidence.files_summary.count} 个文件 +${evidence.files_summary.added_lines}/-${evidence.files_summary.deleted_lines} 行`,
-    `· 残留风险 ${evidence.remaining_risks.length} 条`,
+    t(locale, 'summary.spend', {
+      tokens: cost.total_tokens,
+      cny: cost.cny_from_estimated_tokens,
+    }),
+    t(locale, 'summary.retry', {
+      total: retry.total,
+      stages: retry.stage_retries ?? 0,
+      reworks: retry.reworks,
+      rollbacks: retry.rollbacks,
+    }),
+    t(locale, 'summary.files', {
+      count: evidence.files_summary.count,
+      added: evidence.files_summary.added_lines,
+      deleted: evidence.files_summary.deleted_lines,
+    }),
+    t(locale, 'summary.risks', { count: evidence.remaining_risks.length }),
   ].join('\n')
 }

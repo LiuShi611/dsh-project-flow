@@ -11,7 +11,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import { readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { LIVE_DIR, sourceText } from './paths.mjs'
 
@@ -49,7 +48,10 @@ test('插了 security 的五环节配置能过校验', () => {
   const r = loadFlow(WITH_SECURITY)
   assert.equal(r.ok, true, describeFlowProblems(r))
   assert.equal(r.phases.length, 5)
-  assert.deepEqual(r.phases.map(p => p.id), ['requirement', 'plan', 'build', 'security', 'qa'])
+  assert.deepEqual(
+    r.phases.map(p => p.id),
+    ['requirement', 'plan', 'build', 'security', 'qa'],
+  )
 })
 
 test('slice(3, -1) 切出来的正是插在中间的那些', () => {

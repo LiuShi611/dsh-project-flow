@@ -28,7 +28,9 @@ void TRIAL
 
 const results = []
 const pending = []
-const check = (label, fn) => { pending.push({ label, fn }) }
+const check = (label, fn) => {
+  pending.push({ label, fn })
+}
 
 const runChecks = async () => {
   for (const item of pending) {
@@ -65,52 +67,44 @@ const STRICT = { flowGate: 'strict' }
  * 之前 CI 在 Linux 上红 5 条，就是因为没这一层：不是代码在两个平台表现不同，
  * 是样本只在一个平台上是有意义的。
  */
-const P = process.platform === 'win32'
-  ? p => p
-  : p => p.replace(/^[A-Za-z]:/u, '').replace(/\\/gu, '/')
+const P = process.platform === 'win32' ? p => p : p => p.replace(/^[A-Za-z]:/u, '').replace(/\\/gu, '/')
 
 // ── 默认（off）：不设目录门槛 ───────────────────────────
 
-check('默认就是 off：普通目录也放行', () => (
-  flowModeOf({}) === 'off' && insideFlow(P('C:\\work'), NONE) === true
-))
-check('默认 off 下，任何别的地方都能开', () => (
-  insideFlow(P('C:\\随便一个地方'), NONE) === true
-))
-check('auto 是合法值，同样不拦', () => (
-  flowModeOf({ flowGate: 'auto' }) === 'auto' && insideFlow(P('C:\\work'), { flowGate: 'auto' }) === true
-))
+check('默认就是 off：普通目录也放行', () => flowModeOf({}) === 'off' && insideFlow(P('C:\\work'), NONE) === true)
+check('默认 off 下，任何别的地方都能开', () => insideFlow(P('C:\\随便一个地方'), NONE) === true)
+check(
+  'auto 是合法值，同样不拦',
+  () => flowModeOf({ flowGate: 'auto' }) === 'auto' && insideFlow(P('C:\\work'), { flowGate: 'auto' }) === true,
+)
 
 // ── strict：只认工作流目录 ──────────────────────────────
 
-check('strict：普通目录不放行', () => (
-  insideFlow(P('C:\\work'), STRICT) === false
-))
-check('strict：工作流目录本身可以开', () => (
-  insideFlow(P(`C:\\work\\${FLOW_DIR_NAME}`), STRICT) === true
-))
-check('strict：工作流下面的子目录也可以', () => (
-  insideFlow(P(`C:\\work\\${FLOW_DIR_NAME}\\api`), STRICT) === true
-))
-check('strict：名字只是前缀的一部分不算（工作流备份 不是 工作流）', () => (
-  insideFlow(P(`C:\\work\\${FLOW_DIR_NAME}备份`), STRICT) === false
-))
-check('strict：路径里任何一层叫工作流都算', () => (
-  insideFlow(P(`C:/work/${FLOW_DIR_NAME}/很深的/子目录`), STRICT) === true
-))
-check('strict：正斜杠反斜杠都认', () => (
-  insideFlow(P(`C:/work/${FLOW_DIR_NAME}`), STRICT) === true
-  && insideFlow(P(`C:\\work\\${FLOW_DIR_NAME}`), STRICT) === true
-))
+check('strict：普通目录不放行', () => insideFlow(P('C:\\work'), STRICT) === false)
+check('strict：工作流目录本身可以开', () => insideFlow(P(`C:\\work\\${FLOW_DIR_NAME}`), STRICT) === true)
+check('strict：工作流下面的子目录也可以', () => insideFlow(P(`C:\\work\\${FLOW_DIR_NAME}\\api`), STRICT) === true)
+check(
+  'strict：名字只是前缀的一部分不算（工作流备份 不是 工作流）',
+  () => insideFlow(P(`C:\\work\\${FLOW_DIR_NAME}备份`), STRICT) === false,
+)
+check(
+  'strict：路径里任何一层叫工作流都算',
+  () => insideFlow(P(`C:/work/${FLOW_DIR_NAME}/很深的/子目录`), STRICT) === true,
+)
+check(
+  'strict：正斜杠反斜杠都认',
+  () =>
+    insideFlow(P(`C:/work/${FLOW_DIR_NAME}`), STRICT) === true &&
+    insideFlow(P(`C:\\work\\${FLOW_DIR_NAME}`), STRICT) === true,
+)
 
 // ── off：明确表示不要这道门 ─────────────────────────────
 
-check('off 模式任何目录都能开', () => (
-  insideFlow(P('C:\\随便一个地方'), OFF) === true
-))
-check('写错的模式值退到 off，不会意外把门关上', () => (
-  flowModeOf({ flowGate: '瞎写' }) === 'off' && insideFlow(P('C:\\work'), { flowGate: '瞎写' }) === true
-))
+check('off 模式任何目录都能开', () => insideFlow(P('C:\\随便一个地方'), OFF) === true)
+check(
+  '写错的模式值退到 off，不会意外把门关上',
+  () => flowModeOf({ flowGate: '瞎写' }) === 'off' && insideFlow(P('C:\\work'), { flowGate: '瞎写' }) === true,
+)
 
 // ── 自动建目录：这一版新增的那一步 ──────────────────────
 
@@ -124,12 +118,11 @@ check('普通目录里会自动把工作流建出来，并把工作目录指过�
   // 显式把 flowRoot 指到临时目录里：不配的话，cwd 落在系统盘时根会被挪到
   // 别的盘（那是有意的），这条断言就跟平台无关了。
   const ensured = await ensureFlowRoot(base, { flowRoot: join(base, FLOW_DIR_NAME), flowGate: 'strict' })
-  const exists = await stat(ensured.root).then(info => info.isDirectory()).catch(() => false)
+  const exists = await stat(ensured.root)
+    .then(info => info.isDirectory())
+    .catch(() => false)
   return {
-    ok: ensured.created === true
-      && ensured.moved === true
-      && ensured.root === join(base, FLOW_DIR_NAME)
-      && exists,
+    ok: ensured.created === true && ensured.moved === true && ensured.root === join(base, FLOW_DIR_NAME) && exists,
     detail: `${ensured.root} created=${ensured.created}`,
   }
 })
@@ -157,28 +150,40 @@ check('配了绝对 flowRoot 时按配置建，不看名字', async () => {
 // ── 配了绝对路径：只在 strict 下认子树 ──────────────────
 
 const ROOT = P('C:\\Users\\someone\\流向')
-check('strict + flowRoot 绝对路径：根可以开', () =>
-  insideFlow(ROOT, { flowRoot: ROOT, flowGate: 'strict' }) === true)
-check('strict + flowRoot 绝对路径：子目录可以开', () =>
-  insideFlow(P('C:\\Users\\someone\\流向\\proj'), { flowRoot: ROOT, flowGate: 'strict' }) === true)
-check('strict + flowRoot 绝对路径：外面不行', () =>
-  insideFlow(P('C:\\Users\\ASUS\\别处'), { flowRoot: ROOT, flowGate: 'strict' }) === false)
-check('strict + flowRoot 绝对路径：不再看名字（叫工作流也不认）', () =>
-  insideFlow(P(`C:\\work\\${FLOW_DIR_NAME}`), { flowRoot: ROOT, flowGate: 'strict' }) === false)
-check('flowRoot 尾随反斜杠不影响', () =>
-  // 尾随那个分隔符也要过 P()：ROOT 在 Linux 上已经是正斜杠了，
-  // 后面再手工接一个 `\\` 就变成 `/x/y\` —— 一半一半，两个平台都不认。
-  insideFlow(P('C:\\Users\\someone\\流向\\proj'), { flowRoot: P('C:\\Users\\someone\\流向\\'), flowGate: 'strict' }) === true)
+check('strict + flowRoot 绝对路径：根可以开', () => insideFlow(ROOT, { flowRoot: ROOT, flowGate: 'strict' }) === true)
+check(
+  'strict + flowRoot 绝对路径：子目录可以开',
+  () => insideFlow(P('C:\\Users\\someone\\流向\\proj'), { flowRoot: ROOT, flowGate: 'strict' }) === true,
+)
+check(
+  'strict + flowRoot 绝对路径：外面不行',
+  () => insideFlow(P('C:\\Users\\ASUS\\别处'), { flowRoot: ROOT, flowGate: 'strict' }) === false,
+)
+check(
+  'strict + flowRoot 绝对路径：不再看名字（叫工作流也不认）',
+  () => insideFlow(P(`C:\\work\\${FLOW_DIR_NAME}`), { flowRoot: ROOT, flowGate: 'strict' }) === false,
+)
+check(
+  'flowRoot 尾随反斜杠不影响',
+  () =>
+    // 尾随那个分隔符也要过 P()：ROOT 在 Linux 上已经是正斜杠了，
+    // 后面再手工接一个 `\\` 就变成 `/x/y\` —— 一半一半，两个平台都不认。
+    insideFlow(P('C:\\Users\\someone\\流向\\proj'), {
+      flowRoot: P('C:\\Users\\someone\\流向\\'),
+      flowGate: 'strict',
+    }) === true,
+)
 // 配了绝对路径不再顺带把门关死：默认 off 时，别处也能先试试。
-check('默认 off 时配了 flowRoot 也不拦别处', () =>
-  insideFlow(P('C:\\别的目录'), { flowRoot: ROOT }) === true)
+check('默认 off 时配了 flowRoot 也不拦别处', () => insideFlow(P('C:\\别的目录'), { flowRoot: ROOT }) === true)
 
 // ── 配了个名字：还是认名字 ──────────────────────────────
 
-check('flowRoot 填名字：strict 下按名字认', () => (
-  insideFlow(P('C:\\work\\我的活\\a'), { flowRoot: '我的活', flowGate: 'strict' }) === true
-  && insideFlow(P(`C:\\work\\${FLOW_DIR_NAME}`), { flowRoot: '我的活', flowGate: 'strict' }) === false
-))
+check(
+  'flowRoot 填名字：strict 下按名字认',
+  () =>
+    insideFlow(P('C:\\work\\我的活\\a'), { flowRoot: '我的活', flowGate: 'strict' }) === true &&
+    insideFlow(P(`C:\\work\\${FLOW_DIR_NAME}`), { flowRoot: '我的活', flowGate: 'strict' }) === false,
+)
 
 // ── 提示语要给对的地方 ──────────────────────────────────
 
@@ -189,10 +194,11 @@ check('被拦住时给出该去的目录，并说明目录会自动建', () => {
   // 所以拿 flowRootOf 算出来的那个来比，别写死。
   const target = flowRootOf(cwd, STRICT)
   return {
-    ok: text.includes(target)
-      && /不用你自己建/u.test(text)
-      && /自动建|会把这个目录建出来/u.test(text)
-      && /flow-set 门控 off/u.test(text),
+    ok:
+      text.includes(target) &&
+      /不用你自己建/u.test(text) &&
+      /自动建|会把这个目录建出来/u.test(text) &&
+      /flow-set 门控 off/u.test(text),
     detail: text.slice(0, 260),
   }
 })

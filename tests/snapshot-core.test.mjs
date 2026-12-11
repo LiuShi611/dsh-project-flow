@@ -135,9 +135,17 @@ test('precise 回滚：删除后因此变空的目录会被清掉，非空目录
   })
 })
 
-// ── d 模型不写 files 台账仍记录 ─────────────────────────────
+// ── d 台账以 diff 为准，自述只作补充 ───────────────────────
+//
+// 这一块原来叫「模型没写 files 时退回 diff，写了就以它为准」，断言是
+// 「自述非空时不该再算 diff」。那句话本身是 bug：它让补丁台账、越界检查、
+// 证据包的 files_modified 三件事全由模型一句话决定，而 README 写的是
+// 「台账记的是插件通过快照 diff 看到的实际改动」。
+//
+// 2026-12-09 改成以 diff 为准（要求 5），这条断言跟着反过来。改的是断言，
+// 不是测试的意图：原来要守的是「台账里得有真实改动」，这个意图没变。
 
-test('台账：模型没写 files 时退回 diff，写了就以它为准', needGit, async () => {
+test('台账：一律以快照 diff 为准，自述不能盖掉它', needGit, async () => {
   await withWorkspace(async dir => {
     await writeFile(join(dir, 'base.txt'), 'base\n', 'utf8')
     const before = await takeSnapshot(dir, PROJECT, '基线')
@@ -148,8 +156,9 @@ test('台账：模型没写 files 时退回 diff，写了就以它为准', needG
     assert.ok(missing.includes('new.txt'), `undefined 时没记录到 new.txt：${missing.join(' / ')}`)
     const empty = await attemptFiles(dir, PROJECT, before.commit, [])
     assert.ok(empty.includes('new.txt'), `空数组时没记录到 new.txt：${empty.join(' / ')}`)
+    // 自述了一个实际不存在的文件：清单里只能是真实改动，不能是它说的那个
     const claimed = await attemptFiles(dir, PROJECT, before.commit, ['only/this.txt'])
-    assert.deepEqual(claimed, ['only/this.txt'], '自述非空时不该再算 diff')
+    assert.deepEqual(claimed, ['new.txt'], '自述非空时也要算 diff，且以 diff 为准')
     assert.deepEqual(await attemptFiles(dir, PROJECT, '', undefined), [], '没有快照就没有 diff 可退')
   })
 })
@@ -201,7 +210,7 @@ test('排除规则：快照忽略的文件既不进 diff，也不会被回滚删
 
 // ── g pruneSnapshots 截断数量正确 ───────────────────────────
 
-test('截断：留 3 张之后 rev-list 就是 3 条，pruned 数对得上', needGit, async () => {
+test('截断：留 3 张之后 rev-list 就是 3 条，pruned 数与最新内容都对得上', needGit, async () => {
   await withWorkspace(async dir => {
     for (let i = 0; i < 6; i += 1) {
       await writeFile(join(dir, 'c.txt'), `${i}\n`, 'utf8')
@@ -214,14 +223,23 @@ test('截断：留 3 张之后 rev-list 就是 3 条，pruned 数对得上', nee
     const pruned = await pruneSnapshots(dir, PROJECT, 3)
     assert.equal(pruned.ok, true, pruned.reason)
     assert.equal(pruned.pruned, 3)
-    // rev-list --count HEAD 就是日志条数，这里直接用同一个读数
-    assert.equal((await listSnapshots(dir, PROJECT, 20)).length, 3)
+    const after = await listSnapshots(dir, PROJECT, 20)
+    assert.equal(after.length, 3)
+    assert.deepEqual(
+      after.map(item => item.label),
+      ['第 6 张', '第 5 张', '更早的快照已截断'],
+    )
+    // 最新快照的树内容必须仍是最后一次写入的 5\n，绝不能倒退回旧版本
+    await writeFile(join(dir, 'c.txt'), 'dirty\n', 'utf8')
+    const restored = await restoreAll(dir, PROJECT, after[0].commit)
+    assert.equal(restored.ok, true, restored.reason)
+    assert.equal(await readFile(join(dir, 'c.txt'), 'utf8'), '5\n')
   })
 })
 
 // ── h snapshotKeep 生效 ─────────────────────────────────────
 
-test('保留上限：takeSnapshot 带 keep 时自己就把数量截到该值', needGit, async () => {
+test('保留上限：takeSnapshot 带 keep 时自己就把数量截到该值且保留最新内容', needGit, async () => {
   await withWorkspace(async dir => {
     for (let i = 0; i < 5; i += 1) {
       await writeFile(join(dir, 'c.txt'), `${i}\n`, 'utf8')
@@ -230,5 +248,13 @@ test('保留上限：takeSnapshot 带 keep 时自己就把数量截到该值', n
     }
     const list = await listSnapshots(dir, PROJECT, 20)
     assert.equal(list.length, 2)
+    assert.deepEqual(
+      list.map(item => item.label),
+      ['第 5 张', '更早的快照已截断'],
+    )
+    await writeFile(join(dir, 'c.txt'), 'dirty\n', 'utf8')
+    const restored = await restoreAll(dir, PROJECT, list[0].commit)
+    assert.equal(restored.ok, true, restored.reason)
+    assert.equal(await readFile(join(dir, 'c.txt'), 'utf8'), '4\n')
   })
 })

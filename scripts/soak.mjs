@@ -55,7 +55,11 @@ const KEEP_DIRS = num('keep', 20)
 const MAX_ROUNDS = num('max-rounds', 0) // 0 = 不限
 const OUT_DIR = str('out', join(PLUGIN_ROOT, 'soak-reports'))
 const QUIET = flag('quiet')
+// 系统挂起（Modern Standby / 休眠 / 合盖）期间进程被冻结，墙钟照走而任务没跑。
+// 默认把冻结时间从 deadline 里扣掉、往后顺延，保证跑满 HOURS 小时的有效运行。
+const FREEZE_COMP = !flag('no-freeze-comp')
 
+/** @returns {Promise<void>} */
 const sleep = (ms, signal) =>
   new Promise((resolve, reject) => {
     if (signal?.aborted === true) {
@@ -75,7 +79,11 @@ const sleep = (ms, signal) =>
 
 // ── 假子会话：回放固定文本，按 delay 模拟模型耗时 ──────────────
 
-const PLAN_REPLY = ['```json', JSON.stringify({ plan: '把 src.txt 改成 hello world', buildTicket: '改 src.txt' }), '```'].join('\n')
+const PLAN_REPLY = [
+  '```json',
+  JSON.stringify({ plan: '把 src.txt 改成 hello world', buildTicket: '改 src.txt' }),
+  '```',
+].join('\n')
 const QA_REPLY = [
   '```json',
   JSON.stringify({ verdict: 'PASS', reasons: ['要求都做到了'], acceptable_risks: ['没测并发场景，够用'] }),
@@ -120,25 +128,44 @@ function fakeCtx() {
   const effects = []
   const ctx = {
     subagents: makeSubagents(),
-    tools: { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
-    systemPrompt: { section() { return () => {} }, getSectionOrder() { return 2800 } },
-    effect(fn) { effects.push(fn) },
+    tools: {
+      register(tool) {
+        tools.set(tool.name, tool)
+        return () => tools.delete(tool.name)
+      },
+    },
+    systemPrompt: {
+      section() {
+        return () => {}
+      },
+      getSectionOrder() {
+        return 2800
+      },
+    },
+    effect(fn) {
+      effects.push(fn)
+    },
     inject(names, fn) {
       if (!names.includes('commands')) return
       fn({
-        get: (key) => (key === 'commands'
-          ? {
-            register(definition) {
-              commands.set(definition.name, definition)
-              return () => commands.delete(definition.name)
-            },
-          }
-          : undefined),
-        effect: (inner) => inner(),
+        get: key =>
+          key === 'commands'
+            ? {
+                register(definition) {
+                  commands.set(definition.name, definition)
+                  return () => commands.delete(definition.name)
+                },
+              }
+            : undefined,
+        effect: inner => inner(),
       })
     },
-    get() { return undefined },
-    on() { return () => {} },
+    get() {
+      return undefined
+    },
+    on() {
+      return () => {}
+    },
     logger: { info() {}, warn() {}, error() {} },
     root: {},
   }
@@ -173,7 +200,7 @@ async function dirSize(path) {
 }
 
 /** 快照是 git 仓库里的 commit，数一下 refs 里有多少个。 */
-async function snapshotCount(projectDir) {
+async function _snapshotCount(projectDir) {
   try {
     const { execFile } = await import('node:child_process')
     const { promisify } = await import('node:util')
@@ -191,7 +218,14 @@ async function readState(cwd, project) {
   try {
     const raw = await readFile(p, 'utf8')
     const j = JSON.parse(raw.replace(/^\uFEFF/, ''))
-    return { exists: true, ok: true, status: j.status, stage: j.stage, rework: j.rework, interruptedAt: j.interruptedAt }
+    return {
+      exists: true,
+      ok: true,
+      status: j.status,
+      stage: j.stage,
+      rework: j.rework,
+      interruptedAt: j.interruptedAt,
+    }
   } catch (error) {
     return { exists: true, ok: false, error: error.message }
   }
@@ -224,28 +258,34 @@ async function runRound(tools, commands, { cwd, project, interrupt }) {
   let stopFired = false
   let stopTimer
   if (interrupt && stopCmd !== undefined) {
-    stopTimer = setTimeout(() => {
-      stopFired = true
-      try {
-        const r = stopCmd.handler({ rawInput: project, agent, signal: undefined })
-        if (r !== null && typeof r?.catch === 'function') r.catch(() => {})
-      } catch {}
-    }, Math.round(STAGE_DELAY_MS * 2.5))
+    stopTimer = setTimeout(
+      () => {
+        stopFired = true
+        try {
+          const r = stopCmd.handler({ rawInput: project, agent, signal: undefined })
+          if (r !== null && typeof r?.catch === 'function') r.catch(() => {})
+        } catch {}
+      },
+      Math.round(STAGE_DELAY_MS * 2.5),
+    )
   }
 
   let outcome
   let error
   try {
-    const value = await runTool.execute({
-      project,
-      intent: '把 src.txt 改成 hello world',
-      requirements: ['改成 hello world'],
-      checks: [{ req: 1, check: 'git --version', checkExit: 0 }],
-      intentConfidence: 96,
-      questionsAsked: 2,
-      blindspots: BLINDSPOTS,
-      assumptions: ['按默认编码 UTF-8'],
-    }, { agent, signal: undefined })
+    const value = await runTool.execute(
+      {
+        project,
+        intent: '把 src.txt 改成 hello world',
+        requirements: ['改成 hello world'],
+        checks: [{ req: 1, check: 'git --version', checkExit: 0 }],
+        intentConfidence: 96,
+        questionsAsked: 2,
+        blindspots: BLINDSPOTS,
+        assumptions: ['按默认编码 UTF-8'],
+      },
+      { agent, signal: undefined },
+    )
     outcome = value.outcome
   } catch (err) {
     error = err.message
@@ -328,7 +368,27 @@ async function main() {
     console.log('')
   }
 
-  const deadline = Date.now() + HOURS * 3600 * 1000
+  // ── 冻结补偿 ────────────────────────────────────────────────
+  // 每 1 秒比一次墙钟。正常间隔 1 秒，一旦某次差出 5 秒以上，说明进程被系统挂起过
+  // （睡眠/合盖/休眠），把多出来的时间记进 frozenMs，deadline 相应后推。
+  // 主线程只会被同步调用阻塞，脚本里 git 与目录统计都是异步的，不会误判。
+  const startAt = Date.now()
+  const budgetMs = HOURS * 3600 * 1000
+  let frozenMs = 0
+  let freezeTicks = 0
+  const deadlineOf = () => startAt + budgetMs + (FREEZE_COMP ? frozenMs : 0)
+  let lastTick = Date.now()
+  const freezeWatcher = setInterval(() => {
+    const now = Date.now()
+    const delta = now - lastTick
+    if (delta > 5000) {
+      frozenMs += delta - 1000
+      freezeTicks += 1
+    }
+    lastTick = now
+  }, 1000)
+  if (freezeWatcher.unref) freezeWatcher.unref()
+
   const rounds = []
   const samples = [{ at: Date.now(), ...memSnapshot(), projects: 0, bytes: 0 }]
   let stopSampling = false
@@ -347,7 +407,7 @@ async function main() {
   async function worker(pi) {
     let round = 0
     const kept = []
-    while (Date.now() < deadline) {
+    while (Date.now() < deadlineOf()) {
       if (MAX_ROUNDS > 0 && round >= MAX_ROUNDS) break
       round += 1
       const name = `p${pi}-r${round}`
@@ -376,11 +436,11 @@ async function main() {
 
       if (!QUIET && round % 10 === 0) {
         const done = rounds.length
-        const bad = rounds.filter((r) => r.outcome !== 'passed' && r.outcome !== 'stopped').length
+        const bad = rounds.filter(r => r.outcome !== 'passed' && r.outcome !== 'stopped').length
         console.log(`  跑完 ${done} 轮，异常 ${bad} 轮（项目 ${pi} 第 ${round} 轮）`)
       }
 
-      const wait = Math.min(ROUND_INTERVAL_MS, Math.max(0, deadline - Date.now()))
+      const wait = Math.min(ROUND_INTERVAL_MS, Math.max(0, deadlineOf() - Date.now()))
       if (wait > 0) await sleep(wait).catch(() => {})
       else if (ROUND_INTERVAL_MS > 0) break
     }
@@ -391,44 +451,67 @@ async function main() {
 
   stopSampling = true
   clearInterval(sampler)
+  clearInterval(freezeWatcher)
   samples.push({ at: Date.now(), ...memSnapshot(), projects: rounds.length, bytes: (await dirSize(root)).bytes })
 
   // ── 统计 ────────────────────────────────────────────────────
   const total = rounds.length
   const byOutcome = {}
   for (const r of rounds) byOutcome[r.outcome] = (byOutcome[r.outcome] ?? 0) + 1
-  const threw = rounds.filter((r) => r.outcome === 'threw')
-  const stopped = rounds.filter((r) => r.outcome === 'stopped')
-  const resumeThrew = rounds.filter((r) => typeof r.resumeOutcome === 'string' && r.resumeOutcome.startsWith('threw'))
-  const resumePassed = rounds.filter((r) => r.resumeOutcome === 'passed')
-  const lockLeft = rounds.filter((r) => r.lockLeft === true)
-  const stateBroken = rounds.filter((r) => r.state?.exists === true && r.state.ok !== true)
-  const stateMissing = rounds.filter((r) => r.state?.exists !== true)
-  const times = rounds.map((r) => r.runMs).sort((a, b) => a - b)
-  const p = (q) => (times.length ? times[Math.min(times.length - 1, Math.floor(times.length * q))] : 0)
+  const threw = rounds.filter(r => r.outcome === 'threw')
+  const stopped = rounds.filter(r => r.outcome === 'stopped')
+  const resumeThrew = rounds.filter(r => typeof r.resumeOutcome === 'string' && r.resumeOutcome.startsWith('threw'))
+  const resumePassed = rounds.filter(r => r.resumeOutcome === 'passed')
+  const lockLeft = rounds.filter(r => r.lockLeft === true)
+  const stateBroken = rounds.filter(r => r.state?.exists === true && r.state.ok !== true)
+  const stateMissing = rounds.filter(r => r.state?.exists !== true)
+  const times = rounds.map(r => r.runMs).sort((a, b) => a - b)
+  const p = q => (times.length ? times[Math.min(times.length - 1, Math.floor(times.length * q))] : 0)
 
   const first = samples[0]
   const last = samples[samples.length - 1]
   const rssGrowth = Math.round((last.rssMb - first.rssMb) * 10) / 10
   const heapGrowth = Math.round((last.heapMb - first.heapMb) * 10) / 10
-  const elapsedMin = Math.round((last.at - first.at) / 60000 * 10) / 10
+  const wallMin = Math.round(((last.at - first.at) / 60000) * 10) / 10
+  const frozenMin = Math.round(((FREEZE_COMP ? frozenMs : 0) / 60000) * 10) / 10
+  const elapsedMin = Math.round(Math.max(0, wallMin - frozenMin) * 10) / 10
 
   const report = {
     generatedAt: new Date().toISOString(),
-    params: { hours: HOURS, projects: PROJECTS, stageDelayMs: STAGE_DELAY_MS, roundIntervalSec: ROUND_INTERVAL_MS / 1000, interruptRate: INTERRUPT_RATE, keepDirs: KEEP_DIRS, maxRounds: MAX_ROUNDS },
+    params: {
+      hours: HOURS,
+      projects: PROJECTS,
+      stageDelayMs: STAGE_DELAY_MS,
+      roundIntervalSec: ROUND_INTERVAL_MS / 1000,
+      interruptRate: INTERRUPT_RATE,
+      keepDirs: KEEP_DIRS,
+      maxRounds: MAX_ROUNDS,
+    },
     workRoot: root,
     rounds: total,
     outcomes: byOutcome,
-    threw: threw.slice(0, 20).map((r) => ({ project: r.project, error: r.error })),
+    threw: threw.slice(0, 20).map(r => ({ project: r.project, error: r.error })),
     interrupts: stopped.length,
     resumes: { attempted: stopped.length, passed: resumePassed.length, threw: resumeThrew.length },
     lockLeft: lockLeft.length,
     stateBroken: stateBroken.slice(0, 10),
     stateMissing: stateMissing.length,
     timing: { p50: p(0.5), p90: p(0.9), p99: p(0.99), max: times[times.length - 1] ?? 0 },
-    memory: { startRssMb: first.rssMb, endRssMb: last.rssMb, rssGrowthMb: rssGrowth, startHeapMb: first.heapMb, endHeapMb: last.heapMb, heapGrowthMb: heapGrowth, samples: samples.length },
+    memory: {
+      startRssMb: first.rssMb,
+      endRssMb: last.rssMb,
+      rssGrowthMb: rssGrowth,
+      startHeapMb: first.heapMb,
+      endHeapMb: last.heapMb,
+      heapGrowthMb: heapGrowth,
+      samples: samples.length,
+    },
     disk: { startBytes: first.bytes, endBytes: last.bytes, growthBytes: last.bytes - first.bytes },
     elapsedMin,
+    wallMin,
+    frozenMin,
+    freezeTicks,
+    freezeComp: FREEZE_COMP,
   }
 
   // ── 写报告 ──────────────────────────────────────────────────
@@ -437,11 +520,21 @@ async function main() {
   md.push('')
   md.push(`连续跑 ${elapsedMin} 分钟、${total} 轮、${PROJECTS} 个项目并行。子会话由脚本回放，不调模型，不花钱。`)
   md.push('')
+  if (frozenMin > 0) {
+    md.push(
+      `期间系统挂起过 ${freezeTicks} 次、共 ${frozenMin} 分钟（合盖或 Modern Standby），这部分已从计时里扣掉，` +
+        `墙钟实际过去 ${wallMin} 分钟。${FREEZE_COMP ? 'deadline 已顺延，所以有效运行仍是 ' + HOURS + ' 小时。' : '本轮未启补偿，有效运行只有 ' + elapsedMin + ' 分钟。'}`,
+    )
+    md.push('')
+  }
   md.push('## 参数')
   md.push('')
   md.push('| 项 | 值 |')
   md.push('|---|---|')
-  md.push(`| 时长 | ${HOURS} 小时（实际 ${elapsedMin} 分钟） |`)
+  md.push(`| 时长 | ${HOURS} 小时（有效 ${elapsedMin} 分钟，墙钟 ${wallMin} 分钟） |`)
+  md.push(
+    `| 冻结补偿 | ${FREEZE_COMP ? '开' : '关'}${frozenMin > 0 ? `（扣掉 ${frozenMin} 分钟 / ${freezeTicks} 次）` : ''} |`,
+  )
   md.push(`| 并行项目 | ${PROJECTS} |`)
   md.push(`| 中断概率 | ${INTERRUPT_RATE} |`)
   md.push(`| 每阶模拟耗时 | ${STAGE_DELAY_MS} ms |`)
@@ -485,15 +578,17 @@ async function main() {
   md.push('')
   const clean = threw.length === 0 && lockLeft.length === 0 && stateBroken.length === 0
   if (clean) {
-    md.push(`没有锁残留、没有损坏的状态文件、没有抛错。${total} 轮里中断 ${stopped.length} 次，续跑成功 ${resumePassed.length} 次。`)
+    md.push(
+      `没有锁残留、没有损坏的状态文件、没有抛错。${total} 轮里中断 ${stopped.length} 次，续跑成功 ${resumePassed.length} 次。`,
+    )
     md.push('')
     if (rssGrowth > 100) md.push(`⚠️ RSS 涨了 ${rssGrowth} MB，超过 100 MB 阈值，值得再看一眼。`)
     else md.push(`RSS 变化 ${rssGrowth >= 0 ? '+' : ''}${rssGrowth} MB，在正常范围内。`)
   } else {
     md.push('**有问题，逐条看上面。**')
     md.push('')
-    if (lockLeft.length > 0) md.push(`- 锁残留 ${lockLeft.length} 次——进程被掐之后锁没释放，` +
-      `下一轮如果不靠 staleLockMs 超时会卡住。`)
+    if (lockLeft.length > 0)
+      md.push(`- 锁残留 ${lockLeft.length} 次——进程被掐之后锁没释放，` + `下一轮如果不靠 staleLockMs 超时会卡住。`)
     if (stateBroken.length > 0) md.push(`- state.json 损坏 ${stateBroken.length} 次——回滚或续跑会读不出来。`)
     if (threw.length > 0) md.push(`- 抛错 ${threw.length} 次。`)
   }
@@ -515,7 +610,7 @@ async function main() {
   process.exitCode = clean ? 0 : 2
 }
 
-main().catch((error) => {
+main().catch(error => {
   console.error('soak 挂了：', error?.stack ?? error)
   process.exit(1)
 })

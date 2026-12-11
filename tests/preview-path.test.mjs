@@ -20,7 +20,7 @@ const mod = await import(pathToFileURL(LIVE).href + `?t=${Date.now()}`)
 // 读图只看扩展名，不校验内容，所以给个合法 PNG 头就够了
 const PNG = Buffer.from(
   '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c6300010000050001' +
-  '0d0a2db40000000049454e44ae426082',
+    '0d0a2db40000000049454e44ae426082',
   'hex',
 )
 

@@ -1,23 +1,24 @@
 /**
  * 给状态栏用的四个只读路由。同源校验，跨站一律 403。
  */
-import { readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { settingsOf } from '../config/settings.mjs'
-import { messageOf, nowIso } from '../shared/util.mjs'
+import { PKG_VERSION, messageOf, nowIso } from '../shared/util.mjs'
 import { panelSnapshot } from '../workspace/panel.mjs'
 import { cwdFromSessionStore, cwdOf } from '../workspace/paths.mjs'
 import { pfState } from '../state/registry.mjs'
 
 /**
- * 返回卸载函数，交给调用方挂到 ctx.effect 上。
- * 整段就是一条 ctx.inject：宿主有那个服务时才跑，服务晚到也能补上。
+ * 同源围栏。四个只读路由和 `/act` 共用这一份。
+ *
+ * 原先它长在 `createRoutes` 里面。`/act` 也要用，而它是个 POST、能改配置，
+ * 围栏只能比只读那边更严不能更松——复制一份出来两边迟早会漂，
+ * 于是抽成模块级函数，谁用谁传 `webCtx` 进来。
+ *
+ * @param {any} webCtx 注入了 webServer 的上下文
+ * @returns {(handler: (req: any, res: any) => any) => any}
  */
-export function createRoutes(ctx, rt) {
-  const { listModelCatalog } = rt
-ctx.inject(['webServer'], webCtx => {
-  const webServer = webCtx.get('webServer')
-  if (webServer === undefined) return
+export function createGuard(webCtx) {
   // 下面四个路由都是只读的，但原先没有任何来源检查：浏览器里随便哪个网页
   // 都能对 127.0.0.1 发一条简单请求。跨域拿不到响应体，可 ?cwd= 是请求方
   // 可控的，靠响应大小和耗时就能一位一位地问出某个路径下有没有项目。
@@ -37,7 +38,7 @@ ctx.inject(['webServer'], webCtx => {
     }
   }
 
-  const localOnly = handler => (req, res) => {
+  return handler => (req, res) => {
     const site = req.headers['sec-fetch-site']
     if (typeof site === 'string' && site !== 'same-origin' && site !== 'none') {
       res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
@@ -68,185 +69,193 @@ ctx.inject(['webServer'], webCtx => {
     }
     return handler(req, res)
   }
+}
 
-  webCtx.effect(() => {
-    const offPing = webServer.register({
-      kind: 'exact',
-      path: '/plugins/dsh-project-flow/ping',
-      handler: localOnly((req, res) => {
-        let stage = ''
-        try {
-          stage = new URL(req.url ?? '/', 'http://localhost').searchParams.get('stage') ?? ''
-        } catch {
-          stage = ''
-        }
-        pfState.clientHits.push({ stage, at: nowIso() })
-        // 留够条数：现在客户端每一步都报，20 条装不下一次刷新
-        while (pfState.clientHits.length > 80) pfState.clientHits.shift()
-        // 只留在内存里给 /flow-diag 读。
-        // 之前还往插件安装目录写 client-hits.jsonl，那是排查期间的自救手段——
-        // 装到别人机器上，往自己的安装目录写文件是不该做的事（可能只读、也会留垃圾）。
-        res.writeHead(204, { 'cache-control': 'no-store' })
-        res.end()
-      }),
-    })
+/**
+ * 返回卸载函数，交给调用方挂到 ctx.effect 上。
+ * 整段就是一条 ctx.inject：宿主有那个服务时才跑，服务晚到也能补上。
+ */
+export function createRoutes(ctx, rt) {
+  const { listModelCatalog } = rt
+  ctx.inject(['webServer'], webCtx => {
+    const webServer = webCtx.get('webServer')
+    if (webServer === undefined) return
+    const localOnly = createGuard(webCtx)
 
-    // 模型清单：客户端下拉的选项全部来自这里，代码里不再写死模型名。
-    // 别人的 dsh 里装了什么就用什么；一个都没有就如实返回空表。
-    const offModels = webServer.register({
-      kind: 'exact',
-      path: '/plugins/dsh-project-flow/models',
-      handler: localOnly((req, res) => {
-        void (async () => {
+    webCtx.effect(() => {
+      const offPing = webServer.register({
+        kind: 'exact',
+        path: '/plugins/dsh-project-flow/ping',
+        handler: localOnly((req, res) => {
+          let stage = ''
           try {
-            const catalog = await listModelCatalog()
-            const body = JSON.stringify(catalog)
+            stage = new URL(req.url ?? '/', 'http://localhost').searchParams.get('stage') ?? ''
+          } catch {
+            stage = ''
+          }
+          pfState.clientHits.push({ stage, at: nowIso() })
+          // 留够条数：现在客户端每一步都报，20 条装不下一次刷新
+          while (pfState.clientHits.length > 80) pfState.clientHits.shift()
+          // 只留在内存里给 /flow-diag 读。
+          // 之前还往插件安装目录写 client-hits.jsonl，那是排查期间的自救手段——
+          // 装到别人机器上，往自己的安装目录写文件是不该做的事（可能只读、也会留垃圾）。
+          res.writeHead(204, { 'cache-control': 'no-store' })
+          res.end()
+        }),
+      })
+
+      // 模型清单：客户端下拉的选项全部来自这里，代码里不再写死模型名。
+      // 别人的 dsh 里装了什么就用什么；一个都没有就如实返回空表。
+      const offModels = webServer.register({
+        kind: 'exact',
+        path: '/plugins/dsh-project-flow/models',
+        handler: localOnly((req, res) => {
+          void (async () => {
+            try {
+              const catalog = await listModelCatalog()
+              const body = JSON.stringify(catalog)
+              res.writeHead(200, {
+                'content-type': 'application/json; charset=utf-8',
+                'cache-control': 'no-store',
+              })
+              res.end(body)
+            } catch (error) {
+              res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
+              res.end(JSON.stringify({ providers: [], error: messageOf(error) }))
+            }
+          })()
+        }),
+      })
+
+      // 状态栏不显示的时候，光盯着界面分不清三件事：
+      // 宿主算错了、宿主算对了但浏览器没拿到、浏览器拿到了但没渲染。
+      // 这个路由把它们一次说清——顺带报出当前真正在跑的是哪个版本。
+      const offDiag = webServer.register({
+        kind: 'exact',
+        path: '/plugins/dsh-project-flow/diag',
+        handler: localOnly((req, res) => {
+          void (async () => {
+            const version = PKG_VERSION !== '' ? PKG_VERSION : '读不到'
+            // 带 ?cwd= 就现场算那一个目录，省得为了验证一个路径去开会话：
+            // 宿主的逻辑对不对，一条 URL 就能问清楚。
+            // 带 ?sid= 则走「会话 → 目录」那条真正的解析链，把中间每一步报出来。
+            let probe = null
+            try {
+              const url = new URL(req.url ?? '/', 'http://localhost')
+              const cwd = url.searchParams.get('cwd')
+              const sid = url.searchParams.get('sid')
+              if (typeof cwd === 'string' && cwd !== '') {
+                const snap = await panelSnapshot(cwd, settingsOf())
+                probe = {
+                  cwd,
+                  root: snap.root,
+                  inside: snap.inside,
+                  watching: snap.watching,
+                  willCreate: snap.willCreate ?? null,
+                  projects: snap.projects.map(item => `${item.project}:第${item.stage}阶 ${item.status}`),
+                }
+              } else if (typeof sid === 'string' && sid !== '') {
+                // 状态栏走的就是这条：只有 sid，没有路径。
+                const liveAgent = pfState.agents?.get?.(sid)
+                const fromAgent = liveAgent === undefined ? undefined : cwdOf(ctx, liveAgent)
+                const fromDisk = await cwdFromSessionStore(sid)
+                probe = {
+                  sid,
+                  agentsService: pfState.agents === undefined ? '取不到' : '有',
+                  agentFound: liveAgent !== undefined,
+                  cwdFromAgent: fromAgent ?? null,
+                  cwdFromDisk: fromDisk ?? null,
+                  resolved: fromAgent ?? fromDisk ?? null,
+                }
+              }
+            } catch (error) {
+              probe = { error: messageOf(error) }
+            }
+            const body = JSON.stringify(
+              {
+                version,
+                clientHits: pfState.clientHits.slice(),
+                lastPanel: pfState.lastPanelReport,
+                probe,
+              },
+              null,
+              2,
+            )
             res.writeHead(200, {
               'content-type': 'application/json; charset=utf-8',
               'cache-control': 'no-store',
             })
             res.end(body)
-          } catch (error) {
-            res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
-            res.end(JSON.stringify({ providers: [], error: messageOf(error) }))
-          }
-        })()
-      }),
-    })
+          })()
+        }),
+      })
 
-    // 状态栏不显示的时候，光盯着界面分不清三件事：
-    // 宿主算错了、宿主算对了但浏览器没拿到、浏览器拿到了但没渲染。
-    // 这个路由把它们一次说清——顺带报出当前真正在跑的是哪个版本。
-    const offDiag = webServer.register({
-      kind: 'exact',
-      path: '/plugins/dsh-project-flow/diag',
-      handler: localOnly((req, res) => {
-        void (async () => {
-          let version = ''
-          try {
-            const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
-            version = typeof pkg.version === 'string' ? pkg.version : ''
-          } catch {
-            version = '读不到'
+      // 状态栏的数据出口。命令那条路只用来触发计算，真数据从这儿取——
+      // commands.execute 的返回值形状不可靠，实测宿主算成功了客户端却拿到 ok=false。
+      // 走 HTTP 就绕开了那层包装，不依赖任何插件间的调用约定。
+      //
+      // 用一个会话 id 问出它的工作目录。状态栏那条 HTTP 路只有 sid，没有路径；
+      // 宿主这边认得会话，可以直接问。会话不在内存里就问不出来，返回 undefined，
+      // 调用方如实回 empty，而不是拿别人的数据顶上。
+      const resolveSessionCwd = async sid => {
+        try {
+          // 优先用活着的会话表：注入了才拿得到，见上面 agents 的说明。
+          const live = pfState.agents?.get?.(sid)
+          if (live !== undefined) {
+            const fromLive = cwdOf(ctx, live)
+            if (typeof fromLive === 'string' && isAbsolute(fromLive) && fromLive !== '') return fromLive
           }
-          // 带 ?cwd= 就现场算那一个目录，省得为了验证一个路径去开会话：
-          // 宿主的逻辑对不对，一条 URL 就能问清楚。
-          // 带 ?sid= 则走「会话 → 目录」那条真正的解析链，把中间每一步报出来。
-          let probe = null
-          try {
-            const url = new URL(req.url ?? '/', 'http://localhost')
-            const cwd = url.searchParams.get('cwd')
-            const sid = url.searchParams.get('sid')
-            if (typeof cwd === 'string' && cwd !== '') {
-              const snap = await panelSnapshot(cwd, settingsOf())
-              probe = {
-                cwd,
-                root: snap.root,
-                inside: snap.inside,
-                watching: snap.watching,
-                willCreate: snap.willCreate ?? null,
-                projects: snap.projects.map(item => `${item.project}:第${item.stage}阶 ${item.status}`),
-              }
-            } else if (typeof sid === 'string' && sid !== '') {
-              // 状态栏走的就是这条：只有 sid，没有路径。
-              const liveAgent = pfState.agents?.get?.(sid)
-              const fromAgent = liveAgent === undefined ? undefined : cwdOf(ctx, liveAgent)
-              const fromDisk = await cwdFromSessionStore(sid)
-              probe = {
-                sid,
-                agentsService: pfState.agents === undefined ? '取不到' : '有',
-                agentFound: liveAgent !== undefined,
-                cwdFromAgent: fromAgent ?? null,
-                cwdFromDisk: fromDisk ?? null,
-                resolved: (fromAgent ?? fromDisk) ?? null,
-              }
-            }
-          } catch (error) {
-            probe = { error: messageOf(error) }
-          }
-          const body = JSON.stringify({
-            version,
-            clientHits: pfState.clientHits.slice(),
-            lastPanel: pfState.lastPanelReport,
-            probe,
-          }, null, 2)
-          res.writeHead(200, {
-            'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'no-store',
-          })
-          res.end(body)
-        })()
-      }),
-    })
-
-    // 状态栏的数据出口。命令那条路只用来触发计算，真数据从这儿取——
-    // commands.execute 的返回值形状不可靠，实测宿主算成功了客户端却拿到 ok=false。
-    // 走 HTTP 就绕开了那层包装，不依赖任何插件间的调用约定。
-    //
-    // 用一个会话 id 问出它的工作目录。状态栏那条 HTTP 路只有 sid，没有路径；
-    // 宿主这边认得会话，可以直接问。会话不在内存里就问不出来，返回 undefined，
-    // 调用方如实回 empty，而不是拿别人的数据顶上。
-    const resolveSessionCwd = async sid => {
-      try {
-        // 优先用活着的会话表：注入了才拿得到，见上面 agents 的说明。
-        const live = pfState.agents?.get?.(sid)
-        if (live !== undefined) {
-          const fromLive = cwdOf(ctx, live)
-          if (typeof fromLive === 'string' && isAbsolute(fromLive) && fromLive !== '') return fromLive
+          // 会话不在内存里（冷会话、刚重启、或者 agents 没注入上）：
+          // 退到磁盘上的会话记录，它的 identity.cwd 就是当时的目录。
+          return await cwdFromSessionStore(sid)
+        } catch {
+          return undefined
         }
-        // 会话不在内存里（冷会话、刚重启、或者 agents 没注入上）：
-        // 退到磁盘上的会话记录，它的 identity.cwd 就是当时的目录。
-        return await cwdFromSessionStore(sid)
-      } catch {
-        return undefined
       }
-    }
-    const offPanel = webServer.register({
-      kind: 'exact',
-      path: '/plugins/dsh-project-flow/panel',
-      handler: localOnly((req, res) => {
-        void (async () => {
-          let body
-          try {
-            const url = new URL(req.url ?? '/', 'http://localhost')
-            const cwd = url.searchParams.get('cwd')
-            const sessionId = url.searchParams.get('sid')
-            const sid = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined
+      const offPanel = webServer.register({
+        kind: 'exact',
+        path: '/plugins/dsh-project-flow/panel',
+        handler: localOnly((req, res) => {
+          void (async () => {
+            let body
+            try {
+              const url = new URL(req.url ?? '/', 'http://localhost')
+              const cwd = url.searchParams.get('cwd')
+              const sessionId = url.searchParams.get('sid')
+              const sid = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined
 
-            // 有 cwd 就用；没有就拿 sid 去问宿主「这个会话的工作目录在哪」。
-            //
-            // 这一步是必须的：客户端那边的 workspaceFiles 服务在有些 profile 里
-            // 根本不存在（实测本项目就是 svc-nofiles），它连自己的目录都读不到，
-            // 更别说把 cwd 传上来了。状态栏因此整块空着——数据在这边明明算得出来。
-            // 宿主自己认得会话，就别要求浏览器先知道路径。
-            let resolved = typeof cwd === 'string' && cwd !== '' ? cwd : undefined
-            if (resolved === undefined && sid !== undefined) {
-              resolved = await resolveSessionCwd(sid)
+              // 有 cwd 就用；没有就拿 sid 去问宿主「这个会话的工作目录在哪」。
+              //
+              // 这一步是必须的：客户端那边的 workspaceFiles 服务在有些 profile 里
+              // 根本不存在（实测本项目就是 svc-nofiles），它连自己的目录都读不到，
+              // 更别说把 cwd 传上来了。状态栏因此整块空着——数据在这边明明算得出来。
+              // 宿主自己认得会话，就别要求浏览器先知道路径。
+              let resolved = typeof cwd === 'string' && cwd !== '' ? cwd : undefined
+              if (resolved === undefined && sid !== undefined) {
+                resolved = await resolveSessionCwd(sid)
+              }
+
+              const snap =
+                resolved === undefined ? undefined : await panelSnapshot(resolved, settingsOf(), undefined, sid)
+              body = JSON.stringify(snap === null || snap === undefined ? { empty: true } : snap)
+            } catch (error) {
+              body = JSON.stringify({ empty: true, error: messageOf(error) })
             }
+            res.writeHead(200, {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            })
+            res.end(body)
+          })()
+        }),
+      })
 
-            const snap = resolved === undefined
-              ? undefined
-              : await panelSnapshot(resolved, settingsOf(), undefined, sid)
-            body = JSON.stringify(snap === null || snap === undefined ? { empty: true } : snap)
-          } catch (error) {
-            body = JSON.stringify({ empty: true, error: messageOf(error) })
-          }
-          res.writeHead(200, {
-            'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'no-store',
-          })
-          res.end(body)
-        })()
-      }),
+      return () => {
+        offPing()
+        offModels()
+        offDiag()
+        offPanel()
+      }
     })
-
-    return () => {
-      offPing()
-      offModels()
-      offDiag()
-      offPanel()
-    }
   })
-})
 }
-

@@ -108,27 +108,28 @@ test('bat 转义：% / ! / 双引号 / 中文路径 四类参数逐字回读一�
     await mkdir(work, { recursive: true })
     // 收集端：把收到的参数列表写成 JSON
     const sink = join(work, 'sink.mjs')
-    await writeFile(sink, 'import { writeFileSync } from "node:fs"\n'
-      + 'writeFileSync(process.argv[2], JSON.stringify(process.argv.slice(3)))\n', 'utf8')
+    await writeFile(
+      sink,
+      'import { writeFileSync } from "node:fs"\n' +
+        'writeFileSync(process.argv[2], JSON.stringify(process.argv.slice(3)))\n',
+      'utf8',
+    )
     // 接收端：转发给 node，命令行由 node 的 CRT 规则解析
     const target = join(work, 'echo.cmd')
-    await writeFile(target, [
-      '@echo off',
-      'setlocal DisableDelayedExpansion',
-      'chcp 65001 >nul',
-      `"${process.execPath}" "${sink}" "%~dp0out.txt" %*`,
-      'exit /b %ERRORLEVEL%',
-      '',
-    ].join('\r\n'), 'utf8')
+    await writeFile(
+      target,
+      [
+        '@echo off',
+        'setlocal DisableDelayedExpansion',
+        'chcp 65001 >nul',
+        `"${process.execPath}" "${sink}" "%~dp0out.txt" %*`,
+        'exit /b %ERRORLEVEL%',
+        '',
+      ].join('\r\n'),
+      'utf8',
+    )
 
-    const cases = [
-      '100%',
-      '%PATH%',
-      'a!b!c',
-      'a"b"c',
-      'D:\\临时 目录\\x.txt',
-      'plain',
-    ]
+    const cases = ['100%', '%PATH%', 'a!b!c', 'a"b"c', 'D:\\临时 目录\\x.txt', 'plain']
     for (const arg of cases) {
       const got = await roundTrip(work, target, arg)
       assert.deepEqual(got, [arg], `参数 ${JSON.stringify(arg)} 回读成了 ${JSON.stringify(got)}`)
@@ -136,4 +137,48 @@ test('bat 转义：% / ! / 双引号 / 中文路径 四类参数逐字回读一�
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+// ── d CWD 劫持与逃逸开关加固 ──────────────────────────────────
+
+test('whichSync 不搜 process.cwd()，防止工作区同名二进制劫持', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pf-cwd-hijack-'))
+  const prevCwd = process.cwd()
+  try {
+    const decoyName = process.platform === 'win32' ? 'pf-fake-tool.cmd' : 'pf-fake-tool'
+    await writeFile(join(dir, decoyName), '@echo hijacked\r\n', 'utf8')
+    process.chdir(dir)
+    assert.equal(whichSync('pf-fake-tool'), undefined, '工作区里的同名文件绝不能被 whichSync 搜到')
+  } finally {
+    process.chdir(prevCwd)
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('代码逃逸与未闭合引号与换行注入一律拒绝', () => {
+  for (const bad of [
+    'node -r ./evil.js -v',
+    'node --require=./evil.js app.js',
+    'node --import=data:text/javascript,alert(1) app.js',
+    'python -m http.server 8000',
+    'python -m runpy evil.py',
+    'git -ccore.pager=evil log',
+    'git --config-env=core.fsmonitor=EVIL status',
+    'git --upload-pack=evil clone . out',
+    'git -c alias.x=!evil x',
+    'node -e "unclosed',
+    'node -v\nrm -rf /',
+  ]) {
+    const denial = checkDenial(bad, allowed)
+    assert.equal(denial.denied, true, `${bad} 必须被拒`)
+  }
+  assert.equal(checkDenial('python -m pytest tests/', allowed).denied, false)
+})
+
+test('resolveWindowsCommand 转义目标路径中的 % 并拦截含换行的参数', needWin, () => {
+  const res = resolveWindowsCommand('C:\\100%safe\\tool.cmd', ['ok'])
+  assert.equal(res.viaCmd, true)
+  if (typeof res.cleanup === 'function') res.cleanup()
+  const bad = resolveWindowsCommand('C:\\safe\\tool.cmd', ['line1\nline2'])
+  assert.equal(bad.invalid, true)
 })

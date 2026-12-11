@@ -26,13 +26,15 @@ const mod = await import(pathToFileURL(join(LIVE_DIR, 'index.js')).href + `?t=${
 const results = []
 const check = (label, fn) => results.push({ label, fn })
 
-const PLAN = ['```json', JSON.stringify({ plan: '把 src.txt 改成 hello world', buildTicket: '改 src.txt' }), '```'].join('\n')
-const BUILD = ['```json', JSON.stringify({ summary: '改了 src.txt', files: ['src.txt'] }), '```'].join('\n')
-const QA = [
+const PLAN = [
   '```json',
-  JSON.stringify({ verdict: 'PASS', reasons: ['要求做到了'], acceptable_risks: [] }),
+  JSON.stringify({ plan: '把 src.txt 改成 hello world', buildTicket: '改 src.txt' }),
   '```',
 ].join('\n')
+const BUILD = ['```json', JSON.stringify({ summary: '改了 src.txt', files: ['src.txt'] }), '```'].join('\n')
+const QA = ['```json', JSON.stringify({ verdict: 'PASS', reasons: ['要求做到了'], acceptable_risks: [] }), '```'].join(
+  '\n',
+)
 
 let currentDir = ''
 
@@ -41,7 +43,7 @@ const subagents = {
     const label = options.label ?? ''
     return {
       result: (async () => {
-        await new Promise((r) => setTimeout(r, 10))
+        await new Promise(r => setTimeout(r, 10))
         if (label.includes('规划')) return { stopReason: 'completed', output: [{ type: 'text', text: PLAN }] }
         if (label.includes('实施')) {
           await writeFile(join(currentDir, 'src.txt'), 'hello\nworld\n', 'utf8').catch(() => {})
@@ -59,12 +61,32 @@ const tools = new Map()
 const effects = []
 const ctx = {
   subagents,
-  tools: { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
-  systemPrompt: { section() { return () => {} }, getSectionOrder() { return 2800 } },
-  effect(fn) { effects.push(fn) },
-  inject(_n, fn) { fn({ get: () => undefined, effect: () => {} }) },
-  get() { return undefined },
-  on() { return () => {} },
+  tools: {
+    register(tool) {
+      tools.set(tool.name, tool)
+      return () => tools.delete(tool.name)
+    },
+  },
+  systemPrompt: {
+    section() {
+      return () => {}
+    },
+    getSectionOrder() {
+      return 2800
+    },
+  },
+  effect(fn) {
+    effects.push(fn)
+  },
+  inject(_n, fn) {
+    fn({ get: () => undefined, effect: () => {} })
+  },
+  get() {
+    return undefined
+  },
+  on() {
+    return () => {}
+  },
   logger: { info() {}, warn() {}, error() {} },
   root: {},
 }
@@ -89,16 +111,19 @@ async function runOnce({ name, requirements, checks }) {
   currentDir = dir
   await writeFile(join(dir, 'src.txt'), 'hello\n', 'utf8')
   const agent = { session: { header: { cwd: dir } } }
-  const value = await tools.get('project_run').execute({
-    project: name,
-    intent: '把 src.txt 改成 hello world',
-    requirements,
-    ...(checks === undefined ? {} : { checks }),
-    intentConfidence: 96,
-    questionsAsked: 2,
-    blindspots: BLIND,
-    assumptions: [],
-  }, { agent, signal: undefined })
+  const value = await tools.get('project_run').execute(
+    {
+      project: name,
+      intent: '把 src.txt 改成 hello world',
+      requirements,
+      ...(checks === undefined ? {} : { checks }),
+      intentConfidence: 96,
+      questionsAsked: 2,
+      blindspots: BLIND,
+      assumptions: [],
+    },
+    { agent, signal: undefined },
+  )
   const stateDir = join(dir, '.project-flow', name)
   const evidence = existsSync(join(stateDir, 'Completion_Evidence.json'))
     ? JSON.parse(await readFile(join(stateDir, 'Completion_Evidence.json'), 'utf8'))
@@ -126,9 +151,8 @@ check('放行，但 outcome 是 passed_unverified（不是 passed）', () => ({
 }))
 
 check('verdict 里明写「未验证」，不许含糊成 PASS', () => ({
-  ok: typeof r1.value?.verdict === 'string'
-    && r1.value.verdict.includes('未验证')
-    && r1.value.verdict.includes('check'),
+  ok:
+    typeof r1.value?.verdict === 'string' && r1.value.verdict.includes('未验证') && r1.value.verdict.includes('check'),
   detail: r1.value?.verdict ?? '',
 }))
 
@@ -203,6 +227,6 @@ for (const item of results) {
   console.log(`${ok ? '✔' : '✖'} ${item.label}${ok || detail === '' ? '' : `\n   → ${detail}`}`)
 }
 
-const failed = results.filter((r) => r.ok !== true).length
+const failed = results.filter(r => r.ok !== true).length
 console.log(`\n${results.length - failed}/${results.length} 通过`)
 process.exit(failed === 0 ? 0 : 1)

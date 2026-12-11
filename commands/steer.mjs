@@ -20,24 +20,25 @@ export function buildUserMessage(text) {
   creatorPromise ??= (async () => {
     try {
       const llm = await import('@deepseek-ai/dsh-llm')
-      return typeof pfState.llm.createUserMessage === 'function' ? pfState.llm.createUserMessage : null
+      return typeof llm?.createUserMessage === 'function' ? llm.createUserMessage : null
     } catch {
       // 没装、路径变了、导出改了——都走手搓那份
       return null
     }
   })()
-  return creatorPromise.then(createUserMessage => (createUserMessage === null
-    ? {
-      id: randomUUID(),
-      role: 'user',
-      content: [{ type: 'text', text }],
-      source: { kind: 'user' },
-    }
-    : createUserMessage({
-      content: [{ type: 'text', text }],
-      source: { kind: 'user' },
-    })))
+  return creatorPromise.then(createUserMessage =>
+    createUserMessage === null
+      ? {
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text }],
+          source: { kind: 'user' },
+        }
+      : createUserMessage({
+          content: [{ type: 'text', text }],
+          source: { kind: 'user' },
+        }),
+  )
 }
 
 export let creatorPromise
-

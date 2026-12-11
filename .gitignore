@@ -52,3 +52,6 @@ bench/e2e/results/
 
 # soak 跑出来的报告和数据（本机数字，重跑就有）
 soak-reports/
+
+# 本地打包校验残留
+*.tgz

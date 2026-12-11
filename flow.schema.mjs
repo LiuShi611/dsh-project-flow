@@ -72,11 +72,17 @@ function stripComment(line) {
   for (let i = 0; i < line.length; i += 1) {
     const ch = line[i]
     if (quote !== '') {
-      if (ch === '\\' && quote === '"') { i += 1; continue }
+      if (ch === '\\' && quote === '"') {
+        i += 1
+        continue
+      }
       if (ch === quote) quote = ''
       continue
     }
-    if (ch === '"' || ch === "'") { quote = ch; continue }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
     if (ch === '#') return line.slice(0, i)
   }
   return line
@@ -86,7 +92,11 @@ function stripComment(line) {
 function scalar(text) {
   const t = text.trim()
   if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
-    try { return String(JSON.parse(t)) } catch { return t.slice(1, -1) }
+    try {
+      return String(JSON.parse(t))
+    } catch {
+      return t.slice(1, -1)
+    }
   }
   if (t.length >= 2 && t.startsWith("'") && t.endsWith("'")) return t.slice(1, -1)
   if (t === 'true') return true
@@ -128,13 +138,25 @@ function splitTopLevel(text, sep) {
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i]
     if (quote !== '') {
-      if (ch === '\\' && quote === '"') { i += 1; continue }
+      if (ch === '\\' && quote === '"') {
+        i += 1
+        continue
+      }
       if (ch === quote) quote = ''
       continue
     }
-    if (ch === '"' || ch === "'") { quote = ch; continue }
-    if (ch === '[' || ch === '{') { depth += 1; continue }
-    if (ch === ']' || ch === '}') { depth -= 1; continue }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (ch === '[' || ch === '{') {
+      depth += 1
+      continue
+    }
+    if (ch === ']' || ch === '}') {
+      depth -= 1
+      continue
+    }
     if (ch === sep && depth === 0) {
       parts.push(text.slice(start, i))
       start = i + 1
@@ -227,7 +249,10 @@ export function parseFlowYaml(text) {
   let i = 0
   while (i < rawLines.length) {
     const stripped = stripComment(rawLines[i])
-    if (stripped.trim() === '') { i += 1; continue }
+    if (stripped.trim() === '') {
+      i += 1
+      continue
+    }
     const indent = stripped.length - stripped.trimStart().length
     const trimmed = stripped.trim()
 
@@ -263,7 +288,11 @@ export function parseFlowYaml(text) {
     const isSeq = rows[cursor].text.startsWith('- ') || rows[cursor].text === '-'
     if (isSeq) {
       const arr = []
-      while (cursor < rows.length && rows[cursor].indent === indent && (rows[cursor].text.startsWith('- ') || rows[cursor].text === '-')) {
+      while (
+        cursor < rows.length &&
+        rows[cursor].indent === indent &&
+        (rows[cursor].text.startsWith('- ') || rows[cursor].text === '-')
+      ) {
         const row = rows[cursor]
         const restRaw = row.text === '-' ? '' : row.text.slice(2)
         const rest = restRaw.trim()
@@ -358,13 +387,25 @@ export function parseFlowYaml(text) {
     for (let i = 0; i < text.length; i += 1) {
       const ch = text[i]
       if (quote !== '') {
-        if (ch === '\\' && quote === '"') { i += 1; continue }
+        if (ch === '\\' && quote === '"') {
+          i += 1
+          continue
+        }
         if (ch === quote) quote = ''
         continue
       }
-      if (ch === '"' || ch === "'") { quote = ch; continue }
-      if (ch === '[' || ch === '{') { depth += 1; continue }
-      if (ch === ']' || ch === '}') { depth -= 1; continue }
+      if (ch === '"' || ch === "'") {
+        quote = ch
+        continue
+      }
+      if (ch === '[' || ch === '{') {
+        depth += 1
+        continue
+      }
+      if (ch === ']' || ch === '}') {
+        depth -= 1
+        continue
+      }
       if (ch === ':' && depth === 0) return i
     }
     return -1
@@ -422,8 +463,15 @@ export function validateFlow(doc) {
       if (limits.max_rework !== undefined && !Number.isInteger(limits.max_rework)) {
         warn(0, '`limits.max_rework` 应该是整数，这一项会被忽略')
       }
-      if (limits.max_total_tokens !== undefined && !Number.isInteger(limits.max_total_tokens)) {
-        warn(0, '`limits.max_total_tokens` 应该是整数，这一项会被忽略')
+      // max_total_tokens 以前是「校验通过 + 警告一句 + 然后谁都不读它」——
+      // 用户写了以为生效，实际一分钱都拦不住。要么真做总预算闸，要么别收这个字段。
+      // 现在选后者：写了就报错，把话说明白，别让人以为它在工作。
+      if (limits.max_total_tokens !== undefined) {
+        err(
+          lineOf(limits.max_total_tokens),
+          '`limits.max_total_tokens` 还没实现（没有任何执行器读它）。' +
+            '要卡预算用 `~/.dsh/project-flow.json` 里的 budgetUsd，那个是真熔断的',
+        )
       }
     }
   }
@@ -487,9 +535,12 @@ export function validateFlow(doc) {
       }
       if (gate.kind !== undefined && !SUPPORTED_GATE_KINDS.includes(gate.kind)) {
         const hint = UNSUPPORTED_GATE_HINTS[gate.kind]
-        err(at, hint === undefined
-          ? `环节 \`${id}\` 的 \`gate.kind\` 写的是 \`${gate.kind}\`，执行器只实现 ${SUPPORTED_GATE_KINDS.join(' / ')}`
-          : `环节 \`${id}\` 的 \`gate.kind: ${gate.kind}\` 没有接进执行流程。${hint}`)
+        err(
+          at,
+          hint === undefined
+            ? `环节 \`${id}\` 的 \`gate.kind\` 写的是 \`${gate.kind}\`，执行器只实现 ${SUPPORTED_GATE_KINDS.join(' / ')}`
+            : `环节 \`${id}\` 的 \`gate.kind: ${gate.kind}\` 没有接进执行流程。${hint}`,
+        )
       }
     }
 
@@ -525,7 +576,10 @@ export function validateFlow(doc) {
       return
     }
     if (at >= phase.index) {
-      err(0, `环节 \`${phase.id}\` 的 \`${field}\` 指向 \`${target}\`（第 ${at + 1} 个），只能指向它前面出现过的环节，否则会来回跳成死循环`)
+      err(
+        0,
+        `环节 \`${phase.id}\` 的 \`${field}\` 指向 \`${target}\`（第 ${at + 1} 个），只能指向它前面出现过的环节，否则会来回跳成死循环`,
+      )
     }
   }
   for (const phase of phases) {
@@ -535,6 +589,30 @@ export function validateFlow(doc) {
     }
   }
 
+  // 质检环节的 on_fail 只有「指回第 3 个环节（实施段）」这一个能兑现的取值。
+  //
+  // 执行器的返工循环只有一条路：质检 FAIL → 回到实施段重做。它按**位置**认
+  // 阶段（前三个是需求/规划/实施，最后一个是质检），不按 id。所以 on_fail 写
+  // 成别的环节时，代码里没有任何一条路径会跳过去——那个值会被解析、被上面
+  // 的「只能往前指」校验通过、然后被静默忽略。
+  //
+  // 以前 README 把它列在「真实行为」表里，读的人会以为改它就能换返工目标。
+  // 现在写成别的直接拒跑，报错说清执行器能做什么。
+  const lastPhase = phases.at(-1)
+  const lastGate = lastPhase?.gate
+  const lastFailRaw = lastGate !== null && typeof lastGate === 'object' ? lastGate.on_fail : undefined
+  if (lastPhase !== undefined && typeof lastFailRaw === 'string' && lastFailRaw.trim() !== '') {
+    const target = lastFailRaw.trim()
+    const at = indexById.get(target)
+    if (at !== undefined && at !== 2) {
+      err(
+        0,
+        `质检环节 \`${lastPhase.id}\` 的 \`gate.on_fail\` 指向 \`${target}\`（第 ${at + 1} 个环节）。` +
+          '执行器只会在质检 FAIL 后回到第 3 个环节（实施段）重做，指到别处不会生效——' +
+          '要改返工几次用 `gate.max_rework`，那个是真生效的',
+      )
+    }
+  }
   return { ok: errors.length === 0, errors, warnings, phases }
 }
 
@@ -595,6 +673,11 @@ export const BUILTIN_FLOW = {
     { id: 'requirement', reads: [], writes: ['Requirement.md'] },
     { id: 'plan', reads: ['Requirement.md'], writes: ['Plan.md'], gate: { kind: 'artifact_present' } },
     { id: 'build', reads: ['Plan.md'], writes: ['Execution_Log.md'], gate: { kind: 'artifact_present' } },
-    { id: 'qa', reads: ['Requirement.md', 'Plan.md', 'Execution_Log.md'], writes: ['QA_Report.md'], gate: { kind: 'artifact_present', on_fail: 'build' } },
+    {
+      id: 'qa',
+      reads: ['Requirement.md', 'Plan.md', 'Execution_Log.md'],
+      writes: ['QA_Report.md'],
+      gate: { kind: 'artifact_present', on_fail: 'build' },
+    },
   ],
 }

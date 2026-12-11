@@ -28,20 +28,43 @@ const mod = await import(pathToFileURL(requireTarget()).href + `?t=${Date.now()}
 function fakeCtx() {
   const commands = new Map()
   const ctx = {
-    tools: { register() { return () => {} } },
-    systemPrompt: { section() { return () => {} }, getSectionOrder() { return 2800 } },
-    effect(fn) { fn() },
+    tools: {
+      register() {
+        return () => {}
+      },
+    },
+    systemPrompt: {
+      section() {
+        return () => {}
+      },
+      getSectionOrder() {
+        return 2800
+      },
+    },
+    effect(fn) {
+      fn()
+    },
     inject(names, fn) {
       if (!names.includes('commands')) return
       fn({
-        get: key => (key === 'commands'
-          ? { register(definition) { commands.set(definition.name, definition); return () => commands.delete(definition.name) } }
-          : undefined),
+        get: key =>
+          key === 'commands'
+            ? {
+                register(definition) {
+                  commands.set(definition.name, definition)
+                  return () => commands.delete(definition.name)
+                },
+              }
+            : undefined,
         effect: inner => inner(),
       })
     },
-    get() { return undefined },
-    on() { return () => {} },
+    get() {
+      return undefined
+    },
+    on() {
+      return () => {}
+    },
     logger: { info() {}, warn() {}, error() {} },
     root: {},
   }
@@ -56,7 +79,10 @@ const cwd = await mkdtemp(join(tmpdir(), 'pf-steer-'))
 function fakeAgent({ withSteer = true } = {}) {
   const steered = []
   const agent = { session: { header: { cwd } } }
-  if (withSteer) agent.steer = message => { steered.push(message) }
+  if (withSteer)
+    agent.steer = message => {
+      steered.push(message)
+    }
   return { agent, steered }
 }
 
@@ -70,18 +96,26 @@ function assertShippableUserMessage(message) {
   assert.ok(message.id.length > 0, 'id 不能是空串')
   assert.equal(message.role, 'user', '这必须是 user 角色的消息')
   assert.ok(Array.isArray(message.content), 'content 要是数组')
-  assert.ok(message.content.some(block => block.type === 'text' && typeof block.text === 'string' && block.text !== ''),
-    'content 里要有一段非空文本')
+  assert.ok(
+    message.content.some(block => block.type === 'text' && typeof block.text === 'string' && block.text !== ''),
+    'content 里要有一段非空文本',
+  )
   assert.equal(typeof message.source, 'object', 'source 要有')
   assert.equal(typeof message.source.kind, 'string', 'source.kind 要是字符串')
   assert.ok(message.source.kind.length > 0, 'source.kind 不能是空串')
 }
 
-const textOf = message => message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+const textOf = message =>
+  message.content
+    .filter(block => block.type === 'text')
+    .map(block => block.text)
+    .join('\n')
 
 test('/flow 的指令进了 agent 的收件箱，形状过得了会话校验', async () => {
   const { agent, steered } = fakeAgent()
-  const result = await commands.get('flow').handler({ rawInput: '给仓库加一个 CHANGELOG 段落', agent, signal: undefined })
+  const result = await commands
+    .get('flow')
+    .handler({ rawInput: '给仓库加一个 CHANGELOG 段落', agent, signal: undefined })
   assert.equal(steered.length, 1, '正好 steer 一条，不多不少')
   assertShippableUserMessage(steered[0])
   assert.match(textOf(steered[0]), /CHANGELOG/u, '用户输入的那句话要原样带进指令')
@@ -130,7 +164,17 @@ test('/flow-resume 不带项目名是纯展示：列清单，不动模型', asyn
 })
 
 test('纯展示类命令一律不 steer', async () => {
-  const names = ['flow-status', 'flow-models', 'flow-cost', 'flow-prices', 'flow-snapshots', 'flow-patterns', 'flow-domain', 'flow-doctor', 'flow-set']
+  const names = [
+    'flow-status',
+    'flow-models',
+    'flow-cost',
+    'flow-prices',
+    'flow-snapshots',
+    'flow-patterns',
+    'flow-domain',
+    'flow-doctor',
+    'flow-set',
+  ]
   for (const name of names) {
     const command = commands.get(name)
     assert.ok(command !== undefined, `${name} 应该注册着，别在测试里凭空假设`)

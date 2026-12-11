@@ -312,12 +312,38 @@ export const SEED_PATTERNS = [
 ]
 
 /**
+ * 内置条目 id 的权威集合。
+ *
+ * 为什么要把这件事从「条目自己说自己是不是内置」改成「代码算出来的 id 集合」：
+ *
+ * 库文件在 `DSH_HOME/project-flow/aesthetic-library.json`，不在工作区里，
+ * 任何进程都能写。往里塞一条 `{"id":"forged","builtin":true,...}`，旧实现
+ * 就把它当插件自带骨架收下——写什么就变成模型看到什么（RT-044③）。
+ *
+ * 归属只能由代码决定：id 在内置集合里的才是内置，别的一律 false。
+ * 这条判据不读文件里的任何自称字段，所以伪造不出来。
+ */
+export const SEED_IDS = new Set(SEED_PATTERNS.map(seed => localFingerprint(seed.carrier, seed.structure)))
+
+/** 这个 id 是不是插件自带的那 40 条之一。 */
+export function isSeedId(id) {
+  return typeof id === 'string' && SEED_IDS.has(id)
+}
+
+/**
  * 内置条目全部倒进库，缺的补上，已有的保留它的分数。
  *
  * 为什么分数要保留：内置只是「起点」，不代表它好用。一条内置骨架如果连续几次
  * 被质检判 FAIL，它就该沉到后面去——这个判断只能来自实际战绩，不能来自「我写了它」。
  *
  * 文字部分永远以插件里的这份为准：改了措辞要能推下去，不然老用户永远看不到改进。
+ *
+ * ★ 库里的条目一律**解除**内置身份（RT-044③）：
+ *
+ * 旧实现的「不是内置就原样留后面」把库里的 `builtin` 字段原样带了出来——写
+ * 一条 `builtin: true` 就能冒充插件自带骨架。现在库里的条目进来之前先把
+ * `builtin` 压成 false，只有下面 SEED_PATTERNS 那一轮才置 true。归属由代码
+ * 决定，不由文件自称。
  *
  * @param patterns 用户库里的条目
  * @returns 合并后的条目，内置在前
@@ -326,7 +352,8 @@ export function withSeeds(patterns) {
   const byId = new Map()
   for (const pattern of Array.isArray(patterns) ? patterns : []) {
     if (pattern !== null && typeof pattern === 'object' && typeof pattern.id === 'string') {
-      byId.set(pattern.id, pattern)
+      // 进来之前先认领身份：不在内置 id 集合里的，builtin 一律压成 false。
+      byId.set(pattern.id, { ...pattern, builtin: isSeedId(pattern.id) })
     }
   }
 
@@ -350,10 +377,10 @@ export function withSeeds(patterns) {
     })
   }
 
-  // 网上采集来的，或者被改过措辞的老条目，原样留在后面
+  // 网上采集来的，或者被改过措辞的老条目，原样留在后面——但 builtin 已是 false
   for (const [id, pattern] of byId) {
     if (usedIds.has(id)) continue
-    merged.push(pattern)
+    merged.push({ ...pattern, builtin: false })
   }
   return merged
 }
@@ -366,8 +393,6 @@ export function withSeeds(patterns) {
  * 测试里有一条专门比两边的结果。
  */
 function localFingerprint(carrier, structure) {
-  const normalized = `${carrier}:${structure}`
-    .toLowerCase()
-    .replace(/[\s，。、；：""''（）()【】\[\]—\-·.]+/gu, '')
+  const normalized = `${carrier}:${structure}`.toLowerCase().replace(/[\s，。、；：""''（）()【】[\]—\-·.]+/gu, '')
   return createHash('sha1').update(normalized).digest('hex').slice(0, 12)
 }

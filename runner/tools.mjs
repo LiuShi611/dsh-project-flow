@@ -28,8 +28,8 @@ import { lastReadinessOf } from '../workspace/paths.mjs'
 import { guardToolCall } from '../gate.mjs'
 
 /**
- * @param ctx 宿主上下文
- * @param rt  { runPipeline, priceTableNow, unknownModelMessage } 之类跨模块的服务
+ * @param {object} ctx 宿主上下文
+ * @param {object} rt  { runPipeline, priceTableNow, unknownModelMessage } 之类跨模块的服务
  */
 export function createTools(ctx, rt) {
   const executeRun = createExecuteRun(ctx, rt)
@@ -80,10 +80,21 @@ export function registerTools(ctx, tools) {
     const gated = settingsOf().intentGate === 'enforce'
     const offGuard = gated
       ? ctx.tools.guard(exec => {
-        const verdict = guardToolCall({ toolName: exec.name, readiness: lastReadinessOf(exec) })
-        if (verdict.allow) return undefined
-        return { reason: verdict.message }
-      })
+          /**
+           * 传意图一起查（RT-011）：只按 agent 取的话，同一个 agent 跑完一个项目
+           * 之后那份「已就绪」会永久黏住——换一个全新的意图再调工具，门控照样
+           * 放行，等于这道门只在第一次有效。
+           *
+           * `exec.args.intent` 是 project_run 的意图参数；别的工具没有这个字段，
+           * 传 undefined 就沿用老行为（那些工具本来也不是「开一个新任务」）。
+           */
+          const verdict = guardToolCall({
+            toolName: exec.name,
+            readiness: lastReadinessOf(exec, exec.args?.intent),
+          })
+          if (verdict.allow) return undefined
+          return { reason: verdict.message }
+        })
       : undefined
 
     return () => {

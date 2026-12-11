@@ -104,4 +104,3 @@ export async function latestNumbered(cwd, project, prefix) {
     .sort((left, right) => left.index - right.index)
   return found.length === 0 ? undefined : found[found.length - 1]
 }
-

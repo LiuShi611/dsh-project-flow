@@ -10,7 +10,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import { readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { LIVE_DIR, sourceText } from './paths.mjs'
 
@@ -19,7 +18,15 @@ const { stageModelOf } = mod
 
 const source = sourceText()
 
-const settings = { provider: 'workbuddy', planProvider: '', planModel: '', buildProvider: '', buildModel: '', checkProvider: '', checkModel: '' }
+const settings = {
+  provider: 'workbuddy',
+  planProvider: '',
+  planModel: '',
+  buildProvider: '',
+  buildModel: '',
+  checkProvider: '',
+  checkModel: '',
+}
 
 const flowOf = phases => ({ process: { name: 't' }, phases })
 
@@ -40,9 +47,7 @@ test('flow.yaml 里写了 model，就用它——压过配置', () => {
 })
 
 test('flow.yaml 那个阶段没写 model，退回配置里的', () => {
-  const flow = flowOf([
-    { id: 'req' }, { id: 'plan' }, { id: 'build' }, { id: 'qa' },
-  ])
+  const flow = flowOf([{ id: 'req' }, { id: 'plan' }, { id: 'build' }, { id: 'qa' }])
   const plan = stageModelOf(settings, flow, 2, { llmProvider: 'workbuddy', model: 'hy4flash' })
   assert.equal(plan.model, 'hy4flash')
   assert.equal(plan.llmProvider, 'workbuddy')
@@ -71,9 +76,7 @@ test('阶段序号越界也不炸', () => {
 })
 
 test('只写 provider 不写 model，只换 provider', () => {
-  const flow = flowOf([
-    { id: 'req' }, { id: 'plan' }, { id: 'build' }, { id: 'qa', model: { provider: 'other' } },
-  ])
+  const flow = flowOf([{ id: 'req' }, { id: 'plan' }, { id: 'build' }, { id: 'qa', model: { provider: 'other' } }])
   const qa = stageModelOf(settings, flow, 4, { llmProvider: 'workbuddy', model: 'deepseek-v4-pro' })
   assert.equal(qa.llmProvider, 'other')
   assert.equal(qa.model, 'deepseek-v4-pro', '没写 model 就该沿用配置里的那个')
@@ -115,6 +118,8 @@ test('一个模型都探不到时放行，不把人锁死', () => {
   const at = source.indexOf('const unknownModelMessage = async model =>')
   assert.ok(at > 0)
   const window = source.slice(at, at + 900)
-  assert.ok(window.includes('if (known.length === 0) return undefined'),
-    '探测不到列表就得放行——那时候拦人等于把人锁在配置外面')
+  assert.ok(
+    window.includes('if (known.length === 0) return undefined'),
+    '探测不到列表就得放行——那时候拦人等于把人锁在配置外面',
+  )
 })

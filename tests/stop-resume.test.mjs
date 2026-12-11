@@ -59,25 +59,44 @@ function fakeCtx(subagents) {
   const effects = []
   const ctx = {
     subagents,
-    tools: { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
-    systemPrompt: { section() { return () => {} }, getSectionOrder() { return 2800 } },
-    effect(fn) { effects.push(fn) },
+    tools: {
+      register(tool) {
+        tools.set(tool.name, tool)
+        return () => tools.delete(tool.name)
+      },
+    },
+    systemPrompt: {
+      section() {
+        return () => {}
+      },
+      getSectionOrder() {
+        return 2800
+      },
+    },
+    effect(fn) {
+      effects.push(fn)
+    },
     inject(names, fn) {
       if (!names.includes('commands')) return
       fn({
-        get: key => (key === 'commands'
-          ? {
-            register(definition) {
-              commands.set(definition.name, definition)
-              return () => commands.delete(definition.name)
-            },
-          }
-          : undefined),
+        get: key =>
+          key === 'commands'
+            ? {
+                register(definition) {
+                  commands.set(definition.name, definition)
+                  return () => commands.delete(definition.name)
+                },
+              }
+            : undefined,
         effect: inner => inner(),
       })
     },
-    get() { return undefined },
-    on() { return () => {} },
+    get() {
+      return undefined
+    },
+    on() {
+      return () => {}
+    },
     logger: { info() {}, warn() {}, error() {} },
     root: {},
   }
@@ -106,11 +125,19 @@ const subagents = {
         return {
           result: new Promise((resolve, reject) => {
             const signal = options.signal
-            if (signal?.aborted === true) { planAborted = true; reject(new Error('aborted')); return }
-            signal?.addEventListener('abort', () => {
+            if (signal?.aborted === true) {
               planAborted = true
               reject(new Error('aborted'))
-            }, { once: true })
+              return
+            }
+            signal?.addEventListener(
+              'abort',
+              () => {
+                planAborted = true
+                reject(new Error('aborted'))
+              },
+              { once: true },
+            )
           }),
           dispose: async () => {},
         }
@@ -118,7 +145,9 @@ const subagents = {
       return {
         result: (async () => ({
           stopReason: 'completed',
-          output: [{ type: 'text', text: '```json\n{"plan":"把 src.txt 改成 hello world","buildTicket":"改 src.txt"}\n```' }],
+          output: [
+            { type: 'text', text: '```json\n{"plan":"把 src.txt 改成 hello world","buildTicket":"改 src.txt"}\n```' },
+          ],
         }))(),
         dispose: async () => {},
       }
@@ -139,7 +168,9 @@ const subagents = {
       return {
         result: (async () => ({
           stopReason: 'completed',
-          output: [{ type: 'text', text: '```json\n{"verdict":"PASS","reasons":["ok"],"acceptable_risks":["没测并发"]}\n```' }],
+          output: [
+            { type: 'text', text: '```json\n{"verdict":"PASS","reasons":["ok"],"acceptable_risks":["没测并发"]}\n```' },
+          ],
         }))(),
         dispose: async () => {},
       }
@@ -167,25 +198,28 @@ check('三个新命令都注册上了', () => {
 // ── 起一轮，跑到规划就停 ────────────────────────────────
 
 const runTool = tools.get('project_run')
-const running = runTool.execute({
-  project: 'stop-demo',
-  intent: '把 src.txt 改一下',
-  requirements: ['改成 hello world'],
-  // 续跑之后要一路跑到第 4 阶，所以得有真判据：
-  // 没有 check 的项目现在默认不判 PASS（会停在 qa-unverified），
-  // 那会让这套「停了再续」的测试卡在与它无关的地方。
-  checks: [{ req: 1, check: 'git --version', checkExit: 0 }],
-  intentConfidence: 96,
-  questionsAsked: 2,
-  blindspots: {
-    permissions: '只动这个临时目录，不碰别处',
-    concurrency: '单人单次运行，不会撞车',
-    edge_cases: '任何一步失败就停下等人看',
-    stack: '纯文本改动，不加任何依赖',
-    data_flow: '读 src.txt 再写回去',
+const running = runTool.execute(
+  {
+    project: 'stop-demo',
+    intent: '把 src.txt 改一下',
+    requirements: ['改成 hello world'],
+    // 续跑之后要一路跑到第 4 阶，所以得有真判据：
+    // 没有 check 的项目现在默认不判 PASS（会停在 qa-unverified），
+    // 那会让这套「停了再续」的测试卡在与它无关的地方。
+    checks: [{ req: 1, check: 'git --version', checkExit: 0 }],
+    intentConfidence: 96,
+    questionsAsked: 2,
+    blindspots: {
+      permissions: '只动这个临时目录，不碰别处',
+      concurrency: '单人单次运行，不会撞车',
+      edge_cases: '任何一步失败就停下等人看',
+      stack: '纯文本改动，不加任何依赖',
+      data_flow: '读 src.txt 再写回去',
+    },
+    assumptions: ['按 UTF-8'],
   },
-  assumptions: ['按 UTF-8'],
-}, { agent, signal: undefined })
+  { agent, signal: undefined },
+)
 
 await until(() => planEntered, 3000, '规划开始')
 
@@ -198,7 +232,10 @@ check('panelSnapshot 能取到状态，且认出在跑', () => {
 })
 
 const stop = await commands.get('flow-stop').handler({ rawInput: 'stop-demo', agent, signal: undefined })
-check('flow-stop 报告已停', () => ({ ok: stop.kind === 'success' && stop.text.includes('已停'), detail: stop.text.slice(0, 120) }))
+check('flow-stop 报告已停', () => ({
+  ok: stop.kind === 'success' && stop.text.includes('已停'),
+  detail: stop.text.slice(0, 120),
+}))
 
 const stopped = await running
 check('停止后流水正常返回 stopped，不抛错', () => ({
@@ -214,10 +251,14 @@ const afterStop = JSON.parse(await readFile(statePath, 'utf8'))
 check('state.json 记成 stopped', () => ({ ok: afterStop.status === 'stopped', detail: `status=${afterStop.status}` }))
 check('state.json 留了 interruptedAt', () => typeof afterStop.interruptedAt === 'string')
 check('state.json 的阶段停在 2', () => afterStop.stage === 2)
-check('意图和要求还在，不用重问', () => (
-  typeof afterStop.intent === 'string' && afterStop.intent !== ''
-  && Array.isArray(afterStop.requirements) && afterStop.requirements.length === 1
-))
+check(
+  '意图和要求还在，不用重问',
+  () =>
+    typeof afterStop.intent === 'string' &&
+    afterStop.intent !== '' &&
+    Array.isArray(afterStop.requirements) &&
+    afterStop.requirements.length === 1,
+)
 
 // ── 继续：从第 2 段接着跑完 ────────────────────────────
 

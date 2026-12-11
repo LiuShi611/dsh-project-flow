@@ -12,7 +12,13 @@
  *   json  原样输出，给脚本用
  *
  * 这里只读证据包和 state.json，不改任何东西——报告是观察者，不是执行者。
+ *
+ * 双语：**给人看的文案全部走 `shared/i18n/`，机读的字段一个都不翻**。
+ * `Completion_Evidence.json` 的键名、`QA_Report.md` 的 front-matter、`passed`
+ * / `blocked` 这些枚举值，翻译了就等于把下游脚本全弄坏。所以这里只换措辞，
+ * 不动数据形状——每个函数多收一个 `meta.locale`，缺省中文。
  */
+import { normalizeLocale, t } from '../shared/i18n/index.mjs'
 
 /** HTML 转义。报告里会出现用户写的意图和要求，一律当纯文本处理。 */
 function esc(value) {
@@ -46,41 +52,48 @@ function cny(value) {
  * 和 CLI 账单同一套措辞：三态各自说清，别让人把「过但没验」读成「验证通过」。
  */
 export function conclusionOf(evidence, meta = {}) {
+  const locale = normalizeLocale(meta.locale)
+  const key = conclusionKeyOf(evidence)
+  const exit = evidence?.requirement_source?.exit_code
+  return {
+    key,
+    label: t(locale, `conclusion.${KEY_TO_NAME[key]}.label`),
+    text: t(locale, `conclusion.${KEY_TO_NAME[key]}.text`, { exit }),
+  }
+}
+
+/** 三态的内部 key → 词典后缀。分开写是为了让键名不会拼错。 */
+const KEY_TO_NAME = { verified: 'verified', test_failed: 'testFailed', unverified: 'unverified' }
+
+/**
+ * 这一轮属于三态里的哪一种。纯判定，不带文案——翻译和判定分开，
+ * 免得以后加一门语言还要动判断逻辑。
+ */
+function conclusionKeyOf(evidence) {
   const met = evidence?.requirement_met === true
   const ran = evidence?.requirement_source?.ran === true
-  const exit = evidence?.requirement_source?.exit_code
-  if (!ran) {
-    return {
-      key: 'unverified',
-      label: '未验证',
-      text: '质检和判据都过了，但没有可执行的外部测试——这份报告不覆盖「项目还能不能跑」。',
-    }
-  }
-  if (met) {
-    return { key: 'verified', label: '已验证', text: `外部测试真跑过，退出码 ${exit}。` }
-  }
-  return {
-    key: 'test_failed',
-    label: '测试未通过',
-    text: `质检说按需求做完了，但外部测试退出码 ${exit}——两边对不上，交付前得先看这件事。`,
-  }
+  if (!ran) return 'unverified'
+  return met ? 'verified' : 'test_failed'
 }
 
 /** 一行摘要，给「复制」用，也贴得进提交信息。 */
 export function summaryLine(evidence, meta = {}) {
+  const locale = normalizeLocale(meta.locale)
   const c = conclusionOf(evidence, meta)
   const files = Array.isArray(evidence?.files_modified) ? evidence.files_modified.length : 0
   const rework = evidence?.retry_count?.reworks ?? 0
   const usage = evidence?.execution?.usage
-  const tokens = usage === null || usage === undefined
-    ? '未报'
-    : num((usage.input_tokens ?? 0) + (usage.output_tokens ?? 0))
-  return [
-    `${evidence?.project ?? '（未知项目）'}：${c.label}`,
-    `改动 ${files} 个文件`,
-    `返工 ${rework} 次`,
-    `真实 token ${tokens}`,
-  ].join('｜')
+  const tokens =
+    usage === null || usage === undefined
+      ? t(locale, 'common.notReported')
+      : num((usage.input_tokens ?? 0) + (usage.output_tokens ?? 0))
+  return t(locale, 'report.summary', {
+    project: evidence?.project ?? t(locale, 'common.unknownProject'),
+    label: c.label,
+    files,
+    rework,
+    tokens,
+  })
 }
 
 /** 外部测试那一段。 */
@@ -119,9 +132,12 @@ function budgetOf(cost) {
     estimatedUsd: num(raw.usd_from_estimated_tokens ?? raw.estimated_usd),
     actualUsd: actualRaw === null || actualRaw === undefined ? null : num(actualRaw),
     enforcedUsd: num(raw.enforced_usd),
-    basis: typeof raw.enforced_basis === 'string'
-      ? raw.enforced_basis
-      : (typeof raw.basis === 'string' ? raw.basis : 'estimated'),
+    basis:
+      typeof raw.enforced_basis === 'string'
+        ? raw.enforced_basis
+        : typeof raw.basis === 'string'
+          ? raw.basis
+          : 'estimated',
     exceeded: raw.exceeded === true,
     enforcementNote: typeof raw.enforcement_note === 'string' ? raw.enforcement_note : '',
   }
@@ -134,19 +150,75 @@ function spendOf(evidence) {
     estimatedTokens: typeof cost.total_tokens === 'number' ? cost.total_tokens : null,
     estimatedUsd: moneyOf(cost, 'usd_from_estimated_tokens', 'estimated_usd'),
     estimatedCny: moneyOf(cost, 'cny_from_estimated_tokens', 'estimated_cny'),
-    actualTokens: usage === null
-      ? null
-      : (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0),
+    actualTokens: usage === null ? null : (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0),
     cachedTokens: usage === null ? null : (usage.cached_tokens ?? 0),
     turns: usage === null ? null : (usage.turns ?? 0),
+    // v3 起 cost_incurred 里带 estimated: true（宿主没报真账）。旧证据没这个字段，
+    // 用「没有 usage」兜底判断——效果一样：没实报就是估的。
+    estimated: cost.estimated === true || usage === null,
     budget: budgetOf(cost),
   }
+}
+
+const CAPABILITY_LABELS = {
+  snapshot: '快照与回滚',
+  cost_actual: '宿主真实用量',
+  images: '模型视觉输入',
+  models: '模型目录',
+  desktop: '桌面预览',
+}
+
+function capabilityLabel(key) {
+  return CAPABILITY_LABELS[key] ?? String(key)
+}
+
+function capabilitiesOf(evidence) {
+  const raw = evidence?.capabilities
+  if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) return []
+  const items = []
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === null || value === undefined || typeof value !== 'object' || Array.isArray(value)) continue
+    const available = value.available === true ? true : value.available === false ? false : 'unknown'
+    const rawConsequence = typeof value.consequence === 'string' ? value.consequence.trim() : ''
+    const detail = rawConsequence !== '' ? rawConsequence : available === 'unknown' ? '未探测，状态未知' : '未就绪'
+    items.push({ key, label: capabilityLabel(key), available, detail })
+  }
+  return items
+}
+
+function capabilitySummary(evidence) {
+  const items = capabilitiesOf(evidence)
+  return {
+    empty: items.length === 0,
+    gaps: items.filter(item => item.available !== true),
+  }
+}
+
+export function hostNoteOf(exec, spend, locale = 'zh-CN') {
+  const host = typeof exec?.host === 'string' ? exec.host.trim().toLowerCase() : ''
+  const estimated = spend?.estimated === true
+  if (host === '' || host === 'dsh') {
+    return [
+      t(locale, estimated ? 'report.host.dsh.estimated' : 'report.host.dsh.actual'),
+      t(locale, 'report.host.dsh.tail'),
+    ].join('；')
+  }
+  if (host === 'codex') {
+    return [
+      t(locale, estimated ? 'report.host.codex.estimated' : 'report.host.codex.actual'),
+      t(locale, 'report.host.codex.tail'),
+    ].join('；')
+  }
+  return t(locale, 'report.host.unknown.text', {
+    cost: t(locale, estimated ? 'report.host.unknown.estimated' : 'report.host.unknown.actual'),
+  })
 }
 
 // ── Markdown ──────────────────────────────────────────────
 
 export function renderMarkdown(evidence, meta = {}) {
-  const project = evidence?.project ?? '（未知项目）'
+  const locale = normalizeLocale(meta.locale)
+  const project = evidence?.project ?? t(locale, 'common.unknownProject')
   const c = conclusionOf(evidence, meta)
   const test = testOf(evidence)
   const spend = spendOf(evidence)
@@ -154,117 +226,183 @@ export function renderMarkdown(evidence, meta = {}) {
   const risks = Array.isArray(evidence?.remaining_risks) ? evidence.remaining_risks : []
   const retry = evidence?.retry_count ?? {}
   const exec = evidence?.execution ?? {}
+  const dash = t(locale, 'common.dash')
   const lines = []
 
-  lines.push(`# 交付报告：${project}`)
+  lines.push(t(locale, 'report.title', { project }))
   lines.push('')
-  lines.push(`**结论：${c.label}** — ${c.text}`)
+  lines.push(t(locale, 'report.conclusion', { label: c.label, text: c.text }))
   lines.push('')
   lines.push(`> ${summaryLine(evidence, meta)}`)
   lines.push('')
 
-  lines.push('## 这是什么')
+  lines.push(t(locale, 'report.section.what'))
   lines.push('')
   const intent = evidence?.context?.intent
   if (typeof intent === 'string' && intent.trim() !== '') lines.push(intent.trim())
-  else lines.push('（证据包里没记意图）')
+  else lines.push(t(locale, 'report.intent.missing'))
   lines.push('')
-  lines.push(`- 生成时间：${evidence?.generated_at ?? '—'}`)
-  lines.push(`- 开工时间：${evidence?.context?.started_at ?? '—'}`)
-  lines.push(`- 宿主：${exec.host === undefined || exec.host === '' ? '—' : exec.host}`
-    + `${exec.host_version === undefined || exec.host_version === '' ? '' : `（${exec.host_version}）`}`)
-  lines.push(`- 沙箱：${exec.sandbox === undefined || exec.sandbox === '' ? '—' : exec.sandbox}`)
-  lines.push(`- 节奏：${exec.mode ?? '—'}`)
+  lines.push(t(locale, 'report.field.generatedAt', { value: evidence?.generated_at ?? dash }))
+  lines.push(t(locale, 'report.field.startedAt', { value: evidence?.context?.started_at ?? dash }))
+  const hostValue = exec.host === undefined || exec.host === '' ? dash : exec.host
+  const hostVersion = exec.host_version === undefined || exec.host_version === '' ? '' : exec.host_version
+  lines.push(
+    hostVersion === ''
+      ? t(locale, 'report.field.host', { value: hostValue })
+      : t(locale, 'report.field.hostVersioned', { host: hostValue, version: hostVersion }),
+  )
+  lines.push(
+    t(locale, 'report.field.sandbox', {
+      value: exec.sandbox === undefined || exec.sandbox === '' ? dash : exec.sandbox,
+    }),
+  )
+  lines.push(t(locale, 'report.field.mode', { value: exec.mode ?? dash }))
+  lines.push(t(locale, 'report.field.hostNote', { value: hostNoteOf(exec, spend, locale) }))
   lines.push('')
 
-  lines.push('## 外部测试')
+  lines.push(t(locale, 'report.section.test'))
   lines.push('')
   if (!test.ran) {
-    lines.push(`**没有跑起来。** ${test.note === '' ? '' : test.note}`)
+    lines.push(t(locale, 'report.test.notRun', { note: test.note === '' ? '' : test.note }))
     lines.push('')
-    lines.push('这一份报告不覆盖「项目还能不能跑」，只看要求做到了没有。')
+    lines.push(t(locale, 'report.test.scope'))
   } else {
     lines.push('```')
-    lines.push(test.command === '' ? '（命令没记下来）' : test.command)
+    lines.push(test.command === '' ? t(locale, 'report.test.noCommand') : test.command)
     lines.push('```')
     lines.push('')
-    lines.push(`退出码 **${test.exit}**${typeof test.durationMs === 'number' ? `，用时 ${num(test.durationMs)} ms` : ''}。`)
+    lines.push(
+      typeof test.durationMs === 'number'
+        ? t(locale, 'report.test.exitWithTime', { exit: test.exit, ms: num(test.durationMs) })
+        : t(locale, 'report.test.exit', { exit: test.exit }),
+    )
   }
   lines.push('')
 
-  lines.push(`## 改动的文件（${files.length} 个）`)
+  lines.push(t(locale, 'report.section.files', { count: files.length }))
   lines.push('')
   if (files.length === 0) {
-    lines.push('（这一轮没记到文件改动）')
+    lines.push(t(locale, 'report.files.empty'))
   } else {
-    lines.push('| 文件 | 变化 | 增 | 删 |')
+    lines.push(t(locale, 'report.files.header'))
     lines.push('|---|---|---|---|')
     for (const f of files) {
-      const added = typeof f.added_lines === 'number' ? num(f.added_lines) : '—'
-      const deleted = typeof f.deleted_lines === 'number' ? num(f.deleted_lines) : '—'
-      lines.push(`| \`${String(f.path ?? '')}\` | ${f.change ?? '—'} | ${added} | ${deleted} |`)
+      lines.push(
+        t(locale, 'report.files.row', {
+          path: String(f.path ?? ''),
+          change: f.change ?? dash,
+          added: typeof f.added_lines === 'number' ? num(f.added_lines) : dash,
+          deleted: typeof f.deleted_lines === 'number' ? num(f.deleted_lines) : dash,
+        }),
+      )
     }
   }
   lines.push('')
 
-  lines.push('## 要求与判据')
+  lines.push(t(locale, 'report.section.requirements'))
   lines.push('')
   const reqCount = evidence?.context?.requirement_count
-  lines.push(`- 要求 ${reqCount === undefined ? '—' : reqCount} 条`)
-  lines.push(`- 质检结论：${evidence?.context?.quality_verdict ?? '—'}`)
+  lines.push(t(locale, 'report.requirements.count', { count: reqCount === undefined ? dash : reqCount }))
+  lines.push(t(locale, 'report.requirements.verdict', { value: evidence?.context?.quality_verdict ?? dash }))
   const reasons = Array.isArray(evidence?.context?.quality_reasons) ? evidence.context.quality_reasons : []
   if (reasons.length > 0) {
     lines.push('')
     // 单独起一行标题：这些是质检「记下来的观察」，不是待办。
     // 混在「要求与判据」下面，读起来像这活还有毛病没修。
-    lines.push('质检的几条观察：')
+    lines.push(t(locale, 'report.requirements.observations'))
     lines.push('')
     for (const reason of reasons.slice(0, 10)) lines.push(`- ${reason}`)
   }
   lines.push('')
 
-  lines.push('## 消耗')
+  lines.push(t(locale, 'report.section.spend'))
   lines.push('')
-  lines.push('| | token | 折算金额 |')
+  // 首页先把最要紧的那句说了：这条路上成本是估的，不是账单。
+  // 实测低估 4.5–9.9 倍（AB-真实账-修正.md / AB-54.1-重算.md），
+  // 只写在 precision_note 里等于没说——那是折叠在 JSON 里的小字。
+  if (spend.estimated === true) {
+    lines.push(t(locale, 'report.spend.estimatedWarning'))
+    lines.push('')
+  }
+  lines.push(t(locale, 'report.spend.header'))
   lines.push('|---|---|---|')
-  lines.push(`| 宿主实报 | ${spend.actualTokens === null ? '未报' : num(spend.actualTokens)}`
-    + `${spend.cachedTokens === null ? '' : `（缓存命中 ${num(spend.cachedTokens)}）`} | 宿主不报金额 |`)
-  lines.push(`| 插件估算 | ${spend.estimatedTokens === null ? '—' : num(spend.estimatedTokens)}`
-    + ` | ${usd(spend.estimatedUsd)} / ${cny(spend.estimatedCny)} |`)
+  lines.push(
+    t(locale, 'report.spend.actualRow', {
+      tokens: spend.actualTokens === null ? t(locale, 'common.notReported') : num(spend.actualTokens),
+      cached:
+        spend.cachedTokens === null ? '' : t(locale, 'report.spend.actualCached', { cached: num(spend.cachedTokens) }),
+    }),
+  )
+  lines.push(
+    t(locale, 'report.spend.estimatedRow', {
+      tokens: spend.estimatedTokens === null ? dash : num(spend.estimatedTokens),
+      usd: usd(spend.estimatedUsd),
+      cny: cny(spend.estimatedCny),
+    }),
+  )
   lines.push('')
   // 这一句必须写：所有金额都是 token × 价目表折算的，宿主从来没报过钱。
   // 不写的话，那两个数字看起来像账单。
-  lines.push('金额一栏是 **token × 插件价目表** 折算出来的，不是宿主给的账单。'
-    + '宿主只报 token 数，收了多少钱它不报。')
+  lines.push(t(locale, 'report.spend.basis'))
   lines.push('')
   if (spend.actualTokens !== null && spend.estimatedTokens !== null && spend.actualTokens > 0) {
     const pct = Math.round((spend.estimatedTokens / spend.actualTokens) * 100)
-    lines.push(`估算值只相当于实报的 **${pct}%**——它只数会话正文，不含系统提示词和工具往返。`)
+    lines.push(t(locale, 'report.spend.ratio', { pct }))
     lines.push('')
   }
   if (spend.budget !== null) {
     const b = spend.budget
-    lines.push(`预算上限 ${usd(b.limitUsd)}，熔断时用的是`
-      + `${b.basis === 'actual' ? '宿主实报' : '插件估算'}那一侧（${usd(b.enforcedUsd)}）`
-      + `${b.exceeded === true ? '，**这一轮超了**' : '，没超'}。`)
+    lines.push(
+      t(locale, 'report.budget.text', {
+        limit: usd(b.limitUsd),
+        basis: t(locale, b.basis === 'actual' ? 'report.budget.basis.actual' : 'report.budget.basis.estimated'),
+        enforced: usd(b.enforcedUsd),
+        state: t(locale, b.exceeded === true ? 'report.budget.state.exceeded' : 'report.budget.state.within'),
+      }),
+    )
     lines.push('')
-    lines.push(b.enforcementNote === ''
-      ? '这个上限是**调用前**熔断：超了不再起新的子会话，正在跑的那一轮会跑完。'
-      : b.enforcementNote)
+    lines.push(b.enforcementNote === '' ? t(locale, 'report.budget.note.default') : b.enforcementNote)
     lines.push('')
   }
 
-  lines.push('## 返工与回滚')
+  const caps = capabilitySummary(evidence)
+  lines.push(t(locale, 'report.section.capabilitiesMarkdown'))
   lines.push('')
-  lines.push(`- 重试合计 ${retry.total ?? 0} 次（阶内 ${retry.stage_retries ?? 0}，返工 ${retry.reworks ?? 0}，回滚 ${retry.rollbacks ?? 0}）`)
-  lines.push(`- 每阶调用 ${retry.stage_calls ?? 0} 次子会话`)
-  const rollbacks = meta.state?.rollbacks
-  lines.push(`- 快照回滚：${Array.isArray(rollbacks) && rollbacks.length > 0 ? `${rollbacks.length} 次` : '没有用过'}`)
+  if (caps.empty) {
+    lines.push(t(locale, 'report.capabilities.empty'))
+  } else if (caps.gaps.length === 0) {
+    lines.push(t(locale, 'report.capabilities.allReady'))
+  } else {
+    for (const item of caps.gaps)
+      lines.push(t(locale, 'report.capabilities.row', { label: item.label, detail: item.detail }))
+  }
   lines.push('')
 
-  lines.push(`## 剩余风险（${risks.length} 条）`)
+  lines.push(t(locale, 'report.section.rework'))
   lines.push('')
-  if (risks.length === 0) lines.push('（没有记录到风险）')
+  lines.push(
+    t(locale, 'report.rework.total', {
+      total: retry.total ?? 0,
+      stages: retry.stage_retries ?? 0,
+      reworks: retry.reworks ?? 0,
+      rollbacks: retry.rollbacks ?? 0,
+    }),
+  )
+  lines.push(t(locale, 'report.rework.stageCalls', { count: retry.stage_calls ?? 0 }))
+  const rollbacks = meta.state?.rollbacks
+  lines.push(
+    t(locale, 'report.rework.snapshots', {
+      value:
+        Array.isArray(rollbacks) && rollbacks.length > 0
+          ? t(locale, 'report.rework.snapshotsUsed', { count: rollbacks.length })
+          : t(locale, 'report.rework.snapshotsNever'),
+    }),
+  )
+  lines.push('')
+
+  lines.push(t(locale, 'report.section.risks', { count: risks.length }))
+  lines.push('')
+  if (risks.length === 0) lines.push(t(locale, 'report.risks.empty'))
   else for (const risk of risks) lines.push(`- ${risk}`)
   lines.push('')
 
@@ -327,7 +465,8 @@ footer { padding: 18px 36px; color: var(--muted); font-size: 12px; }
 `.trim()
 
 export function renderHtml(evidence, meta = {}) {
-  const project = evidence?.project ?? '（未知项目）'
+  const locale = normalizeLocale(meta.locale)
+  const project = evidence?.project ?? t(locale, 'common.unknownProject')
   const c = conclusionOf(evidence, meta)
   const test = testOf(evidence)
   const spend = spendOf(evidence)
@@ -338,119 +477,174 @@ export function renderHtml(evidence, meta = {}) {
   const intent = typeof evidence?.context?.intent === 'string' ? evidence.context.intent : ''
   const rollbacks = meta.state?.rollbacks
   const summary = summaryLine(evidence, meta)
+  const dash = t(locale, 'common.dash')
 
-  const rows = files.map(f => `<tr><td><code>${esc(f.path)}</code></td><td>${esc(f.change ?? '—')}</td>`
-    + `<td class="n">${typeof f.added_lines === 'number' ? num(f.added_lines) : '—'}</td>`
-    + `<td class="n">${typeof f.deleted_lines === 'number' ? num(f.deleted_lines) : '—'}</td></tr>`).join('')
+  const rows = files
+    .map(
+      f =>
+        `<tr><td><code>${esc(f.path)}</code></td><td>${esc(f.change ?? dash)}</td>` +
+        `<td class="n">${typeof f.added_lines === 'number' ? num(f.added_lines) : dash}</td>` +
+        `<td class="n">${typeof f.deleted_lines === 'number' ? num(f.deleted_lines) : dash}</td></tr>`,
+    )
+    .join('')
 
   const testBlock = test.ran
-    ? `<pre><code>${esc(test.command === '' ? '（命令没记下来）' : test.command)}</code></pre>`
-      + `<p style="margin-top:12px">退出码 <strong>${esc(test.exit)}</strong>`
-      + `${typeof test.durationMs === 'number' ? `，用时 ${num(test.durationMs)} ms` : ''}。</p>`
-    : `<p><strong>没有跑起来。</strong> ${esc(test.note)}</p>`
-      + '<p class="muted">这份报告不覆盖「项目还能不能跑」，只看要求做到了没有。</p>'
+    ? `<pre><code>${esc(test.command === '' ? t(locale, 'report.test.noCommand') : test.command)}</code></pre>` +
+      `<p style="margin-top:12px">${esc(
+        typeof test.durationMs === 'number'
+          ? t(locale, 'report.test.exitWithTime', { exit: test.exit, ms: num(test.durationMs) })
+          : t(locale, 'report.test.exit', { exit: test.exit }),
+      )}</p>`
+    : `<p>${esc(t(locale, 'report.test.notRun', { note: test.note }))}</p>` +
+      `<p class="muted">${esc(t(locale, 'report.test.scope'))}</p>`
 
-  const ratio = spend.actualTokens !== null && spend.estimatedTokens !== null && spend.actualTokens > 0
-    ? `<p>估算值只相当于实报的 <span class="ratio">${Math.round((spend.estimatedTokens / spend.actualTokens) * 100)}%</span>`
-      + '<span class="muted">——它只数会话正文，不含系统提示词和工具往返。</span></p>'
-    : ''
+  const ratio =
+    spend.actualTokens !== null && spend.estimatedTokens !== null && spend.actualTokens > 0
+      ? `<p>${esc(t(locale, 'report.spend.ratio', { pct: Math.round((spend.estimatedTokens / spend.actualTokens) * 100) }))}</p>`
+      : ''
 
-  const budgetLine = spend.budget === null
-    ? '<p class="muted">证据包里没有预算记录（这一轮没开守护器，或者用的是旧版）。</p>'
-    : `<p>预算上限 ${usd(spend.budget.limitUsd)}，熔断时用的是`
-      + `<strong>${spend.budget.basis === 'actual' ? '宿主实报' : '插件估算'}</strong>那一侧（${usd(spend.budget.enforcedUsd)}）`
-      + `${spend.budget.exceeded === true ? '，<span class="ratio">这一轮超了</span>' : '，没超'}。</p>`
-      + `<p class="muted">${esc(spend.budget.enforcementNote === ''
-        ? '这个上限是调用前熔断：超了不再起新的子会话，正在跑的那一轮会跑完。'
-        : spend.budget.enforcementNote)}</p>`
+  const budgetLine =
+    spend.budget === null
+      ? `<p class="muted">${esc(t(locale, 'report.budget.none'))}</p>`
+      : `<p>${esc(
+          t(locale, 'report.budget.text', {
+            limit: usd(spend.budget.limitUsd),
+            basis: t(
+              locale,
+              spend.budget.basis === 'actual' ? 'report.budget.basis.actual' : 'report.budget.basis.estimated',
+            ),
+            enforced: usd(spend.budget.enforcedUsd),
+            state: t(
+              locale,
+              spend.budget.exceeded === true ? 'report.budget.state.exceeded' : 'report.budget.state.within',
+            ),
+          }),
+        )}</p>` +
+        `<p class="muted">${esc(
+          spend.budget.enforcementNote === '' ? t(locale, 'report.budget.note.default') : spend.budget.enforcementNote,
+        )}</p>`
+
+  const hostNote = hostNoteOf(exec, spend, locale)
+  const caps = capabilitySummary(evidence)
+  const capBlock = caps.empty
+    ? `<p class="muted">${esc(t(locale, 'report.capabilities.empty'))}</p>`
+    : caps.gaps.length === 0
+      ? `<p class="muted">${esc(t(locale, 'report.capabilities.allReady'))}</p>`
+      : `<ul>${caps.gaps
+          .map(
+            item =>
+              `<li>${esc(t(locale, 'report.capabilities.listItem', { label: item.label, detail: item.detail }))}</li>`,
+          )
+          .join('')}</ul>`
 
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="${locale === 'en' ? 'en' : 'zh-CN'}">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>交付报告 · ${esc(project)}</title>
+<title>${esc(t(locale, 'report.html.title', { project }))}</title>
 <style>${CSS}</style>
 <main>
   <header>
     <h1>${esc(project)}</h1>
-    <div class="sub">交付报告 · ${esc(evidence?.generated_at ?? '—')}</div>
+    <div class="sub">${esc(t(locale, 'report.html.subtitle', { value: evidence?.generated_at ?? dash }))}</div>
     <div class="verdict ${esc(c.key)}">${esc(c.label)}</div>
     <p class="verdict-note">${esc(c.text)}</p>
     <div class="bar">
-      <button id="copy" type="button">复制结果摘要</button>
+      <button id="copy" type="button">${esc(t(locale, 'report.html.copy'))}</button>
     </div>
     <div class="summary" id="summary">${esc(summary)}</div>
   </header>
 
   <section>
-    <h2>做了什么</h2>
-    <p class="intent">${intent.trim() === '' ? '<span class="muted">（证据包里没记意图）</span>' : esc(intent.trim())}</p>
+    <h2>${esc(t(locale, 'report.html.section.what'))}</h2>
+    <p class="intent">${intent.trim() === '' ? `<span class="muted">${esc(t(locale, 'report.intent.missing'))}</span>` : esc(intent.trim())}</p>
     <dl>
-      <dt>宿主</dt><dd>${exec.host === undefined || exec.host === '' ? '—' : esc(exec.host)}${exec.host_version === undefined || exec.host_version === '' ? '' : ` <span class="muted">${esc(exec.host_version)}</span>`}</dd>
-      <dt>沙箱</dt><dd>${exec.sandbox === undefined || exec.sandbox === '' ? '—' : esc(exec.sandbox)}</dd>
-      <dt>节奏</dt><dd>${esc(exec.mode ?? '—')}</dd>
-      <dt>开工时间</dt><dd>${esc(evidence?.context?.started_at ?? '—')}</dd>
+      <dt>${esc(t(locale, 'report.html.field.host'))}</dt><dd>${exec.host === undefined || exec.host === '' ? dash : esc(exec.host)}${exec.host_version === undefined || exec.host_version === '' ? '' : ` <span class="muted">${esc(exec.host_version)}</span>`}</dd>
+      <dt>${esc(t(locale, 'report.html.field.sandbox'))}</dt><dd>${exec.sandbox === undefined || exec.sandbox === '' ? dash : esc(exec.sandbox)}</dd>
+      <dt>${esc(t(locale, 'report.html.field.mode'))}</dt><dd>${esc(exec.mode ?? dash)}</dd>
+      <dt>${esc(t(locale, 'report.html.field.startedAt'))}</dt><dd>${esc(evidence?.context?.started_at ?? dash)}</dd>
+      <dt>${esc(t(locale, 'report.html.field.hostNote'))}</dt><dd class="muted">${esc(hostNote)}</dd>
     </dl>
   </section>
 
   <section>
-    <h2>外部测试</h2>
+    <h2>${esc(t(locale, 'report.html.section.test'))}</h2>
     ${testBlock}
   </section>
 
   <section>
-    <h2>改动的文件 · ${files.length} 个</h2>
-    ${files.length === 0
-    ? '<p class="muted">这一轮没记到文件改动。</p>'
-    : `<table><thead><tr><th>文件</th><th>变化</th><th class="n">增</th><th class="n">删</th></tr></thead><tbody>${rows}</tbody></table>`}
+    <h2>${esc(t(locale, 'report.html.section.files', { count: files.length }))}</h2>
+    ${
+      files.length === 0
+        ? `<p class="muted">${esc(t(locale, 'report.files.empty'))}</p>`
+        : `<table><thead><tr><th>${esc(t(locale, 'report.html.th.file'))}</th><th>${esc(t(locale, 'report.html.th.change'))}</th><th class="n">${esc(t(locale, 'report.html.th.added'))}</th><th class="n">${esc(t(locale, 'report.html.th.deleted'))}</th></tr></thead><tbody>${rows}</tbody></table>`
+    }
   </section>
 
   <section>
-    <h2>要求与判据</h2>
-    <p>要求 <strong>${evidence?.context?.requirement_count ?? '—'}</strong> 条　·　质检结论 <strong>${esc(evidence?.context?.quality_verdict ?? '—')}</strong></p>
+    <h2>${esc(t(locale, 'report.html.section.requirements'))}</h2>
+    <p>${t(locale, 'report.html.requirements', {
+      count: esc(String(evidence?.context?.requirement_count ?? dash)),
+      verdict: esc(String(evidence?.context?.quality_verdict ?? dash)),
+    })}</p>
   </section>
 
   <section>
-    <h2>消耗</h2>
+    <h2>${esc(t(locale, 'report.html.section.spend'))}</h2>
     <table>
-      <thead><tr><th></th><th class="n">token</th><th class="n">折算金额</th></tr></thead>
+      <thead><tr><th></th><th class="n">${esc(t(locale, 'report.html.th.tokens'))}</th><th class="n">${esc(t(locale, 'report.html.th.amount'))}</th></tr></thead>
       <tbody>
-        <tr><td>宿主实报</td><td class="n">${spend.actualTokens === null ? '<span class="muted">未报</span>' : num(spend.actualTokens)}</td><td class="n muted">宿主不报金额</td></tr>
-        ${spend.cachedTokens === null ? '' : `<tr><td class="muted">　其中缓存命中</td><td class="n muted">${num(spend.cachedTokens)}</td><td></td></tr>`}
-        <tr><td>插件估算</td><td class="n">${spend.estimatedTokens === null ? '—' : num(spend.estimatedTokens)}</td><td class="n">${usd(spend.estimatedUsd)} / ${cny(spend.estimatedCny)}</td></tr>
+        <tr><td>${esc(t(locale, 'report.html.row.hostReported'))}</td><td class="n">${spend.actualTokens === null ? `<span class="muted">${esc(t(locale, 'common.notReported'))}</span>` : num(spend.actualTokens)}</td><td class="n muted">${esc(t(locale, 'report.html.hostNoAmount'))}</td></tr>
+        ${spend.cachedTokens === null ? '' : `<tr><td class="muted">${esc(t(locale, 'report.html.row.cacheHit'))}</td><td class="n muted">${num(spend.cachedTokens)}</td><td></td></tr>`}
+        <tr><td>${esc(t(locale, 'report.html.row.pluginEstimate'))}</td><td class="n">${spend.estimatedTokens === null ? dash : num(spend.estimatedTokens)}</td><td class="n">${usd(spend.estimatedUsd)} / ${cny(spend.estimatedCny)}</td></tr>
       </tbody>
     </table>
-    <p class="muted">金额一栏是 token × 插件价目表折算出来的，不是宿主给的账单——宿主只报 token 数，收了多少钱它不报。</p>
+    <p class="muted">${esc(t(locale, 'report.spend.basis'))}</p>
     ${ratio}
     ${budgetLine}
   </section>
 
   <section>
-    <h2>返工与回滚</h2>
+    <h2>${esc(t(locale, 'report.html.section.capabilities'))}</h2>
+    ${capBlock}
+  </section>
+
+  <section>
+    <h2>${esc(t(locale, 'report.html.section.rework'))}</h2>
     <dl>
-      <dt>重试合计</dt><dd>${retry.total ?? 0} 次<span class="muted">（阶内 ${retry.stage_retries ?? 0}，返工 ${retry.reworks ?? 0}，回滚 ${retry.rollbacks ?? 0}）</span></dd>
-      <dt>子会话</dt><dd>${retry.stage_calls ?? 0} 次调用</dd>
-      <dt>快照回滚</dt><dd>${Array.isArray(rollbacks) && rollbacks.length > 0 ? `${rollbacks.length} 次` : '<span class="muted">没有用过</span>'}</dd>
+      <dt>${esc(t(locale, 'report.html.rework.total'))}</dt><dd>${t(locale, 'report.rework.total', {
+        total: retry.total ?? 0,
+        stages: retry.stage_retries ?? 0,
+        reworks: retry.reworks ?? 0,
+        rollbacks: retry.rollbacks ?? 0,
+      })}</dd>
+      <dt>${esc(t(locale, 'report.html.rework.stageCalls'))}</dt><dd>${esc(t(locale, 'report.html.rework.calls', { count: retry.stage_calls ?? 0 }))}</dd>
+      <dt>${esc(t(locale, 'report.html.rework.snapshots'))}</dt><dd>${Array.isArray(rollbacks) && rollbacks.length > 0 ? esc(t(locale, 'report.rework.snapshotsUsed', { count: rollbacks.length })) : `<span class="muted">${esc(t(locale, 'report.rework.snapshotsNever'))}</span>`}</dd>
     </dl>
   </section>
 
   <section>
-    <h2>剩余风险 · ${risks.length} 条</h2>
-    ${risks.length === 0 ? '<p class="muted">没有记录到风险。</p>' : `<ul>${risks.map(r => `<li>${esc(r)}</li>`).join('')}</ul>`}
+    <h2>${esc(t(locale, 'report.html.section.risks', { count: risks.length }))}</h2>
+    ${risks.length === 0 ? `<p class="muted">${esc(t(locale, 'report.risks.empty'))}</p>` : `<ul>${risks.map(r => `<li>${esc(r)}</li>`).join('')}</ul>`}
   </section>
 
   <footer>
-    由 dsh-project-flow 生成。数据来自同一目录下的 Completion_Evidence.json，页面只是渲染，不含额外判断。
+    ${esc(t(locale, 'report.html.footer'))}
   </footer>
 </main>
 <script>
+var PF_COPY = ${JSON.stringify({
+    copy: t(locale, 'report.html.copy'),
+    copied: t(locale, 'report.html.copied'),
+    fallback: t(locale, 'report.html.copyFallback'),
+  })}
 document.getElementById('copy').addEventListener('click', async function () {
   var box = document.getElementById('summary')
   var text = box.textContent
   box.classList.add('on')
   try {
     await navigator.clipboard.writeText(text)
-    this.textContent = '已复制'
+    this.textContent = PF_COPY.copied
   } catch (e) {
     // 打开 file:// 时剪贴板 API 常被拒，退回到选中让用户自己按 Ctrl+C
     var range = document.createRange()
@@ -458,9 +652,9 @@ document.getElementById('copy').addEventListener('click', async function () {
     var sel = window.getSelection()
     sel.removeAllRanges()
     sel.addRange(range)
-    this.textContent = '已选中，按 Ctrl+C'
+    this.textContent = PF_COPY.fallback
   }
-  setTimeout(() => { this.textContent = '复制结果摘要' }, 2400)
+  setTimeout(() => { this.textContent = PF_COPY.copy }, 2400)
 })
 </script>
 </html>

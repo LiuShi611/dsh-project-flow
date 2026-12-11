@@ -10,7 +10,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import { readFile } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { LIVE_DIR, sourceText } from './paths.mjs'
 
@@ -127,8 +126,7 @@ test('project_run 收 forbidden 和 doneWhen 两个参数', () => {
 test('实施段写完会拿台账比对禁改项，踩线就停机', () => {
   assert.ok(source.includes('hitsForbidden(file, guard?.forbidden)'), '要用实际写入的路径比对')
   assert.ok(source.includes("status: 'forbidden-touched'"), '要留一个明确的停机状态')
-  assert.ok(source.includes('先 project_rollback mode="ledger" 把这批撤掉'),
-    '停机时要告诉人怎么把改动撤回去')
+  assert.ok(source.includes('先 project_rollback mode="ledger" 把这批撤掉'), '停机时要告诉人怎么把改动撤回去')
 })
 
 test('契约写进去之后会贴到每一阶的 prompt 上', () => {

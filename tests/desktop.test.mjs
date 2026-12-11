@@ -9,12 +9,9 @@ import { pathToFileURL } from 'node:url'
 import { sibling } from './paths.mjs'
 import { join } from 'node:path'
 import { LIVE_DIR, sourceText } from './paths.mjs'
-const {
-  DESKTOP_TOOL_HINTS,
-  shouldUseDesktop,
-  desktopBuildNote,
-  desktopQaNote,
-} = await import(pathToFileURL(sibling('desktop.mjs')).href + `?t=${Date.now()}`)
+const { DESKTOP_TOOL_HINTS, shouldUseDesktop, desktopBuildNote, desktopQaNote } = await import(
+  pathToFileURL(sibling('desktop.mjs')).href + `?t=${Date.now()}`
+)
 
 const results = []
 const check = (label, fn) => {
@@ -97,8 +94,7 @@ const host = sourceText()
 const pkg = JSON.parse(await readFile(join(LIVE_DIR, 'package.json'), 'utf8').catch(() => '{}'))
 
 check('两阶 prompt 都按 useDesktop 开关注入', () => ({
-  ok: host.includes('${useDesktop ? desktopBuildNote() : \'\'}')
-    && host.includes('${useDesktop ? desktopQaNote() : \'\'}'),
+  ok: host.includes("${useDesktop ? desktopBuildNote() : ''}") && host.includes("${useDesktop ? desktopQaNote() : ''}"),
 }))
 
 check('useDesktop 在函数级、且在 aesthetic 与 domain 之后算', () => {

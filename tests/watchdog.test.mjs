@@ -5,20 +5,14 @@ import { mkdir, writeFile, rm, utimes } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-const {
-  fingerprint,
-  RepeatBreaker,
-  BudgetBreaker,
-  Watchdog,
-  WatchdogFault,
-  FAULT,
-} = await import(pathToFileURL(sibling('watchdog.mjs')).href + `?t=${Date.now()}`)
+const { fingerprint, RepeatBreaker, BudgetBreaker, Watchdog, WatchdogFault, FAULT } = await import(
+  pathToFileURL(sibling('watchdog.mjs')).href + `?t=${Date.now()}`
+)
 // 上面这条相对引用容易踩坑：它指向 gate 目录里的副本，插件升级后副本就过期了，
 // 于是「拿旧副本验新结论」——套件全绿、线上是坏的。paths.mjs 里记过这个教训。
 // 下面这条断言把它钉住：被验的模块必须就是装好的那一份。
 import { sibling } from './paths.mjs'
 import { readFileSync } from 'node:fs'
-import { fileURLToPath as _f } from 'node:url'
 const _gateWatchdog = readFileSync(sibling('watchdog.mjs'), 'utf8')
 const _liveWatchdog = readFileSync(sibling('watchdog.mjs'), 'utf8')
 if (_gateWatchdog !== _liveWatchdog) {
@@ -105,15 +99,15 @@ test('计数按新增行累加，不重复读旧内容', async () => {
 
   await writeFile(log, 'Error: same at a.js:1\n', 'utf8')
   const breaker = new RepeatBreaker({ logPath: log, limit: 3 })
-  assert.equal(await breaker.check(), undefined)      // n=1
+  assert.equal(await breaker.check(), undefined) // n=1
 
-  assert.equal(await breaker.check(), undefined)      // 没有新增，不该再计数
+  assert.equal(await breaker.check(), undefined) // 没有新增，不该再计数
 
   await writeFile(log, 'Error: same at a.js:1\nError: same at a.js:5\n', 'utf8')
-  assert.equal(await breaker.check(), undefined)      // n=2
+  assert.equal(await breaker.check(), undefined) // n=2
 
   await writeFile(log, 'Error: same at a.js:1\nError: same at a.js:5\nError: same at a.js:9\n', 'utf8')
-  const hit = await breaker.check()                   // n=3 → 熔断
+  const hit = await breaker.check() // n=3 → 熔断
   assert.notEqual(hit, undefined)
   assert.equal(hit.count, 3)
 })
@@ -149,14 +143,17 @@ test('日志文件不存在时不报错', async () => {
 test('预算按字符估，超上限就抛 FAULT_BUDGET_EXCEEDED', () => {
   const budget = new BudgetBreaker({ limitUsd: 0.2, priceTable: {} })
   budget.useModel('hy4flash')
-  budget.countInput(1_000_000)      // 约 40 万 token
+  budget.countInput(1_000_000) // 约 40 万 token
   budget.countOutput(500_000)
   assert.ok(budget.spentUsd > 0)
-  assert.throws(() => budget.assert(), (error) => {
-    assert.equal(error.code, FAULT.BUDGET)
-    assert.match(error.message, /上限/)
-    return true
-  })
+  assert.throws(
+    () => budget.assert(),
+    error => {
+      assert.equal(error.code, FAULT.BUDGET)
+      assert.match(error.message, /上限/)
+      return true
+    },
+  )
 })
 
 test('花费没到上限不抛', () => {
@@ -228,11 +225,14 @@ test('预算超限在 beforeAttempt 抛，不进重试', async () => {
   })
   wd.beginStage(3, 'hy4flash')
   // 一次塞进去大量字符，把预算打穿
-  assert.throws(() => {
-    for (let i = 0; i < 200; i += 1) {
-      wd.beforeAttempt('词'.repeat(100000))
-    }
-  }, (error) => error.code === FAULT.BUDGET)
+  assert.throws(
+    () => {
+      for (let i = 0; i < 200; i += 1) {
+        wd.beforeAttempt('词'.repeat(100000))
+      }
+    },
+    error => error.code === FAULT.BUDGET,
+  )
   wd.dispose()
 })
 

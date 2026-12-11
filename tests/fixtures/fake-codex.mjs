@@ -24,14 +24,28 @@ if (mode === 'ok') {
   emit({ type: 'item.completed', item: { id: 'i0', type: 'agent_message', text: '我来看一下工作目录。' } })
   emit({
     type: 'item.started',
-    item: { id: 'i1', type: 'command_execution', command: 'echo hi', aggregated_output: '', exit_code: null, status: 'in_progress' },
+    item: {
+      id: 'i1',
+      type: 'command_execution',
+      command: 'echo hi',
+      aggregated_output: '',
+      exit_code: null,
+      status: 'in_progress',
+    },
   })
   // 故意中间停一会儿：真 codex 跑命令就是这个节奏，这里要验的是
   // 「命令已经 started、还没 completed」这段时间能不能被认出来。
   setTimeout(() => {
     emit({
       type: 'item.completed',
-      item: { id: 'i1', type: 'command_execution', command: 'echo hi', aggregated_output: 'hi\n', exit_code: 0, status: 'completed' },
+      item: {
+        id: 'i1',
+        type: 'command_execution',
+        command: 'echo hi',
+        aggregated_output: 'hi\n',
+        exit_code: 0,
+        status: 'completed',
+      },
     })
     emit({ type: 'item.completed', item: { id: 'i2', type: 'agent_message', text: '做完了，hello.txt 里写的是 ok。' } })
     emit({ type: 'turn.completed', usage: { input_tokens: 1000, output_tokens: 50, cached_input_tokens: 200 } })

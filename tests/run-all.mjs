@@ -11,7 +11,7 @@
 import { spawn } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { checkDependencies, LIVE_DIR } from './paths.mjs'
+import { checkDependencies } from './paths.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
@@ -21,6 +21,7 @@ if (!checkDependencies()) process.exit(1)
 const SUITES = [
   ['证据模块单测', 'evidence.test.mjs'],
   ['门控单测', 'gate.test.mjs'],
+  ['门控接线与白名单', 'readiness-wiring.test.mjs'],
   ['守护器单测', 'watchdog.test.mjs'],
   ['守护器心跳回归', '_heartbeat-regression.test.mjs'],
   ['长命令不被误判挂死', 'watchdog-busy.test.mjs'],
@@ -33,17 +34,33 @@ const SUITES = [
   ['命令把话送到模型', 'steer-command.test.mjs'],
   ['工作流目录门控', 'flow-gate.test.mjs'],
   ['交付模式', 'delivery-mode.test.mjs'],
+  // lite 是第三档，2026-12-10 的 M2 Batch 04 加的。它盯的不是「省了两次子会话」
+  // 本身，而是省完之后结论还诚不诚实：没写判据就必须标未验证。
+  ['轻量模式', 'lite-mode.test.mjs'],
+  ['/flow-set 切模式', 'flow-set-mode.test.mjs'],
+  // 第 1 阶的提问协议：先侦察、再按决策树一次问一个。这两套盯的是
+  // 「能查到的别问」和「问题要带选项」——它们是话术，不是门禁，所以单独测。
+  ['仓库自侦察', 'recon.test.mjs'],
+  ['访谈协议与弱判据', 'interview.test.mjs'],
+  ['project_context 工具', 'context-tool.test.mjs'],
+  // 双语：第一套管词典对称性（漏一个键、变量名对不上都会红），
+  // 第二套管「换了语言之后数字和机读字段一个都不许变」。
+  ['中英词典对称', 'i18n-parity.test.mjs'],
+  ['报告与账单双语', 'i18n-render.test.mjs'],
   ['Codex 适配器', 'codex-adapter.test.mjs'],
   ['codex 自动发现', 'codex-discovery.test.mjs'],
   ['CLI 入口：doctor / init / run', 'flow-cli.test.mjs'],
   ['账单与退出码', 'receipt.test.mjs'],
   ['预算熔断（估算 + 实报）', 'budget.test.mjs'],
   ['报告渲染', 'report-render.test.mjs'],
+  ['报告能力清单', 'report-capabilities.test.mjs'],
+  ['报告宿主对照', 'host-split.test.mjs'],
   ['summary 与返工上限', 'pipeline-summary.test.mjs'],
   ['状态栏看哪个目录', 'watch-root.test.mjs'],
   ['质检读预览图的路径', 'preview-path.test.mjs'],
   ['diff / 停机说明 / 盲区记忆', 'feedback.test.mjs'],
   ['状态栏 bundle 与进度条', 'client-bundle.test.mjs'],
+  ['状态栏按钮的静默通道', 'panel-actions.test.mjs'],
   ['审美约束', 'aesthetic.test.mjs'],
   ['领域配置', 'domains.test.mjs'],
   ['桌面工具接线', 'desktop.test.mjs'],
@@ -51,6 +68,7 @@ const SUITES = [
   ['断言执行器', 'qa-assertions.test.mjs'],
   ['断言端到端', 'assertions-e2e.mjs'],
   ['问题闭环', 'issue-loop.test.mjs'],
+  ['问题引用校验', 'issue-citation.test.mjs'],
   ['问题闭环端到端', 'issues-e2e.mjs'],
   ['补丁台账', 'patch-ledger.test.mjs'],
   ['原子写', 'atomic-write.test.mjs'],
@@ -71,10 +89,50 @@ const SUITES = [
   // 单价识别：带 provider 前缀的模型名不能认错档。真实配置里就是这么写的
   // （`workbuddy glm-5.3`），认错会同时污染预估和预算熔断。
   ['单价识别', 'price-prefix.test.mjs'],
+  // ── 2026-12-09 补的那批（要求 1-7 的回归）──────────────────
+  // 都是先写红再改绿的：每条前面都贴着实测基线，修完转绿。
+  ['判据：git config 子命令', 'deny-git-config.test.mjs'],
+  ['判据：批处理参数注入', 'bat-quoting.test.mjs'],
+  ['判据：strictEval 代码执行入口', 'deny-eval.test.mjs'],
+  ['质检判词按词边界解析', 'verdict-parse.test.mjs'],
+  ['台账以快照 diff 为准', 'ledger-truth.test.mjs'],
+  ['越界改动判 FAIL 停机', 'out-of-bounds.test.mjs'],
+  ['预算 0 表示不限', 'budget-zero.test.mjs'],
+  // ── 2026-12-09 第二批（要求 8-16 的回归）──────────────────
+  ['原子写只留一份实现', 'atomic-write-single.test.mjs'],
+  ['文档说到的行为真存在', 'doc-claims.test.mjs'],
+  ['发布包的门禁自洽', 'pack-types.test.mjs'],
+  ['架构扫描与大函数表', 'arch-scan.test.mjs'],
+  ['宿主不把参数交给 shell', 'codex-args.test.mjs'],
+  // 可选宿主服务读不到时不能把整轮跑崩。2026-12-09 的 AB-150 重跑第一轮就是
+  // 在规划段刚起步时被 `ctx.usage` 抛死的，判据一条都没跑到。
+  ['可选宿主服务不崩', 'optional-ctx.test.mjs'],
+  // 上下文超限不是普通失败：原 prompt 撞三次墙只是把同一份钱花三遍。
+  // 2026-12-10 的 M1 Batch 03 补的，含各家措辞识别与「只精简一次」的行为。
+  ['上下文超限只精简重试一次', 'context-overflow.test.mjs'],
+  // ── 2026-12-10 M3 Batch 07 / 08：分批实施 ──────────────────
+  // 第一套是纯函数：什么情况下分批、批次边界怎么进 prompt、台账坐标怎么带批号。
+  ['分批清单与台账坐标', 'build-batch.test.mjs'],
+  // 第二套真跑流水：小活不许被拆、大活真的分批、某一批超限就劈成两半。
+  // 这三条都是行为断言，不是源码正则。
+  ['分批实施跑真流水', 'batch-flow.test.mjs'],
+  // ── 2026-12-10 审美修复（扩展计划书 A1 / A2）──────────────
+  // 上一套验的是纯函数：归一、配额、锚点过滤。这一套真跑四阶，
+  // 验「采集结果到底进没进库、没看图的轮次到底记没记战绩」。
+  // 两条都得有：纯函数全是绿的而流水里没接上，是这轮修的那个断链的同款。
+  ['审美采集跑真流水', 'aesthetic-flow.test.mjs'],
+  // ── 2026-12-11 二战 Batch R2-1：七条 S0 的回归 ─────────────
+  // 一组盯一条：解析翻盘（RT-037）、恒真 detect（RT-030）、回滚删文件
+  // （RT-033/039）、伪造台账（RT-033①）、意图段注入（RT-031）、
+  // 上一轮清单被清空（RT-052）。这批的共同点是「判错了会让用户丢东西」，
+  // 所以每条测试前面都写着修之前实测到的是什么。
+  ['二战 S0 六处根修', 'red2-guards.test.mjs'],
+  ['三战 S1 安全收口', 'red3-guards.test.mjs'],
   // 放在最后：它读 README / CONTRIBUTING / KNOWN_ISSUES 里的套数，
   // 必须拿上面这一整份清单算出来的数字去比，所以自己也得在清单里
   // ——读自己的时候顺手把「我加进来了」也算上。
   ['文档数字自洽', 'doc-numbers.test.mjs'],
+  ['CHANGELOG 四段式', 'changelog-format.test.mjs'],
 ]
 
 function run(file) {
@@ -84,8 +142,12 @@ function run(file) {
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let text = ''
-    child.stdout.on('data', chunk => { text += chunk })
-    child.stderr.on('data', chunk => { text += chunk })
+    child.stdout.on('data', chunk => {
+      text += chunk
+    })
+    child.stderr.on('data', chunk => {
+      text += chunk
+    })
     child.on('close', code => resolve({ code, text }))
   })
 }
@@ -96,11 +158,14 @@ for (const [label, file] of SUITES) {
   const pass = /^✅ pass (\d+)/mu.exec(text)
   const fail = /^❌ fail (\d+)/mu.exec(text)
   const total = /(\d+)\/(\d+) 通过/u.exec(text)
-  const tally = pass !== null
-    ? `${pass[1]} 通过${fail === null ? '' : ` / ${fail[1]} 失败`}`
-    : total !== null
-      ? `${total[1]}/${total[2]}`
-      : code === 0 ? 'ok' : '失败'
+  const tally =
+    pass !== null
+      ? `${pass[1]} 通过${fail === null ? '' : ` / ${fail[1]} 失败`}`
+      : total !== null
+        ? `${total[1]}/${total[2]}`
+        : code === 0
+          ? 'ok'
+          : '失败'
   console.log(`${code === 0 ? '✔' : '✖'} ${label.padEnd(16)} ${file.padEnd(24)} ${tally}`)
   if (code !== 0) bad.push({ label, file, text })
 }

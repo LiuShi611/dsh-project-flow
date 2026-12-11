@@ -26,7 +26,11 @@ after(async () => {
 })
 
 const mod = await import(pathToFileURL(join(LIVE_DIR, 'index.js')).href)
-const { writeFileAtomic, writeOverride, overrideFile } = mod
+const { writeFileAtomic, writeOverride, overrideFile, settingsOf } = mod
+const { PKG_VERSION } = await import(pathToFileURL(join(LIVE_DIR, 'shared', 'util.mjs')).href)
+const { configure } = await import(pathToFileURL(join(LIVE_DIR, 'config', 'settings.mjs')).href)
+const { acquireLock, releaseLock } = await import(pathToFileURL(join(LIVE_DIR, 'persistence', 'lock.mjs')).href)
+const { writeState, readState } = await import(pathToFileURL(join(LIVE_DIR, 'persistence', 'state.mjs')).href)
 
 test('半截 JSON：目标文件是坏的也能整体覆盖成合法内容', async () => {
   await writeOverride({ maxRework: 3 })
@@ -56,7 +60,9 @@ test('rename 失败但不误报：退化写成功就不再抛错，也不留 tmp
 test('rename 与退化写都失败时，抛的是退化的那个错', async () => {
   const dir = await mkdtemp(join(home, 'both-'))
   const target = join(dir, 'y.json')
-  const renameBoom = async () => { throw new Error('RENAME_BOOM') }
+  const renameBoom = async () => {
+    throw new Error('RENAME_BOOM')
+  }
   // tmp 那一步必须真的写成：失败的是「改名」和「直接覆盖目标」这两步
   const writeBoom = async (path, text, encoding) => {
     if (String(path).includes('.tmp-')) return writeFile(path, text, encoding)
@@ -80,10 +86,7 @@ test('写完回读：落盘内容是截断的就必须报，不许假装成功',
   const target = overrideFile()
   // 注入一个只写前 5 个字符的 writeFile：rename 会成功，但落盘的是半截 JSON
   const truncating = async (path, text) => writeFile(path, String(text).slice(0, 5), 'utf8')
-  await assert.rejects(
-    () => writeOverride({ maxRework: 7 }, { writeFile: truncating }),
-    /回读校验/u,
-  )
+  await assert.rejects(() => writeOverride({ maxRework: 7 }, { writeFile: truncating }), /回读校验/u)
   // 落盘的确实是被截断的那份，报错不是空穴来风
   assert.equal((await readFile(target, 'utf8')).length, 5)
 })
@@ -101,10 +104,7 @@ test('读不动就拒绝覆盖：既有配置不能因为读失败被清空', as
     error.code = 'EACCES'
     throw error
   }
-  await assert.rejects(
-    () => writeOverride({ maxRework: 9 }, { readFile: denyRead }),
-    /拒绝覆盖/u,
-  )
+  await assert.rejects(() => writeOverride({ maxRework: 9 }, { readFile: denyRead }), /拒绝覆盖/u)
   // 关键断言：一个字都没动。以前这里会变成 {"maxRework":9}，别的键全没
   assert.equal(await readFile(target, 'utf8'), before)
 })
@@ -126,4 +126,48 @@ test('文件还没建出来（ENOENT）是正常情况，不该被当成读不�
   const written = await writeOverride({ maxRework: 2 }, { readFile: firstMissing })
   assert.deepEqual(written.value, { maxRework: 2 })
   assert.deepEqual(JSON.parse(await readFile(overrideFile(), 'utf8')), { maxRework: 2 })
+})
+
+test('PKG_VERSION 正确读到根目录 package.json 的版本号', async () => {
+  const pkg = JSON.parse(await readFile(join(LIVE_DIR, 'package.json'), 'utf8'))
+  assert.equal(PKG_VERSION, pkg.version)
+  assert.ok(PKG_VERSION.length > 0)
+})
+
+test('writeOverride 遇到带 UTF-8 BOM 的配置文件不清空已有字段，且支持小数 budgetUsd', async () => {
+  configure({})
+  const target = overrideFile()
+  await writeFile(target, '\uFEFF{"maxRework": 4, "cnyRate": 7.2}\n', 'utf8')
+  await writeOverride({ budgetUsd: 2.5 })
+  const parsed = JSON.parse(await readFile(target, 'utf8'))
+  assert.equal(parsed.maxRework, 4)
+  assert.equal(parsed.cnyRate, 7.2)
+  assert.equal(parsed.budgetUsd, 2.5)
+  const settings = settingsOf()
+  assert.equal(settings.budgetUsd, 2.5)
+})
+
+test('同进程并发 acquireLock 互相挡住，释放后才可重入', async () => {
+  const dir = await mkdtemp(join(home, 'lock-'))
+  const first = await acquireLock(dir, 'demo', { staleLockMs: 60000 })
+  assert.equal(first.ok, true)
+  const second = await acquireLock(dir, 'demo', { staleLockMs: 60000 })
+  assert.equal(second.ok, false)
+  await releaseLock(dir, 'demo', first.token)
+  const third = await acquireLock(dir, 'demo', { staleLockMs: 60000 })
+  assert.equal(third.ok, true)
+  await releaseLock(dir, 'demo', third.token)
+})
+
+test('并发 writeState 串行排队，不会后写覆盖前写', async () => {
+  const dir = await mkdtemp(join(home, 'state-'))
+  await Promise.all([
+    writeState(dir, 'demo', { a: 1 }),
+    writeState(dir, 'demo', { b: 2 }),
+    writeState(dir, 'demo', { c: 3 }),
+  ])
+  const state = await readState(dir, 'demo')
+  assert.equal(state.a, 1)
+  assert.equal(state.b, 2)
+  assert.equal(state.c, 3)
 })

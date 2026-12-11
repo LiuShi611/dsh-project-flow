@@ -4,12 +4,35 @@
 import { readdir, stat, readFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PREVIEW_DIR } from '../aesthetic.mjs'
+import { buttonState } from '../gate.mjs'
 import { parseAssertionBlock, parseIssueBlock } from '../issues/issue.mjs'
 import { readArtifact, readState } from '../persistence/state.mjs'
-import { ARTIFACT, LIST_MAX_DEPTH, LIST_MAX_ENTRIES, LIST_SKIP_DIRS, MEDIA_TYPES, STAGE_LABEL } from '../shared/constants.mjs'
-import { PKG_VERSION, dirExists, nowIso, stateDir, writeFileAtomic } from '../shared/util.mjs'
-import { flowModeOf, flowRootConfigured, flowRootOf, flowRootTargetOf, focusOf, insideFlow, isScratchPath, watchRootOf } from './paths.mjs'
+import {
+  ARTIFACT,
+  LIST_MAX_DEPTH,
+  LIST_MAX_ENTRIES,
+  LIST_SKIP_DIRS,
+  MEDIA_TYPES,
+  STAGE_LABEL,
+} from '../shared/constants.mjs'
+import { PKG_VERSION, dirExists, messageOf, nowIso, stateDir, writeFileAtomic } from '../shared/util.mjs'
+import { createLogger } from '../shared/logger.mjs'
+import { isMissingError } from '../shared/fs.mjs'
+import { normalizeDeliveryMode } from '../config/settings.mjs'
+import { normalizeLocale } from '../shared/i18n/index.mjs'
+import {
+  flowModeOf,
+  flowRootConfigured,
+  flowRootOf,
+  flowRootTargetOf,
+  focusOf,
+  insideFlow,
+  isScratchPath,
+  watchRootOf,
+} from './paths.mjs'
 import { pfState } from '../state/registry.mjs'
+
+const panelLog = createLogger('panel')
 
 export function statusLine(state) {
   if (state === undefined) return '没有这个项目'
@@ -19,6 +42,17 @@ export function statusLine(state) {
   const rework = state.rework === undefined || state.rework === 0 ? '' : `，已返工 ${state.rework} 次`
   const line = `${state.project}：第 ${stage} 段「${label}」 · ${state.status}${rework}`
   const tail = []
+  /**
+   * 验收强度必须写在状态行上（RT-022）。
+   *
+   * `status: 'passed'` 是「流水走到第 4 阶并过完」的段位标记，三态验收记在
+   * `verification` 上。但状态栏原来只显示 status——于是「质检过了但项目测试红了」
+   * 和「真的验过了」在面板上一模一样，用户看不出区别。
+   *
+   * 这是产品可信度问题：状态栏是他唯一一眼能看到结论的地方。
+   */
+  const verificationNote = verificationLineOf(state)
+  if (verificationNote !== '') tail.push(verificationNote)
   if (typeof state.interruptedAt === 'string' && state.interruptedAt !== '') {
     tail.push(`上次中断于 ${state.interruptedAt}，跑 project_resume 续上`)
   }
@@ -28,12 +62,31 @@ export function statusLine(state) {
   return tail.length === 0 ? line : `${line}\n  └ ${tail.join('；')}`
 }
 
+/**
+ * 把 verification 翻成一句人话。三态各一句，`verified` 不写
+ * （验过了就是默认预期，不需要额外解释一行）。
+ *
+ * @returns {string} 不需要提示时返回空串
+ */
+function verificationLineOf(state) {
+  const verification = typeof state?.verification === 'string' ? state.verification : ''
+  if (verification === 'test_failed') return '项目自己的测试没过（test_failed），这个 PASS 只到质检为止'
+  if (verification === 'unverified') {
+    // 无快照是「验不了」的一种具体原因，说清楚比笼统写「未验证」有用。
+    return state?.contractUnverifiable === true
+      ? '没有快照，契约校验不可用（未验证）'
+      : '没有可执行判据，未验证（passed_unverified 不是「验过了」）'
+  }
+  return ''
+}
+
 export async function listProjectLines(cwd) {
   let names = []
   try {
     const entries = await readdir(join(cwd, '.project-flow'), { withFileTypes: true })
     names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name)
-  } catch {
+  } catch (error) {
+    if (!isMissingError(error)) panelLog.warn(`读取项目列表失败：${messageOf(error)}`)
     return []
   }
   const lines = []
@@ -97,7 +150,9 @@ export async function previewImageParts(cwd, project, limit = 8, budgetBytes = 6
 export async function collectPreviewParts(dir, limit = 8, budgetBytes = 6 * 1024 * 1024) {
   let names = []
   try {
-    names = (await readdir(dir)).filter(name => MEDIA_TYPES[name.slice(name.lastIndexOf('.')).toLowerCase()] !== undefined)
+    names = (await readdir(dir)).filter(
+      name => MEDIA_TYPES[name.slice(name.lastIndexOf('.')).toLowerCase()] !== undefined,
+    )
   } catch {
     return { parts: [], note: '没有预览图' }
   }
@@ -162,18 +217,67 @@ export async function writePanelFile(cwd, settings) {
     },
     maxRework: settings.maxRework,
     concurrency: settings.maxConcurrentProjects,
+    // 交付模式也写进去：状态栏的浮层要显示当前是哪一档、还要能一键切换。
+    // 不落这份的话，客户端只能靠猜或者再发一次请求问宿主。
+    deliveryMode: normalizeDeliveryMode(settings.deliveryMode),
+    // 语言也落一份：状态栏要显示当前中/英，浮层的切换键还得知道该显示
+    // 「EN」还是「中文」。
+    locale: normalizeLocale(settings.locale),
     updatedAt: nowIso(),
   }
   try {
     await mkdir(join(root, '.project-flow'), { recursive: true })
     await writeFileAtomic(join(root, '.project-flow', 'panel.json'), `${JSON.stringify(payload, null, 2)}\n`)
-  } catch {
-    // 写不进去只影响状态栏显示，不该拖累正在跑的东西
+  } catch (error) {
+    panelLog.debug(`写 panel.json 失败（不影响运行）：${messageOf(error)}`)
   }
   return payload
 }
 
+/** 断言计数口径：一份 assertions 数组 → 面板要的几个数。 */
+function tallyAssertions(assertions) {
+  const list = Array.isArray(assertions) ? assertions : []
+  const count = status => list.filter(item => item.status === status).length
+  return {
+    total: list.length,
+    pass: count('pass'),
+    fail: count('fail'),
+    unverified: count('unverified'),
+    // denied 是「被白名单拒了」，既不是过也不是没过——但它是第四种状态，
+    // 不数就会让 pass+fail+unverified 加起来对不上 total（RT-021）。
+    denied: count('denied'),
+  }
+}
+
+/** 挂掉的命令单独拎出来。过滤条件要和计数用同一套口径，否则又会对不上。 */
+function failedOf(assertions) {
+  const list = Array.isArray(assertions) ? assertions : []
+  return list
+    .filter(item => item.status === 'fail' || item.status === 'denied' || item.timeout === true)
+    .map(item => ({
+      req: item.req,
+      cmd: typeof item.cmd === 'string' ? item.cmd.slice(0, 160) : '',
+      exit: Number.isInteger(item.exit) ? item.exit : null,
+      status: item.timeout === true ? 'timeout' : item.status,
+    }))
+}
+
 export async function panelReportOf(watch, name) {
+  /**
+   * ★ 断言统计只认**插件自己跑出来的**那份（RT-049②）。
+   *
+   * `QA_Report.md` 住在 `.project-flow/` 里——快照排除目录，台账不记、越界
+   * 检测报不到。往它的 front matter 里塞四条 `status: pass` 的假断言，面板
+   * 就会显示「4 条全过」，而真实退出码可能一条都没跑过。
+   *
+   * 权威来源改成 `state.json` 里那份 `qaAssertions`：它由质检收尾时从
+   * `runRequirementChecks` 的返回直接算出并落盘，实施段够不到（够到了也会
+   * 被下一轮 diff 看出文件被动过）。
+   *
+   * 报告文件仍然读，但只用它的 issues 和正文，不再拿它的 assertions 当数。
+   */
+  const state = await readState(watch, name)
+  const authoritative = state?.qaAssertions
   let text
   try {
     text = await readArtifact(watch, name, ARTIFACT.qa)
@@ -181,11 +285,17 @@ export async function panelReportOf(watch, name) {
     text = undefined
   }
   const empty = { issues: [], assertions: { total: 0, pass: 0, fail: 0, unverified: 0 }, failed: [] }
-  if (typeof text !== 'string' || text.trim() === '') return empty
+  const haveReport = typeof text === 'string' && text.trim() !== ''
+  // state.json 里没有权威记录（老项目、或者还没跑过质检）时才退回读报告。
+  const haveAuthority =
+    authoritative !== null &&
+    typeof authoritative === 'object' &&
+    Number.isInteger(authoritative.total) &&
+    typeof authoritative.source === 'string'
+  if (!haveReport && !haveAuthority) return empty
 
-  const all = parseIssueBlock(text)
-  const assertions = parseAssertionBlock(text)
-  const count = status => assertions.filter(item => item.status === status).length
+  const all = haveReport ? parseIssueBlock(text) : []
+  const fromFile = haveReport ? parseAssertionBlock(text) : []
   return {
     issues: all
       .filter(item => item.status === 'open' || item.status === 'reopened')
@@ -197,22 +307,19 @@ export async function panelReportOf(watch, name) {
         detect: typeof item.detect === 'string' ? item.detect.slice(0, 160) : '',
         status: item.status,
       })),
-    assertions: {
-      total: assertions.length,
-      pass: count('pass'),
-      fail: count('fail'),
-      unverified: count('unverified'),
-    },
-    // 挂掉的命令单独拎出来。面板上要显示「哪一条、退出码多少」——
-    // 只说「失败 1 条」等于让人再去翻文件。
-    failed: assertions
-      .filter(item => item.status === 'fail' || item.status === 'timeout' || item.status === 'denied')
-      .map(item => ({
-        req: item.req,
-        cmd: typeof item.cmd === 'string' ? item.cmd.slice(0, 160) : '',
-        exit: Number.isInteger(item.exit) ? item.exit : null,
-        status: item.status,
-      })),
+    assertions: haveAuthority
+      ? {
+          total: authoritative.total,
+          pass: authoritative.pass ?? 0,
+          fail: authoritative.fail ?? 0,
+          unverified: authoritative.unverified ?? 0,
+          denied: authoritative.denied ?? 0,
+        }
+      : tallyAssertions(fromFile),
+    // 挂掉的命令：权威记录里带了明细就用它，否则退回从报告里读。
+    failed: haveAuthority && Array.isArray(authoritative.failed) ? authoritative.failed.slice(0, 40) : failedOf(fromFile),
+    // 面板要能区分「这份数是命令跑出来的」还是「从报告里读回来的」。
+    source: haveAuthority ? 'state.json（插件跑的退出码）' : 'QA_Report.md（报告里写的）',
   }
 }
 
@@ -229,8 +336,12 @@ export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
   } else {
     try {
       const entries = await readdir(join(watch, '.project-flow'), { withFileTypes: true })
-      names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort()
-    } catch {
+      names = entries
+        .filter(entry => entry.isDirectory())
+        .map(entry => entry.name)
+        .sort()
+    } catch (error) {
+      if (!isMissingError(error)) panelLog.debug(`扫描状态栏项目失败：${messageOf(error)}`)
       names = []
     }
   }
@@ -245,11 +356,27 @@ export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
       stage,
       stageLabel: STAGE_LABEL[stage] ?? '?',
       status: typeof state.status === 'string' ? state.status : '',
+      /**
+       * 验收强度三态（verified / test_failed / unverified / 空）。
+       *
+       * 面板原来只透传 `status`，而 `status: 'passed'` 只表示「流水走完第 4 阶」，
+       * 不表示「验过了」。于是「质检过、项目测试红」和「真的全绿」在面板上
+       * 长得一模一样（RT-022）。前端要能分开画，这个字段就必须在数据里。
+       */
+      verification: typeof state.verification === 'string' ? state.verification : '',
+      // 无快照时契约校验不可用——这条降级原因单独传出去，前端能据此显示
+      // 「验不了」而不是笼统的「未验证」。
+      contractUnverifiable: state.contractUnverifiable === true,
       rework: typeof state.rework === 'number' ? state.rework : 0,
       maxRework: typeof state.maxRework === 'number' ? state.maxRework : settings.maxRework,
       // 未闭环问题数（P0+P1 的 open+reopened 数）：阶段灯旁那个 open: N。
       // 它和 rework 是两件事——一个是「还剩几件事」，一个是「花了几轮」。
-      open: typeof state.openCritical === 'number' ? state.openCritical : (typeof state.openIssues === 'number' ? state.openIssues : 0),
+      open:
+        typeof state.openCritical === 'number'
+          ? state.openCritical
+          : typeof state.openIssues === 'number'
+            ? state.openIssues
+            : 0,
       running: runningEntry !== undefined,
       /**
        * 这个项目是不是「你这个会话」开的。
@@ -258,9 +385,7 @@ export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
        * 于是两个会话的状态栏显示同一个项目——看起来就像状态栏不独立。
        * 有了 mine，每个会话先认自己开的那个。
        */
-      mine: runningEntry !== undefined
-        && sessionId !== undefined
-        && runningEntry.sessionId === sessionId,
+      mine: runningEntry !== undefined && sessionId !== undefined && runningEntry.sessionId === sessionId,
       /**
        * 这个项目是不是「你这个对话」碰过的——跑完之后也算。
        *
@@ -273,14 +398,16 @@ export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
        *   null     未知归属——升级之前跑的老项目没有 ownerSessions，
        *            不能judge成「不是我的」，否则升级当天所有老项目一起消失
        */
-      owned: sessionId !== undefined && Array.isArray(state.ownerSessions)
-        ? state.ownerSessions.includes(sessionId)
-        : null,
+      // biome-ignore format: tests/panel-independence.test.mjs asserts literal substring
+      owned: sessionId !== undefined && Array.isArray(state.ownerSessions) ? state.ownerSessions.includes(sessionId) : null,
       // 已花掉的钱：每阶结束都会落盘，状态栏直接读，不用再算
-      cost: state.cost === undefined ? undefined : {
-        cny: state.cost.spentCny,
-        usd: state.cost.spentUsd,
-      },
+      cost:
+        state.cost === undefined
+          ? undefined
+          : {
+              cny: state.cost.spentCny,
+              usd: state.cost.spentUsd,
+            },
       interruptedAt: state.interruptedAt ?? null,
       updatedAt: state.updatedAt ?? null,
       // 开工时间。面板要显示「这一轮跑了多久」——只有 updatedAt 算不出时长，
@@ -330,14 +457,20 @@ export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
     // 三个条件缺一不可：不在工作流里、确实在看当前目录（正在看别处时
     // 不该劝人在当前位置再建一个）、而且那个目录真的还不存在——
     // 它已经在那儿了还写「会自动建」就是在骗人。
-    willCreate: inside !== true
-      && watch === cwd
-      && settings.autoCreateFlowDir === true
-      && flowModeOf(settings) === 'strict'
-      && !await dirExists(flowRootOf(cwd, settings))
-      ? flowRootOf(cwd, settings)
-      : undefined,
+    willCreate:
+      inside !== true &&
+      watch === cwd &&
+      settings.autoCreateFlowDir === true &&
+      flowModeOf(settings) === 'strict' &&
+      !(await dirExists(flowRootOf(cwd, settings)))
+        ? flowRootOf(cwd, settings)
+        : undefined,
     domain: settings.domain ?? 'auto',
+    // 当前用哪一档交付模式。浮层顶部的三档切换器靠它高亮当前项——
+    // 客户端不许自己再算一遍（它拿到的 settings 可能是旧的或被合并过的）。
+    deliveryMode: normalizeDeliveryMode(settings.deliveryMode),
+    // 当前界面语言。客户端自带一份轻量词典，靠这个值决定用哪一套。
+    locale: normalizeLocale(settings.locale),
     routes: {
       intent: settings.intentModel === '' ? '主对话当前模型' : settings.intentModel,
       plan: route(settings.planProvider === '' ? '默认路由' : settings.planProvider, settings.planModel),
@@ -345,6 +478,7 @@ export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
       check: route(settings.checkProvider === '' ? '默认路由' : settings.checkProvider, settings.checkModel),
     },
     concurrency: { running: pfState.panelStops.size, limit: settings.maxConcurrentProjects },
+    ...(settings?.intentGate === 'enforce' ? { readiness: buttonState(pfState.lastReadiness) } : {}),
     projects,
   }
   pfState.lastPanelReport = {
@@ -367,4 +501,3 @@ export async function panelSnapshot(cwd, settings, onlyProject, sessionId) {
   }
   return snapshot
 }
-

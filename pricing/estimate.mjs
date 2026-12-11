@@ -10,6 +10,10 @@ export function priceOf(settings) {
   return worstPrice(resolvePriceTable(settings.priceTable))
 }
 
+/**
+ * @param {import('../types/domain.d.ts').PluginSettings} settings
+ * @param {{ requirements?: number, models?: string[] }} [options]
+ */
 export function estimateCost(settings, { requirements = 0, models } = {}) {
   const rate = Number.isFinite(settings.cnyRate) && settings.cnyRate > 0 ? settings.cnyRate : 7.2
   // 价目表要把「本机实际能选的模型」都包含进来：用户换任何模型都得有数。
@@ -69,4 +73,3 @@ export function estimateCost(settings, { requirements = 0, models } = {}) {
     note: '按各阶模型的单价分别估，不是拿最贵单价套所有 token。基线不含返工；实际以 state.json 里的 cost 为准。',
   }
 }
-

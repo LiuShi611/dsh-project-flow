@@ -14,9 +14,7 @@ import assert from 'node:assert/strict'
 import { pathToFileURL } from 'node:url'
 import { sibling } from './paths.mjs'
 
-const mod = await import(
-  pathToFileURL(sibling('bin/receipt.mjs')).href + `?t=${Date.now()}`
-)
+const mod = await import(pathToFileURL(sibling('bin/receipt.mjs')).href + `?t=${Date.now()}`)
 const { badgeOf, exitCodeOf, filesLine, nextStepOf, report, verificationLine } = mod
 
 // ── 退出码 ────────────────────────────────────────────────

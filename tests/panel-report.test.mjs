@@ -10,7 +10,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import { readFile, mkdir, writeFile, rm, mkdtemp } from 'node:fs/promises'
+import { mkdir, writeFile, rm, mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { LIVE_DIR, sourceText } from './paths.mjs'
@@ -96,10 +96,8 @@ test('issues 和 assertions 能同时读，互不串味', () => {
 })
 
 test('panelSnapshot 把报告摘要带出去了', () => {
-  assert.ok(source.includes('report: await panelReportOf(watch, name)'),
-    '项目对象里要带 report 字段')
-  assert.ok(source.includes('async function panelReportOf(watch, name)'),
-    '要有那个摘要函数')
+  assert.ok(source.includes('report: await panelReportOf(watch, name)'), '项目对象里要带 report 字段')
+  assert.ok(source.includes('async function panelReportOf(watch, name)'), '要有那个摘要函数')
 })
 
 test('读不到报告返回空结构，不抛', () => {
@@ -114,19 +112,25 @@ test('读不到报告返回空结构，不抛', () => {
 test('只留还开着的问题，closed 的不进面板', () => {
   const at = source.indexOf('async function panelReportOf(watch, name)')
   const window = source.slice(at, at + 1400)
-  assert.ok(
-    window.includes("item.status === 'open' || item.status === 'reopened'"),
-    '面板只该显示 open 和 reopened',
-  )
+  assert.ok(window.includes("item.status === 'open' || item.status === 'reopened'"), '面板只该显示 open 和 reopened')
 })
 
 test('挂掉的命令单独拎出来，带退出码', () => {
-  const at = source.indexOf('async function panelReportOf')
-  // 函数体约 1600 字符，取 2200 留余量——窗口开小了会把 failed 那段切掉，
-  // 之前就是 1400 导致这条假失败。
-  const window = source.slice(at, at + 2200)
+  const at = source.indexOf('function failedOf')
+  assert.ok(at > 0, '要有那个「把挂掉的命令拎出来」的函数')
+  const window = source.slice(at, at + 900)
   assert.ok(window.includes("item.status === 'fail'"), 'fail 要进 failed')
   assert.ok(window.includes('exit: Number.isInteger(item.exit)'), '退出码要带上')
+})
+
+test('★ 断言统计读 state.json 里的权威记录，不采信报告 front matter', () => {
+  // RT-049②：QA_Report.md 在快照排除目录里，实施段能随手改。往 front matter
+  // 塞四条 status: pass 的假断言，面板原来就显示「4 条全过」。
+  const at = source.indexOf('async function panelReportOf')
+  assert.ok(at > 0)
+  const window = source.slice(at, at + 2600)
+  assert.ok(window.includes('qaAssertions'), '要读 state.json 里的 qaAssertions')
+  assert.ok(window.includes('source:'), '要标出这份数是命令跑的还是从报告里读的')
 })
 
 test('★ 带 BOM 的 state.json 也读得出来，项目不会从面板上消失', async () => {
@@ -143,13 +147,26 @@ test('★ 带 BOM 的 state.json 也读得出来，项目不会从面板上消�
     await mkdir(dir, { recursive: true })
     const body = JSON.stringify({ stage: 4, status: 'passed', rework: 1 }, null, 2)
     // 手工拼 BOM：0xEF 0xBB 0xBF
-    await writeFile(join(dir, 'state.json'), Buffer.concat([
-      Buffer.from([0xEF, 0xBB, 0xBF]),
-      Buffer.from(body + '\n', 'utf8'),
-    ]))
-    const settings = { flowGate: 'strict', flowRoot: '', maxRework: 2, maxConcurrentProjects: 2,
-      provider: 'spawn', intentModel: '', planModel: '', buildModel: '', checkModel: '',
-      planProvider: '', buildProvider: '', checkProvider: '', domain: 'auto', autoCreateFlowDir: true }
+    await writeFile(
+      join(dir, 'state.json'),
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(body + '\n', 'utf8')]),
+    )
+    const settings = {
+      flowGate: 'strict',
+      flowRoot: '',
+      maxRework: 2,
+      maxConcurrentProjects: 2,
+      provider: 'spawn',
+      intentModel: '',
+      planModel: '',
+      buildModel: '',
+      checkModel: '',
+      planProvider: '',
+      buildProvider: '',
+      checkProvider: '',
+      domain: 'auto',
+      autoCreateFlowDir: true,
+    }
     const snap = await mod.panelSnapshot(root, settings)
     assert.equal(snap.projects.length, 1, '带 BOM 的项目必须还在')
     assert.equal(snap.projects[0].project, 'bomproj')

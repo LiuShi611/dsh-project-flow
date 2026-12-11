@@ -6,15 +6,20 @@ import { join } from 'node:path'
 import { lockFile, readLock } from './lock.mjs'
 import { readArtifact, readState, writeState } from './state.mjs'
 import { ARTIFACT } from '../shared/constants.mjs'
-import { extractSection, isAlive, nowIso, stateDir, withoutHeading } from '../shared/util.mjs'
+import { extractSection, isAlive, messageOf, nowIso, stateDir, withoutHeading } from '../shared/util.mjs'
+import { createLogger } from '../shared/logger.mjs'
+import { isMissingError } from '../shared/fs.mjs'
 import { pfState } from '../state/registry.mjs'
+
+const recoveryLog = createLogger('recovery')
 
 export async function repairState(cwd, project) {
   const dir = stateDir(cwd, project)
   let files
   try {
     files = await readdir(dir)
-  } catch {
+  } catch (error) {
+    if (!isMissingError(error)) recoveryLog.warn(`扫描项目目录失败：${dir}（${messageOf(error)}）`)
     return undefined
   }
   const logExists = files.includes(ARTIFACT.log)
@@ -42,7 +47,7 @@ export async function repairState(cwd, project) {
     }
   }
   // 返工次数从 Execution_Log.md 的轮次标记数出来
-  const logText = await readArtifact(cwd, project, ARTIFACT.log) ?? ''
+  const logText = (await readArtifact(cwd, project, ARTIFACT.log)) ?? ''
   const rounds = (logText.match(/## 实施 R\d+/gu) ?? []).length
   return writeState(cwd, project, {
     stage,
@@ -60,7 +65,8 @@ export async function sweep(cwd, settings, projectFilter, mutate = true) {
   try {
     const entries = await readdir(join(cwd, '.project-flow'), { withFileTypes: true })
     names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name)
-  } catch {
+  } catch (error) {
+    if (!isMissingError(error)) recoveryLog.warn(`扫描 .project-flow 失败：${messageOf(error)}`)
     return actions
   }
   for (const project of names.sort()) {
@@ -95,13 +101,14 @@ export async function sweep(cwd, settings, projectFilter, mutate = true) {
       actions.push(`${project}：state.json 缺失或损坏`)
       if (mutate) {
         const repaired = await repairState(cwd, project)
-        actions[actions.length - 1] += repaired === undefined
-          ? '，产物不足，无法重建'
-          : `，已按产物重建为第 ${repaired.stage} 段`
+        actions[actions.length - 1] +=
+          repaired === undefined ? '，产物不足，无法重建' : `，已按产物重建为第 ${repaired.stage} 段`
       }
       continue
     }
-    const open = typeof state.status === 'string' && /^(planning|building|checking)$|^(rework-\d+|checking R\d+)$/u.test(state.status)
+    const open =
+      typeof state.status === 'string' &&
+      /^(planning|building|checking)$|^(rework-\d+|checking R\d+)$/u.test(state.status)
     if (open && state.interruptedAt === undefined && !pfState.running.has(project)) {
       actions.push(`${project}：第 ${state.stage ?? '?'} 段的「${state.status}」没有收尾`)
       if (mutate) {
@@ -115,4 +122,3 @@ export async function sweep(cwd, settings, projectFilter, mutate = true) {
   }
   return actions
 }
-

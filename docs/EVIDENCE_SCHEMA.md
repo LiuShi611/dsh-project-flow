@@ -187,7 +187,7 @@ v2 起才有。这一轮在什么环境里跑出来的。
 | `host_version` | string | 例如 `codex-cli 0.173.0-alpha.4.1`。DSH 侧是空串 |
 | `model` | string | 留空表示用宿主自己的配置 |
 | `sandbox` | string | `read-only` / `workspace-write` / `danger-full-access` |
-| `mode` | string | `safe` / `quick` |
+| `mode` | string | `safe` / `quick` / `lite` |
 | `usage` | object \| null | 宿主报的真实用量，见下 |
 
 ### `execution.usage`

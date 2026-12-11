@@ -6,7 +6,14 @@ import { homedir } from 'node:os'
 import { readFileSync } from 'node:fs'
 import { mkdir, readFile } from 'node:fs/promises'
 import { stripBom, writeFileAtomic } from '../shared/util.mjs'
-import { DEFAULT_SNAPSHOT_EXCLUDES, FLOAT_SETTINGS } from '../shared/constants.mjs'
+import { DEFAULT_SNAPSHOT_EXCLUDES, FLOAT_SETTINGS, NON_NEGATIVE_FLOAT_SETTINGS } from '../shared/constants.mjs'
+import { CONFIG_DEFAULTS } from './defaults.mjs'
+import { createLogger } from '../shared/logger.mjs'
+import { isMissingError } from '../shared/fs.mjs'
+import { normalizeLocale } from '../shared/i18n/index.mjs'
+
+const log = createLogger('config')
+const STRICT_TRUE_DEFAULTS = new Set(['checkStrictEval', 'allowUnverified', 'strictVerification'])
 
 const pick = (value, fallback) => (value === undefined || value === '' ? fallback : value)
 
@@ -24,84 +31,41 @@ function splitRoute(value) {
   return { provider: '', model: text }
 }
 
-/** 当前生效的配置。apply 拿到 config 后由 configure() 填一次。 */
-let base = {}
+/** @type {import('../types/domain.d.ts').PluginSettings} */
+let base = { ...CONFIG_DEFAULTS }
 
 /**
  * apply 里调一次，把 patch 的值装进来。
  * 之后 settingsOf() 每次现算覆盖文件，所以改配置对下一个阶段立刻生效。
+ *
+ * @param {Partial<import('../types/domain.d.ts').PluginSettings>} [config]
  */
-export function configure(config) {
-base = {
-provider: pick(config.provider, 'spawn'),
-intentModel: config.intentModel ?? '',
-planModel: config.planModel ?? '',
-buildModel: config.buildModel ?? '',
-checkModel: config.checkModel ?? '',
-planProvider: config.planProvider ?? '',
-buildProvider: config.buildProvider ?? '',
-checkProvider: config.checkProvider ?? '',
-maxRework: config.maxRework ?? 2,
-maxConcurrentProjects: config.maxConcurrentProjects ?? 2,
-maxStageRetries: config.maxStageRetries ?? 2,
-stageRetryDelayMs: config.stageRetryDelayMs ?? 3000,
-stageTimeoutMs: config.stageTimeoutMs ?? 900000,
-staleLockMs: config.staleLockMs ?? 1800000,
-snapshotEnabled: config.snapshotEnabled === undefined ? true : config.snapshotEnabled,
-snapshotExcludes: config.snapshotExcludes ?? '',
-snapshotKeep: Number.isInteger(config.snapshotKeep) ? config.snapshotKeep : 40,
-flowRoot: config.flowRoot ?? '',
-flowGate: config.flowGate ?? 'off',
-// 交付模式：safe 走完整四阶，quick 跳过规划和质检两次子会话。
-// 注意默认值必须和 Config 里的一致，否则 settingsOf() 会把它读成 undefined。
-deliveryMode: normalizeDeliveryMode(config.deliveryMode),
-autoCreateFlowDir: config.autoCreateFlowDir === undefined ? true : config.autoCreateFlowDir,
-// 意图门控强度：off（默认，只由 project_run 自查）/ enforce（注册前置拦截）。
-// 少这一行的时候配置里写什么都没用——settingsOf() 会读成 undefined。
-intentGate: config.intentGate ?? 'off',
-desktopTools: config.desktopTools ?? 'auto',
-aesthetic: config.aesthetic ?? 'auto',
-aestheticImages: config.aestheticImages === undefined ? true : config.aestheticImages,
-aestheticSearch: config.aestheticSearch ?? 'auto',
-aestheticPatterns: config.aestheticPatterns ?? 3,
-aestheticLibrary: config.aestheticLibrary ?? '',
-domain: config.domain ?? 'auto',
-domainsDir: config.domainsDir ?? '',
-// 执行守护器和完成证据包的配置。这几个键少一个，settingsOf() 就会把它读成
-// undefined，配置文件里写什么都不生效——默认值必须和 Config 里的一一对齐。
-watchdogEnabled: config.watchdogEnabled === undefined ? true : config.watchdogEnabled,
-maxRepeatErrors: config.maxRepeatErrors ?? 3,
-silentMsPlan: config.silentMsPlan ?? 1800000,
-silentMsBuild: config.silentMsBuild ?? 3600000,
-silentMsCheck: config.silentMsCheck ?? 3600000,
-// 单个工具（命令）最多跑多久。静默窗口量不到长命令，靠这个单独管。
-busyCapMs: config.busyCapMs ?? 1800000,
-budgetUsd: config.budgetUsd ?? 10,
-priceTable: config.priceTable ?? '',
-testCommand: config.testCommand ?? 'auto',
-testTimeoutMs: config.testTimeoutMs ?? 600000,
-cnyRate: config.cnyRate ?? 7,
-// 断言执行器：白名单、单条超时、输出留尾的长度。
-checkAllowedCommands: config.checkAllowedCommands ?? '',
-checkStrictEval: config.checkStrictEval === true,
-checkTimeoutMs: config.checkTimeoutMs ?? 120000,
-checkStdoutTailChars: config.checkStdoutTailChars ?? 8000,
-// 一条 check 都没有时，允不允许按模型的判断算 PASS。默认 false —— 不许。
-// 默认值必须和 schema 里的一致，否则 settingsOf() 把这键读成 undefined，
-// pipeline 里的 `=== true` 判断就永远落到「不许」，配置文件写什么都无效。
-allowUnverified: config.allowUnverified === true,
-// 严格验收：只认「外部测试真跑过且过」。默认 false，跟 schema 对齐。
-strictVerification: config.strictVerification === true,
-}
+export function configure(config = {}) {
+  const input = config && typeof config === 'object' ? config : {}
+  /** @type {import('../types/domain.d.ts').PluginSettings} */
+  const next = { ...CONFIG_DEFAULTS }
+  for (const key of Object.keys(CONFIG_DEFAULTS)) {
+    if (key === 'provider') {
+      next.provider = pick(input.provider, CONFIG_DEFAULTS.provider)
+    } else if (key === 'deliveryMode') {
+      next.deliveryMode = normalizeDeliveryMode(input.deliveryMode ?? CONFIG_DEFAULTS.deliveryMode)
+    } else if (key === 'locale') {
+      next.locale = normalizeLocale(input.locale ?? CONFIG_DEFAULTS.locale)
+    } else if (key === 'snapshotKeep') {
+      next.snapshotKeep = Number.isInteger(input.snapshotKeep) ? input.snapshotKeep : CONFIG_DEFAULTS.snapshotKeep
+    } else if (STRICT_TRUE_DEFAULTS.has(key)) {
+      next[key] = input[key] === true
+    } else if (input[key] !== undefined) {
+      next[key] = input[key]
+    }
+  }
+  base = next
 }
 
 const overridePaths = () => {
-  const home = process.env.DSH_HOME
-    ?? join(homedir(), '.dsh')
+  const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
   // A per-profile override next to the profile, plus one shared location.
-  const candidates = [
-    join(home, 'project-flow.json'),
-  ]
+  const candidates = [join(home, 'project-flow.json')]
   if (process.env.DSH_PROFILE !== undefined) {
     candidates.unshift(join(home, `project-flow.${process.env.DSH_PROFILE}.json`))
   }
@@ -119,15 +83,17 @@ const readOverride = () => {
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
         Object.assign(merged, parsed)
       }
-    } catch {
-      // A missing or malformed override simply yields no changes.
+    } catch (error) {
+      if (!isMissingError(error)) {
+        log.warn(`读取配置覆盖文件失败，已跳过：${file}（${error?.code ?? error?.message ?? 'unknown'}）`)
+      }
     }
   }
   return merged
 }
 
 /**
- * 交付模式只认 safe 和 quick 两个值。
+ * 交付模式只认 safe / quick / lite。
  *
  * 写错（'fast'、'quickmode'、拼错一个字母）一律退回 safe。方向不能反：
  * 认不出来就当没配，宁可多跑两次子会话，也不能让人以为在完整跑、
@@ -135,24 +101,34 @@ const readOverride = () => {
  *
  * 大写和小写、前后空格都吃掉：用户手改配置时写 'Quick' 很常见，
  * 那不该被当成 safe 悄悄降级。
+ *
+ * 别名只收「轻量」这一个中文写法（`/flow-set 模式 轻量` 是面板和命令行
+ * 都会出现的输入）。别的猜测一律不收：`fast`、`light` 这些看着像「更快」
+ * 的词退回 safe，宁可多花两次子会话，也不让人误以为自己在跑完整流程。
  */
 export function normalizeDeliveryMode(raw) {
   const text = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
-  return text === 'quick' ? 'quick' : 'safe'
+  if (text === 'quick') return 'quick'
+  if (text === 'lite' || text === '轻量') return 'lite'
+  return 'safe'
 }
 
+/** @returns {import('../types/domain.d.ts').PluginSettings} */
 export const settingsOf = () => {
   const override = readOverride()
+  /** @type {import('../types/domain.d.ts').PluginSettings} */
   const merged = { ...base }
   for (const key of Object.keys(base)) {
     const value = override[key]
     if (value === undefined || value === null || value === '') continue
     if (typeof base[key] === 'number') {
-      // 毫秒数、次数、美元预算只收非负整数。汇率是例外：7.2 / 0.85 这种
-      // 小数要能进来，否则只能用整数汇率，折算出来的钱永远是错的。
+      // 毫秒数、次数只收非负整数。cnyRate（正浮点）与 budgetUsd（非负浮点）
+      // 支持小数（如 7.2 / 2.5），否则小数预算会被静默丢回默认值 10。
       const accepted = FLOAT_SETTINGS.has(key)
         ? typeof value === 'number' && Number.isFinite(value) && value > 0
-        : typeof value === 'number' && Number.isInteger(value) && value >= 0
+        : NON_NEGATIVE_FLOAT_SETTINGS.has(key)
+          ? typeof value === 'number' && Number.isFinite(value) && value >= 0
+          : typeof value === 'number' && Number.isInteger(value) && value >= 0
       if (accepted) merged[key] = value
       continue
     }
@@ -189,7 +165,10 @@ export const settingsOf = () => {
 
 export const snapshotExcludesOf = settings => {
   const raw = typeof settings.snapshotExcludes === 'string' ? settings.snapshotExcludes : ''
-  const extra = raw.split(/[\n,]/u).map(line => line.trim()).filter(line => line !== '')
+  const extra = raw
+    .split(/[\n,]/u)
+    .map(line => line.trim())
+    .filter(line => line !== '')
   return extra.length === 0 ? DEFAULT_SNAPSHOT_EXCLUDES : [...DEFAULT_SNAPSHOT_EXCLUDES, ...extra]
 }
 
@@ -199,7 +178,7 @@ export const writeOverride = async (patch, io) => {
   await mkdir(dirname(target), { recursive: true })
   let previous = {}
   try {
-    previous = JSON.parse(await read(target, 'utf8'))
+    previous = JSON.parse(stripBom(await read(target, 'utf8')))
   } catch (error) {
     // 两种「读不到」要分开对待，混在一起就是丢配置。
     //
@@ -231,7 +210,7 @@ export const writeOverride = async (patch, io) => {
   }
   let parsed
   try {
-    parsed = JSON.parse(back)
+    parsed = JSON.parse(stripBom(back))
   } catch {
     throw bad
   }
@@ -240,4 +219,3 @@ export const writeOverride = async (patch, io) => {
 }
 
 export const overrideFile = () => overridePaths()[0]
-

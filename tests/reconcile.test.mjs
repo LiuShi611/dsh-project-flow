@@ -21,7 +21,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const stamp = `?t=${Date.now()}`
-const { reconcileAfterFault, describeReconcile } = await import(pathToFileURL(sibling('runner/reconcile.mjs')).href + stamp)
+const { reconcileAfterFault, describeReconcile } = await import(
+  pathToFileURL(sibling('runner/reconcile.mjs')).href + stamp
+)
 const { renderRequirementChecks } = await import(pathToFileURL(sibling('checks/requirement.mjs')).href + stamp)
 
 const NODE = process.execPath
@@ -182,11 +184,14 @@ test('量不出改动时沿用老行为——宁可放过，不凭猜误杀', as
 })
 
 test('零改动的结论要说出「判据可能太松」这层意思', () => {
-  const text = describeReconcile({
-    ok: false,
-    verdict: 'NO_CHANGE',
-    reason: '1 条 check 全过，但这一轮一个文件都没写（快照 diff 是空的）——判据是拿现有状态过的，证明不了这次做了什么',
-  }, { faultCode: 'FAULT_SILENT_HANG' })
+  const text = describeReconcile(
+    {
+      ok: false,
+      verdict: 'NO_CHANGE',
+      reason: '1 条 check 全过，但这一轮一个文件都没写（快照 diff 是空的）——判据是拿现有状态过的，证明不了这次做了什么',
+    },
+    { faultCode: 'FAULT_SILENT_HANG' },
+  )
   assert.match(text, /不按「完成」放行/u, '不能只说没达标，要说清没有按完成放行')
   assert.match(text, /状态不是变化/u, '要提示判据可能验的是状态而不是变化')
   assert.doesNotMatch(text, /产物没达标/u, '零改动不是「产物没达标」，别套错模板')

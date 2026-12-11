@@ -39,6 +39,92 @@ export const FAULT = {
  */
 const DEFAULT_BUSY_CAP_MS = 1800000
 
+/**
+ * 进程级共享预算池。
+ *
+ * 为什么需要（RT-048③）：守护器是**每个项目一个**（execute-run 里 new Watchdog）。
+ * 于是 `budgetUsd: 1` + `maxConcurrentProjects: 2` 的实际上限是 $2——两个项目
+ * 各拿一份 1 美元的上限，谁都没超，加起来是两倍。用户配的是一个数，实际能花
+ * 的是「那个数 × 并发数」。这不是设计选择，是漏。
+ *
+ * 做法：同一个进程里、同一个限额的 breaker 加入同一个池；判断时**两边都看**
+ * ——自己那份（单项目别超）和池子总量（加起来别超）。池子里的数不另记一份账，
+ * 而是把成员各自的 enforcedUsd 现算加起来：没有重复记账，也不会因为读取次数
+ * 不同而对不上。
+ *
+ * 只在**确实共用一份配置**的场景启用（execute-run 走这里）。单测里直接
+ * `new BudgetBreaker({ limitUsd })` 不传 pool，行为与以前完全一致——那些用例
+ * 测的是「这个 breaker 自己的上限」，不该被别的实例影响。
+ */
+export class SharedBudgetPool {
+  #members = new Set()
+  #limitUsd
+
+  constructor(limitUsd) {
+    this.#limitUsd = limitUsd
+  }
+
+  get limitUsd() {
+    return this.#limitUsd
+  }
+
+  get size() {
+    return this.#members.size
+  }
+
+  join(breaker) {
+    this.#members.add(breaker)
+    return () => {
+      this.#members.delete(breaker)
+    }
+  }
+
+  /** 池子里所有成员加起来花了多少。现算，不另记一份账。 */
+  get spentUsd() {
+    let total = 0
+    for (const member of this.#members) {
+      const value = member.enforcedUsd
+      if (Number.isFinite(value)) total += value
+    }
+    return total
+  }
+
+  /** 池子总量到线了没有。0 = 不限，永远不到线。 */
+  get exceeded() {
+    if (this.#limitUsd === 0) return false
+    return this.spentUsd >= this.#limitUsd
+  }
+
+  /** 池子里还有几个项目在跑。停机说明里要说这个数。 */
+  get projectCount() {
+    return this.#members.size
+  }
+}
+
+/** 进程级池表：限额 → 池。同一个限额的项目共用一份。 */
+const POOLS = new Map()
+
+/**
+ * 取这个进程里「限额为 limitUsd」的那个共享池。
+ *
+ * 按限额分池而不是只做一个全局池：两个项目配了不同的预算时，它们本来就不该
+ * 共用一个上限；而配了同一个数的项目，用户的意思就是「一共这么多」。
+ */
+export function sharedBudgetPool(limitUsd) {
+  const limit = typeof limitUsd === 'number' && Number.isFinite(limitUsd) && limitUsd >= 0 ? limitUsd : 0
+  let pool = POOLS.get(limit)
+  if (pool === undefined) {
+    pool = new SharedBudgetPool(limit)
+    POOLS.set(limit, pool)
+  }
+  return pool
+}
+
+/** 测试用：清空池表。 */
+export function resetSharedBudgetPools() {
+  POOLS.clear()
+}
+
 export class WatchdogFault extends Error {
   constructor(code, detail) {
     super(`[${code}] ${detail}`)
@@ -81,9 +167,18 @@ export const CNY_RATE = 7.2
 
 /** 心跳扫描跳过这些目录：不让守护器自己的日志给自己当心跳。 */
 const SKIP_DIRS = new Set([
-  '.project-flow', '.git', '.hg', '.svn',
-  'node_modules', '.venv', 'venv', '__pycache__',
-  'dist', 'build', 'target', '.next',
+  '.project-flow',
+  '.git',
+  '.hg',
+  '.svn',
+  'node_modules',
+  '.venv',
+  'venv',
+  '__pycache__',
+  'dist',
+  'build',
+  'target',
+  '.next',
 ])
 
 /**
@@ -114,7 +209,10 @@ export function fingerprint(line) {
   // 错误码只认 errno 白名单，大小写都算（ENOENT 和 enoent 是同一个东西）。
   // 不能用「E + 3~10 个大写字母」这种形状匹配：整行转大写之后，EVIDENCE、EXPORT、
   // EXECUTION 这类普通词全满足这个形状，会被当成错误码计数，正常运行攒够三次就误熔断。
-  const code = /\b(ENOENT|EACCES|EPERM|EEXIST|ENOTDIR|EISDIR|ENOSPC|EMFILE|ENFILE|ETIMEDOUT|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EADDRINUSE|EADDRNOTAVAIL|EPIPE|EAGAIN|EINTR|EINVAL|ENOMEM|ENOTEMPTY|ELOOP|ENAMETOOLONG|EROFS|EXDEV|EBUSY|EIO|ENODEV|ENXIO|ESPIPE|EOVERFLOW|ENOTSUP|EOPNOTSUPP|ESRCH|ECHILD)\b/iu.exec(text)
+  const code =
+    /\b(ENOENT|EACCES|EPERM|EEXIST|ENOTDIR|EISDIR|ENOSPC|EMFILE|ENFILE|ETIMEDOUT|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EADDRINUSE|EADDRNOTAVAIL|EPIPE|EAGAIN|EINTR|EINVAL|ENOMEM|ENOTEMPTY|ELOOP|ENAMETOOLONG|EROFS|EXDEV|EBUSY|EIO|ENODEV|ENXIO|ESPIPE|EOVERFLOW|ENOTSUP|EOPNOTSUPP|ESRCH|ECHILD)\b/iu.exec(
+      text,
+    )
   if (code !== null) hits.push(code[1].toLowerCase())
 
   const rules = [
@@ -452,17 +550,57 @@ export class BudgetBreaker {
    * 现在两边都记，判断时取大的那个。宁可早停，也不要在超支之后才发现。
    */
   #actual = { input: 0, output: 0, cached: 0, turns: 0, seen: false }
+  /** 共享池（并发多项目时的进程内总上限）。不传就独立记账。 */
+  #pool
+  #leavePool
 
-  constructor({ limitUsd, priceTable, cnyRate }) {
+  constructor({ limitUsd, priceTable, cnyRate, pool = undefined }) {
+    // 0 = 不限，负数/非数字直接拒。
+    //
+    // 以前这里不加校验，判断用的是 `enforcedUsd >= limitUsd`，于是
+    // `limitUsd: 0` 在第一次 assert() 时就抛「已到上限 $0」——把「不限」
+    // 读成了「一分钱都不许花」。而同一份配置里的 `stageTimeoutMs: 0`
+    // 表示不限（`stageDeadline` 里是 `timeoutMs > 0` 才起计时器）。
+    // 两个字段相反的语义本身就是无声陷阱：用户把预算设成 0 想全放开，
+    // 结果是第一步就炸，报错还写着「已到上限 $0」，看不出是哪层意思。
+    //
+    // 现在统一成 0 = 不限。真要「一分钱都不花」写 0.01 就行，还能看清楚。
+    // 负数、NaN、字符串这类值在启动时就拒——静默当成「不限」比熔断更危险。
+    if (typeof limitUsd !== 'number' || !Number.isFinite(limitUsd) || limitUsd < 0) {
+      throw new TypeError(`预算需要是一个非负的数字（0 表示不限），收到：${String(limitUsd)}`)
+    }
     this.#limitUsd = limitUsd
     // 单测和直接 new 时不给价目表，就退回内置默认，别让花费恒为 0
-    this.#price = priceTable !== undefined && Object.keys(priceTable).length > 0
-      ? priceTable
-      : DEFAULT_PRICE
+    this.#price = priceTable !== undefined && Object.keys(priceTable).length > 0 ? priceTable : DEFAULT_PRICE
     // 用户配置的那部分单独留一份：查不到的模型要靠它走族估算
     this.#overrides = parseOverrideTable(priceTable)
     // 汇率跟着配置走。不传才退回内置默认，绝不在两处各写一个数。
     this.#cnyRate = Number.isFinite(cnyRate) && cnyRate > 0 ? cnyRate : CNY_RATE
+    // 共享池：并发跑多个项目时，总额也得卡住（RT-048③）。
+    //
+    // 不传 pool 就是独立记账——那是一战以来的行为，单测和 /flow-cost 都依赖它。
+    // 只有 execute-run 那条「多项目并发」的路会传进来，见那里的说明。
+    if (pool !== undefined && pool !== null) {
+      this.#pool = pool
+      this.#leavePool = pool.join(this)
+    }
+  }
+
+  /** 这个 breaker 是不是挂在共享池上（几个项目共用一份上限）。 */
+  get sharesBudget() {
+    return this.#pool !== undefined
+  }
+
+  /** 退出共享池。项目跑完要调，否则池子会一直背着已经结束的项目。 */
+  leavePool() {
+    this.#leavePool?.()
+    this.#leavePool = undefined
+    this.#pool = undefined
+  }
+
+  /** 这一轮有没有设上限。0 = 不限。 */
+  get unlimited() {
+    return this.#limitUsd === 0
   }
 
   useModel(model) {
@@ -607,9 +745,11 @@ export class BudgetBreaker {
     if (!this.#actual.seen) return 0
     const price = this.#effective()
     const fresh = Math.max(0, this.#actual.input - this.#actual.cached)
-    return (fresh / 1e6) * price.input
-      + (this.#actual.cached / 1e6) * price.input * 0.5
-      + (this.#actual.output / 1e6) * price.output
+    return (
+      (fresh / 1e6) * price.input +
+      (this.#actual.cached / 1e6) * price.input * 0.5 +
+      (this.#actual.output / 1e6) * price.output
+    )
   }
 
   /**
@@ -636,6 +776,8 @@ export class BudgetBreaker {
   get report() {
     return {
       limit_usd: this.#limitUsd,
+      // 0 是「不限」，不是「上限 0」。分开写，读报告的人一眼能看出来。
+      unlimited: this.unlimited,
       estimated_usd: Number(this.spentUsd.toFixed(6)),
       actual_usd: this.#actual.seen ? Number(this.actualUsd.toFixed(6)) : null,
       enforced_usd: Number(this.enforcedUsd.toFixed(6)),
@@ -643,29 +785,49 @@ export class BudgetBreaker {
       estimated_tokens: { input: this.#input, output: this.#output },
       actual_tokens: this.#actual.seen
         ? {
-          input: this.#actual.input,
-          output: this.#actual.output,
-          cached: this.#actual.cached,
-          turns: this.#actual.turns,
-        }
+            input: this.#actual.input,
+            output: this.#actual.output,
+            cached: this.#actual.cached,
+            turns: this.#actual.turns,
+          }
         : null,
-      exceeded: this.enforcedUsd >= this.#limitUsd,
+      exceeded: this.unlimited ? false : this.enforcedUsd >= this.#limitUsd,
     }
   }
 
   /** 超了就抛。onAttempt 里调用，等于每次 API 调用前查一次。 */
   assert() {
+    // 0 = 不限：直接放行，连「已到上限 $0」这种误导性的错都不该出。
+    if (this.unlimited) return
     const enforced = this.enforcedUsd
     if (enforced >= this.#limitUsd) {
       const spent = `累计约 $${enforced.toFixed(4)}（¥${(enforced * this.#cnyRate).toFixed(2)}），已到上限 $${this.#limitUsd}`
-      const why = this.basis === 'actual'
-        ? `按宿主实报的 ${this.#actual.input + this.#actual.output} token（${this.#actual.turns} 轮）算的`
-        : this.#actual.seen
-          ? `按字符估算的 ${this.#input + this.#output} token 算的（实报那边更便宜）`
-          : `按字符估算的 ${this.#input + this.#output} token 算的——宿主没报真实用量，只能估`
+      const why =
+        this.basis === 'actual'
+          ? `按宿主实报的 ${this.#actual.input + this.#actual.output} token（${this.#actual.turns} 轮）算的`
+          : this.#actual.seen
+            ? `按字符估算的 ${this.#input + this.#output} token 算的（实报那边更便宜）`
+            : `按字符估算的 ${this.#input + this.#output} token 算的——宿主没报真实用量，只能估`
+      throw new WatchdogFault(FAULT.BUDGET, `${spent}。这次是${why}。估算和实报取大的那个，宁可早停。`)
+    }
+    /**
+     * 共享池那一半：并发 N 个项目时，加起来也不能超（RT-048③）。
+     *
+     * 上游那个判断只看**自己**花了多少。两个项目各拿一份 $1 的上限、各自花到
+     * $0.9，谁都不会停——实际已经花掉 $1.8，而用户配的数是一个。
+     *
+     * 这一条必须放在上面那段**之后**：单项目先自己兜住，池子那一条才有意义
+     * （否则一个项目拖着不花，池子永远不到线）。两条都不改对方的账，
+     * 只是各判各的。
+     */
+    const pool = this.#pool
+    if (pool !== undefined && pool.exceeded) {
+      const total = pool.spentUsd
       throw new WatchdogFault(
         FAULT.BUDGET,
-        `${spent}。这次是${why}。估算和实报取大的那个，宁可早停。`,
+        `这次是并发共享预算：同时在跑 ${pool.projectCount} 个项目，合计已花约 ` +
+          `$${total.toFixed(4)}（¥${(total * this.#cnyRate).toFixed(2)}），已达到全局上限 $${pool.limitUsd}。` +
+          '预算是一个进程的总数，不是每个项目各一份；想同时跑更多就把 budgetUsd 调大。',
       )
     }
   }
@@ -698,16 +860,16 @@ export class Watchdog {
       const which = info.label === '' ? '' : `（${info.label}）`
       this.#trip(
         FAULT.STALL,
-        `一个工具${which}已经跑了 ${seconds} 秒还没返回，判定卡住。`
-        + '它在干活、只是太久了，所以静默窗口管不到它；上限是 busyCapMs。'
-        + '接着跑之前先确认那个命令是不是真该跑这么久。',
+        `一个工具${which}已经跑了 ${seconds} 秒还没返回，判定卡住。` +
+          '它在干活、只是太久了，所以静默窗口管不到它；上限是 busyCapMs。' +
+          '接着跑之前先确认那个命令是不是真该跑这么久。',
       )
       return
     }
     this.#trip(FAULT.SILENT, `连续 ${seconds} 秒既没写文件也没有 API 返回，判定静默挂死`)
   }
 
-  constructor({ cwd, logPath, settings, onTrip }) {
+  constructor({ cwd, logPath, settings, onTrip = undefined, sharedBudget = false }) {
     this.#onTrip = onTrip
     this.#cwd = cwd
     this.#busyCapMs = settings.busyCapMs
@@ -716,11 +878,20 @@ export class Watchdog {
       limit: settings.maxRepeatErrors ?? 3,
     })
     this.#liveness = this.#makeProbe(settings.silentMsBuild ?? 900000)
+    const limitUsd = settings.budgetUsd ?? 10
     this.#budget = new BudgetBreaker({
-      limitUsd: settings.budgetUsd ?? 10,
+      limitUsd,
       priceTable: parsePriceTable(settings.priceTable),
       cnyRate: settings.cnyRate,
+      // 并发多项目时共用一份上限（RT-048③）。execute-run 传 true；
+      // 单测和 /flow-cost 那种一次性场景不传，行为跟以前一样。
+      pool: sharedBudget === true ? sharedBudgetPool(limitUsd) : undefined,
     })
+  }
+
+  /** 退出共享预算池。项目收工时调，别让池子一直背着已经结束的项目。 */
+  releaseBudget() {
+    this.#budget.leavePool()
   }
 
   #makeProbe(windowMs) {
@@ -928,10 +1099,7 @@ export class Watchdog {
 
     const hit = await this.#repeat.check()
     if (hit !== undefined) {
-      this.#trip(
-        FAULT.REPEAT,
-        `Execution_Log.md 里同一个错出现 ${hit.count} 次（${hit.key}），判定死循环`,
-      )
+      this.#trip(FAULT.REPEAT, `Execution_Log.md 里同一个错出现 ${hit.count} 次（${hit.key}），判定死循环`)
     }
   }
 
@@ -948,6 +1116,9 @@ export class Watchdog {
       spentUsd: Number(this.spentUsd.toFixed(4)),
       spentCny: this.spentCny,
       cnyRate: this.#budget.cnyRate,
+      // 预算这块的三个数：限额、是不是不限、拿哪个数卡。状态栏和证据包都读它。
+      limitUsd: this.#budget.report.limit_usd,
+      unlimited: this.#budget.unlimited,
       tokens,
       totalTokens: tokens.input + tokens.output,
       breakdown: this.breakdown,
@@ -972,6 +1143,9 @@ export class Watchdog {
 
   dispose() {
     this.#liveness.dispose()
+    // 退出共享池：项目收工了还挂在池子里，会让下一个项目的总额永远带着
+    // 已经花完的钱——那时「并发上限」就变成了「历史累计上限」。
+    this.#budget.leavePool()
   }
 }
 

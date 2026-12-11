@@ -12,7 +12,7 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { mkdtemp, mkdir, writeFile, rm, readFile } from 'node:fs/promises'
-import { existsSync, writeFileSync, appendFileSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { LIVE_DIR } from './paths.mjs'
 
@@ -58,8 +58,26 @@ test('同一文件两种斜杠归一后是同一个 key', () => {
 
 test('台账逐行 JSON 追加写，不覆盖', async () => {
   await withTempProject(async ({ cwd, project }) => {
-    appendLedgerEntry(cwd, project, { index: 1, batchId: 'R1', stage: 3, path: 'src/a.ts', beforeSha: 'aaa', afterSha: 'bbb', status: 'applied', ts: '2026-01-01T00:00:00Z' })
-    appendLedgerEntry(cwd, project, { index: 2, batchId: 'R1', stage: 3, path: 'src/b.ts', beforeSha: null, afterSha: 'ccc', status: 'applied', ts: '2026-01-01T00:00:01Z' })
+    appendLedgerEntry(cwd, project, {
+      index: 1,
+      batchId: 'R1',
+      stage: 3,
+      path: 'src/a.ts',
+      beforeSha: 'aaa',
+      afterSha: 'bbb',
+      status: 'applied',
+      ts: '2026-01-01T00:00:00Z',
+    })
+    appendLedgerEntry(cwd, project, {
+      index: 2,
+      batchId: 'R1',
+      stage: 3,
+      path: 'src/b.ts',
+      beforeSha: null,
+      afterSha: 'ccc',
+      status: 'applied',
+      ts: '2026-01-01T00:00:01Z',
+    })
     const entries = readLedger(cwd, project)
     assert.equal(entries.length, 2)
     assert.equal(entries[0].path, 'src/a.ts')
@@ -95,7 +113,11 @@ test('台账回滚遇到坏 JSON 时拒绝执行，一个文件都不动', async
     // 台账里放一行好的 + 一行坏的
     const path = join(cwd, '.project-flow', project, 'ledger', 'patch-ledger.jsonl')
     await mkdir(join(cwd, '.project-flow', project, 'ledger'), { recursive: true })
-    writeFileSync(path, '{"index":1,"batchId":"R1","stage":3,"path":"src/a.ts","beforeSha":null,"afterSha":"abc","status":"applied"}\n{broken}\n', 'utf8')
+    writeFileSync(
+      path,
+      '{"index":1,"batchId":"R1","stage":3,"path":"src/a.ts","beforeSha":null,"afterSha":"abc","status":"applied"}\n{broken}\n',
+      'utf8',
+    )
     // 回滚必须拒绝
     await assert.rejects(() => rollbackByLedger(cwd, project), /坏 JSON/u)
     // 文件还在
@@ -151,8 +173,7 @@ test('回滚：修改已有文件，内容真的回到修改前', async () => {
 
     const result = await rollbackByLedger(cwd, project, { dryRun: false })
     assert.equal(result.ok, true, `回滚应成功：${JSON.stringify(result.failed)}`)
-    assert.equal(await readFile(join(dir, 'src/a.ts'), 'utf8'), 'v1 原文\n',
-      '文件内容必须真的回到实施前')
+    assert.equal(await readFile(join(dir, 'src/a.ts'), 'utf8'), 'v1 原文\n', '文件内容必须真的回到实施前')
   })
 })
 
@@ -162,9 +183,14 @@ test('回滚：新增文件，回滚后它被删掉', async () => {
     await writeFile(join(dir, 'src/keep.ts'), '原有文件\n', 'utf8')
     const before = snap('实施前')
 
-    // 实施段新建一个文件
+    // 实施段新建一个文件。
+    //
+    // `existedBefore: false` 必须显式给：回滚靠它决定「该不该删」。以前这里
+    // 不给也能删，因为旧实现拿「快照里查不到」去推「写入前不存在」——那条推断
+    // 在快照排除目录（dist/、build/）上会把用户的成果一起删掉（RT-033②）。
+    // 现在不确定就 blocked，宁可回滚不成，不许猜着删。
     await writeFile(join(dir, 'src/new.ts'), '新建的\n', 'utf8')
-    const entry = await recordFileWrite(cwd, project, 'src/new.ts', 'R1', 3, 1, before)
+    const entry = await recordFileWrite(cwd, project, 'src/new.ts', 'R1', 3, 1, before, { existedBefore: false })
     commitLedgerEntry(cwd, project, entry, 'sha-after')
 
     const result = await rollbackByLedger(cwd, project, { dryRun: false })
@@ -190,8 +216,11 @@ test('回滚：用户在实施后又手改过，仍然回到实施前而不是�
     const result = await rollbackByLedger(cwd, project, { dryRun: false })
     assert.equal(result.ok, true, `回滚应成功：${JSON.stringify(result.failed)}`)
     // 语义是「回到这批写入之前」，所以是 v1，不是 v3 也不是 v2
-    assert.equal(await readFile(join(dir, 'src/a.ts'), 'utf8'), 'v1 原文\n',
-      '回滚的语义是回到这批写入之前，用户手改的那版会被 pre-rollback 快照保住')
+    assert.equal(
+      await readFile(join(dir, 'src/a.ts'), 'utf8'),
+      'v1 原文\n',
+      '回滚的语义是回到这批写入之前，用户手改的那版会被 pre-rollback 快照保住',
+    )
   })
 })
 
@@ -223,12 +252,21 @@ test('回滚：老条目没记快照时明确报还原不了，不假装成功',
     await writeFile(join(dir, 'src/a.ts'), '改过的内容\n', 'utf8')
     // 模拟老版本写的条目：只有 beforeSha，没有 beforeCommit
     appendLedgerEntry(cwd, project, {
-      index: 1, batchId: 'R1', stage: 3, path: 'src/a.ts',
-      beforeSha: 'deadbeef', afterSha: 'deadbeef', status: 'applied', ts: '2026-01-01',
+      index: 1,
+      batchId: 'R1',
+      stage: 3,
+      path: 'src/a.ts',
+      beforeSha: 'deadbeef',
+      afterSha: 'deadbeef',
+      status: 'applied',
+      ts: '2026-01-01',
     })
     const result = await rollbackByLedger(cwd, project, { dryRun: false })
     assert.equal(result.ok, false, '还原不了就必须报失败')
-    assert.ok(result.failed.some(line => /没有内容来源/u.test(line)), JSON.stringify(result.failed))
+    assert.ok(
+      result.failed.some(line => /没有内容来源/u.test(line)),
+      JSON.stringify(result.failed),
+    )
     assert.equal(await readFile(join(dir, 'src/a.ts'), 'utf8'), '改过的内容\n', '没来源就不动文件')
   })
 })
@@ -237,8 +275,26 @@ test('回滚：老条目没记快照时明确报还原不了，不假装成功',
 
 test('越界检测：台账里的文件算 in，不在的算 outOfBounds', async () => {
   await withTempProject(async ({ cwd, project }) => {
-    appendLedgerEntry(cwd, project, { index: 1, batchId: 'R1', stage: 3, path: 'src/a.ts', beforeSha: null, afterSha: 'abc', status: 'applied', ts: '2026-01-01' })
-    appendLedgerEntry(cwd, project, { index: 2, batchId: 'R1', stage: 3, path: 'src/b.ts', beforeSha: null, afterSha: 'def', status: 'applied', ts: '2026-01-01' })
+    appendLedgerEntry(cwd, project, {
+      index: 1,
+      batchId: 'R1',
+      stage: 3,
+      path: 'src/a.ts',
+      beforeSha: null,
+      afterSha: 'abc',
+      status: 'applied',
+      ts: '2026-01-01',
+    })
+    appendLedgerEntry(cwd, project, {
+      index: 2,
+      batchId: 'R1',
+      stage: 3,
+      path: 'src/b.ts',
+      beforeSha: null,
+      afterSha: 'def',
+      status: 'applied',
+      ts: '2026-01-01',
+    })
     const coverage = checkLedgerCoverage(cwd, project, ['src/a.ts', 'src/c.ts', 'src\\b.ts'])
     assert.equal(coverage.total, 3)
     assert.equal(coverage.inLedger, 2)
@@ -248,7 +304,16 @@ test('越界检测：台账里的文件算 in，不在的算 outOfBounds', async
 
 test('越界检测：反斜杠路径归一后能对上台账里的正斜杠', async () => {
   await withTempProject(async ({ cwd, project }) => {
-    appendLedgerEntry(cwd, project, { index: 1, batchId: 'R1', stage: 3, path: 'src/sub/a.ts', beforeSha: null, afterSha: 'abc', status: 'applied', ts: '2026-01-01' })
+    appendLedgerEntry(cwd, project, {
+      index: 1,
+      batchId: 'R1',
+      stage: 3,
+      path: 'src/sub/a.ts',
+      beforeSha: null,
+      afterSha: 'abc',
+      status: 'applied',
+      ts: '2026-01-01',
+    })
     const coverage = checkLedgerCoverage(cwd, project, ['src\\sub\\a.ts'])
     assert.equal(coverage.outOfBounds.length, 0)
   })
@@ -276,5 +341,55 @@ test('recordFileWrite 拿到 beforeSha，commitLedgerEntry 补 afterSha 并追�
     assert.equal(entries.length, 1)
     assert.equal(entries[0].path, 'src/a.ts')
     assert.equal(entries[0].status, 'applied')
+  })
+})
+
+test('回滚跳过已 reverted 的 batch，且拒绝越界路径并清理空父目录', async () => {
+  await withSnapshotProject(async ({ cwd, project, dir, snap }) => {
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await writeFile(join(dir, 'src/a.ts'), 'v1\n', 'utf8')
+    const s1 = snap('R1 前')
+
+    await writeFile(join(dir, 'src/a.ts'), 'v2\n', 'utf8')
+    const e1 = await recordFileWrite(cwd, project, 'src/a.ts', 'R1', 3, 1, s1)
+    commitLedgerEntry(cwd, project, e1, 'sha-r1')
+
+    const s2 = snap('R2 前')
+    await mkdir(join(dir, 'nested/deep'), { recursive: true })
+    await writeFile(join(dir, 'nested/deep/new.ts'), 'new\n', 'utf8')
+    // 同上：新建出来的文件必须显式标 existedBefore: false 才允许按删除回滚。
+    const e2 = await recordFileWrite(cwd, project, 'nested/deep/new.ts', 'R2', 3, 2, s2, { existedBefore: false })
+    commitLedgerEntry(cwd, project, e2, 'sha-r2')
+
+    const first = await rollbackByLedger(cwd, project, { dryRun: false })
+    assert.equal(first.ok, true)
+    assert.equal(first.batchId, 'R2')
+    assert.equal(existsSync(join(dir, 'nested/deep/new.ts')), false)
+    assert.equal(existsSync(join(dir, 'nested')), false, '新增文件删掉后空父目录要清掉')
+
+    const second = await rollbackByLedger(cwd, project, { dryRun: false })
+    assert.equal(second.ok, true)
+    assert.equal(second.batchId, 'R1', '第二次回滚必须跳过已回滚的 R2，回到 R1')
+    assert.equal(await readFile(join(dir, 'src/a.ts'), 'utf8'), 'v1\n')
+
+    const third = await rollbackByLedger(cwd, project, { dryRun: false })
+    assert.equal(third.ok, false)
+    assert.match(third.reason, /已全部回滚/u)
+
+    // 越界路径必须被拦截
+    appendLedgerEntry(cwd, project, {
+      index: 99,
+      batchId: 'R3',
+      stage: 3,
+      path: '../escape.txt',
+      beforeSha: null,
+      afterSha: 'abc',
+      beforeCommit: s1,
+      status: 'applied',
+      ts: '2026-01-01',
+    })
+    const escaped = await rollbackByLedger(cwd, project, { dryRun: false })
+    assert.equal(escaped.ok, false)
+    assert.ok(escaped.failed.some(line => /越出工作区/u.test(line)))
   })
 })

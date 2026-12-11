@@ -1,0 +1,42 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "strict": false,
+    "noImplicitThis": false,
+    "noFallthroughCasesInSwitch": true
+  },
+  "include": [
+    "*.js",
+    "*.mjs",
+    "shared/**/*.mjs",
+    "state/**/*.mjs",
+    "config/**/*.mjs",
+    "persistence/**/*.mjs",
+    "snapshot/**/*.mjs",
+    "rollback/**/*.mjs",
+    "checks/**/*.mjs",
+    "issues/**/*.mjs",
+    "runner/**/*.mjs",
+    "prompts/**/*.mjs",
+    "workspace/**/*.mjs",
+    "pricing/**/*.mjs",
+    "http/**/*.mjs",
+    "commands/**/*.mjs",
+    "ui/**/*.mjs",
+    "host/**/*.mjs",
+    "bin/**/*.mjs",
+    "bench/**/*.mjs",
+    "scripts/**/*.mjs",
+    "types/**/*.d.ts"
+  ],
+  "exclude": ["node_modules", "test-inactive-ctx.mjs", "bench/e2e/tasks/**/setup/**", "soak-reports"]
+}

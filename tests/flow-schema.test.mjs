@@ -17,7 +17,7 @@ const mod = await import(pathToFileURL(join(LIVE_DIR, 'flow.schema.mjs')).href +
 const { parseFlowYaml, validateFlow, loadFlow, describeFlowProblems, BUILTIN_FLOW } = mod
 
 const SAMPLE = `process: { name: four-stage, version: 1 }
-limits: { max_rework: 2, max_total_tokens: 400000 }
+limits: { max_rework: 2 }
 phases:
   - id: requirement
     reads: []
@@ -40,7 +40,10 @@ test('示例配置能解析出来，四个环节顺序对', () => {
   const r = loadFlow(SAMPLE)
   assert.equal(r.ok, true, describeFlowProblems(r))
   assert.equal(r.phases.length, 4)
-  assert.deepEqual(r.phases.map(p => p.id), ['requirement', 'plan', 'build', 'qa'])
+  assert.deepEqual(
+    r.phases.map(p => p.id),
+    ['requirement', 'plan', 'build', 'qa'],
+  )
   assert.deepEqual(r.phases[1].reads, ['Requirement.md'])
   assert.deepEqual(r.phases[2].writes, ['Execution_Log.md', 'src/**'])
   assert.equal(r.phases[3].gate.on_fail, 'build')
@@ -109,7 +112,10 @@ phases:
     gate: { kind: verdict, on_fail: build2 }
 `)
   assert.equal(r.ok, false)
-  assert.ok(r.errors.some(e => e.message.includes('build2')), '报错里要点出被指的那个名字')
+  assert.ok(
+    r.errors.some(e => e.message.includes('build2')),
+    '报错里要点出被指的那个名字',
+  )
 })
 
 test('on_fail 指向后面的环节也算错——那会来回跳成死循环', () => {
@@ -133,7 +139,10 @@ phases:
   // 配置看着生效了，实际整段被忽略。现在直接拒跑并带行号。
   assert.equal(r.ok, false)
   assert.ok(r.errors.some(e => e.message.includes('foo')))
-  assert.ok(r.errors.some(e => e.line > 0), '报错要带行号')
+  assert.ok(
+    r.errors.some(e => e.line > 0),
+    '报错要带行号',
+  )
 })
 
 test('不认识的 gate.kind 是错误，不是提醒', () => {
@@ -177,7 +186,10 @@ phases:
 
 test('内置四阶是四段，和 0.8.x 的结构对得上', () => {
   assert.equal(BUILTIN_FLOW.process.name, 'four-stage')
-  assert.deepEqual(BUILTIN_FLOW.phases.map(p => p.id), ['requirement', 'plan', 'build', 'qa'])
+  assert.deepEqual(
+    BUILTIN_FLOW.phases.map(p => p.id),
+    ['requirement', 'plan', 'build', 'qa'],
+  )
   assert.deepEqual(BUILTIN_FLOW.phases[0].reads, [])
   assert.equal(BUILTIN_FLOW.phases[3].gate.on_fail, 'build')
 })
@@ -210,4 +222,42 @@ e: "带空格的值"
   assert.equal(value.c, true)
   assert.equal(value.d, null)
   assert.equal(value.e, '带空格的值')
+})
+test('limits.max_total_tokens 还没实现，写了就报错而不是收下再忽略', () => {
+  const body = SAMPLE.replace('limits: { max_rework: 2 }', 'limits: { max_rework: 2, max_total_tokens: 400000 }')
+  const r = loadFlow(body)
+  assert.equal(r.ok, false, '没实现的字段不该悄悄放行')
+  assert.ok(
+    r.errors.some(item => /max_total_tokens/u.test(item.message)),
+    JSON.stringify(r.errors),
+  )
+})
+
+test('CONFIG_DEFAULTS 与 Config schema、configure 默认值逐项对齐', async () => {
+  const { CONFIG_DEFAULTS } = await import(pathToFileURL(join(LIVE_DIR, 'config', 'defaults.mjs')).href)
+  const { Config } = await import(pathToFileURL(join(LIVE_DIR, 'config', 'schema.mjs')).href)
+  const { configure, settingsOf } = await import(pathToFileURL(join(LIVE_DIR, 'config', 'settings.mjs')).href)
+
+  const schemaDefaults = Config({})
+  assert.deepEqual(Object.keys(schemaDefaults).sort(), Object.keys(CONFIG_DEFAULTS).sort())
+  for (const key of Object.keys(CONFIG_DEFAULTS)) {
+    assert.equal(schemaDefaults[key], CONFIG_DEFAULTS[key], `schema 默认值与 CONFIG_DEFAULTS 不一致：${key}`)
+  }
+
+  const prevHome = process.env.DSH_HOME
+  const { mkdtemp, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const isolated = await mkdtemp(join(tmpdir(), 'pf-defaults-'))
+  process.env.DSH_HOME = isolated
+  try {
+    configure({})
+    const runtime = settingsOf()
+    for (const key of Object.keys(CONFIG_DEFAULTS)) {
+      assert.equal(runtime[key], CONFIG_DEFAULTS[key], `configure({}) 与 CONFIG_DEFAULTS 不一致：${key}`)
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    await rm(isolated, { recursive: true, force: true })
+  }
 })

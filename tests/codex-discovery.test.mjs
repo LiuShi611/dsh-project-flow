@@ -114,7 +114,9 @@ test('PATH 上的 codex 优先于 AppData 里那份', async () => {
   await scratch(async root => {
     const onPath = await touch(join(root, 'npm-bin', BIN_NAME), 7200)
     await touch(join(desktopBase(root), '9.9.9', BIN_NAME), 0)
-    const env = envOf(root, { PATH: [join(root, 'somewhere'), join(root, 'npm-bin')].join(process.platform === 'win32' ? ';' : ':') })
+    const env = envOf(root, {
+      PATH: [join(root, 'somewhere'), join(root, 'npm-bin')].join(process.platform === 'win32' ? ';' : ':'),
+    })
     assert.equal(findCodexBinary(env), onPath)
   })
 })

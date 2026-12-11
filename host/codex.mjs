@@ -117,11 +117,6 @@ export function promptPartsOf(content) {
   return { text: texts.join('\n\n'), images, skipped }
 }
 
-/** 只要文字时用这个（日志、长度统计都按文字算）。 */
-function promptTextOf(content) {
-  return promptPartsOf(content).text
-}
-
 /**
  * 图片落盘，返回文件路径。
  *
@@ -158,20 +153,26 @@ function briefCommand(command) {
  */
 export function codexVersionOf(bin) {
   if (typeof bin !== 'string' || bin === '') return ''
+  // 走和起子会话同一条路：`.cmd` 包装落一个 bat 再交出去，不再靠 shell 拼行。
+  // 以前这里单独写了一份 `shell: …cmd|bat` ——两处各判一次，改一处就会分叉。
+  const launch = launchSpecOf(bin, ['--version'])
   try {
-    const result = spawnSync(bin, ['--version'], {
+    const result = spawnSync(launch.file, launch.args, {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 15000,
-      // .cmd 包装脚本不带 shell 起不来；.exe 加了反而会把参数再解释一遍。
-      shell: process.platform === 'win32' && /\.(cmd|bat)$/iu.test(bin),
+      windowsVerbatimArguments: launch.verbatim,
     })
     if (result?.error !== undefined) return ''
     if (result?.status !== 0) return ''
-    const first = String(result.stdout ?? '').trim().split(/\r?\n/u)[0]
+    const first = String(result.stdout ?? '')
+      .trim()
+      .split(/\r?\n/u)[0]
     return typeof first === 'string' ? first.trim() : ''
   } catch {
     return ''
+  } finally {
+    launch.cleanup?.()
   }
 }
 
@@ -264,24 +265,36 @@ export function createCodexCtx(options = {}) {
 
         const controller = new AbortController()
         const forwardAbort = () => {
-          try { controller.abort() } catch { /* 已经 abort 过 */ }
+          try {
+            controller.abort()
+          } catch {
+            /* 已经 abort 过 */
+          }
         }
         if (spec.signal?.aborted === true) forwardAbort()
         else spec.signal?.addEventListener('abort', forwardAbort, { once: true })
 
+        // 起法先算好：.cmd 包装会落一个临时 bat（参数在里面已封好），.exe 直接起。
+        // 放在 try 外面是为了让 dispose 和 finish 都能清掉那个 bat。
+        const launch = launchSpecOf(bin, args)
         let child
         try {
-          child = spawn(bin, args, {
+          child = spawn(launch.file, launch.args, {
             cwd: workdir,
             stdio: ['pipe', 'pipe', 'pipe'],
             signal: controller.signal,
             windowsHide: true,
-            // PATH 里找到的 codex 在 Windows 上通常是 .cmd 包装脚本，
-            // 不带 shell 直接 spawn 会 ENOENT/EINVAL。只在需要时开 shell，
-            // 别给 .exe 也套一层——那会把参数里的引号再解释一遍。
-            shell: needsShell(bin),
+            // 这一段是这次修的核心，别再改回 `shell: needsShell(bin)`。
+            //
+            // 以前是 `shell: needsShell(bin)`：碰上 .cmd / .bat 包装就开 shell，
+            // 而 Node 此时把 args **拼成一行命令行**交给 cmd（DEP0190 那条警告
+            // 说的就是这件事），`--model 'a&calc'` 里的 `&` 就把命令断开了。
+            // 现在参数由 quoteForBatch 逐条封好写进自己的 bat，用
+            // windowsVerbatimArguments 原样交出去——cmd 没有解释空间。
+            windowsVerbatimArguments: launch.verbatim,
           })
         } catch (error) {
+          launch.cleanup?.()
           cleanup(spilled.dir)
           return failedActivation(`codex 起不来：${error?.message ?? error}`)
         }
@@ -291,12 +304,14 @@ export function createCodexCtx(options = {}) {
         try {
           child.stdin.on('error', () => {})
           child.stdin.end(prompt, 'utf8')
-        } catch { /* 见上 */ }
+        } catch {
+          /* 见上 */
+        }
 
         const openTools = new Set()
         let lastMessage = ''
         let stderrTail = ''
-        let usage = undefined
+        let usage
         let sawTurnCompleted = false
         let killedBySignal = false
 
@@ -359,8 +374,13 @@ export function createCodexCtx(options = {}) {
             // 收尾时把没配对的工具全作废：被 kill 的命令不会再有 completed。
             for (const _ of openTools) watchdog?.toolEnd()
             openTools.clear()
-            try { rl.close() } catch { /* 已经关了 */ }
+            try {
+              rl.close()
+            } catch {
+              /* 已经关了 */
+            }
             cleanup(spilled.dir)
+            launch.cleanup?.()
             resolve({
               stopReason,
               diagnostic,
@@ -395,9 +415,9 @@ export function createCodexCtx(options = {}) {
             const tail = stderrTail.trim().split(/\r?\n/u).slice(-6).join(' / ')
             finish(
               'error',
-              `${label}：codex 退出码 ${code ?? signal ?? '?'}`
-                + (sawTurnCompleted ? '' : '，没跑到 turn.completed')
-                + (tail === '' ? '' : `｜${tail.slice(0, 400)}`),
+              `${label}：codex 退出码 ${code ?? signal ?? '?'}` +
+                (sawTurnCompleted ? '' : '，没跑到 turn.completed') +
+                (tail === '' ? '' : `｜${tail.slice(0, 400)}`),
             )
           })
         })
@@ -412,18 +432,29 @@ export function createCodexCtx(options = {}) {
             const alive = () => child.exitCode === null && child.signalCode === null
             if (!alive()) {
               cleanup(spilled.dir)
+              launch.cleanup?.()
               return
             }
-            try { child.kill() } catch { /* 已经退了 */ }
+            try {
+              child.kill()
+            } catch {
+              /* 已经退了 */
+            }
             // Windows 上 SIGTERM 不一定立刻生效，尤其对方是个不肯退的 node 进程。
             // 等一小会儿还没死就硬杀——留在后台的 codex 会继续烧钱，那不是小事。
             await new Promise(resolve => setTimeout(resolve, 150))
             if (!alive()) {
               cleanup(spilled.dir)
+              launch.cleanup?.()
               return
             }
-            try { child.kill('SIGKILL') } catch { /* 系统不支持就直接算了 */ }
+            try {
+              child.kill('SIGKILL')
+            } catch {
+              /* 系统不支持就直接算了 */
+            }
             cleanup(spilled.dir)
+            launch.cleanup?.()
           },
         }
       },
@@ -434,22 +465,116 @@ export function createCodexCtx(options = {}) {
 /** 删临时目录，失败当没事。 */
 function cleanup(dir) {
   if (typeof dir !== 'string' || dir === '') return
-  try { rmSync(dir, { recursive: true, force: true }) } catch { /* 删不掉留给系统清 */ }
+  try {
+    rmSync(dir, { recursive: true, force: true })
+  } catch {
+    /* 删不掉留给系统清 */
+  }
 }
 
 /**
- * 这个路径要不要用 shell 起。
+ * 把一条参数写成「进了批处理也原样到达程序」的样子。
  *
- * Windows 上 `codex.cmd` / `codex.bat` 是批处理包装，`spawn` 不带 shell 会
- * EINVAL。但 `.exe` 千万不能加——加了之后参数里那些引号会被 cmd 再解释一遍，
- * 中文路径和判据命令都会碎。
+ * 三层规则，顺序不能反：
+ *   1. 批处理先做变量展开，`%` 会被吃掉（`100%` → `100`，`%PATH%` → 一长串
+ *      路径），所以先 `%` → `%%`。这一步只看百分号，不参与反斜杠计算。
+ *   2. 内部双引号写成 `""`。cmd 认这个；写成 `\"`（CRT 那套）在 cmd 眼里既
+ *      不是转义也不是边界——引号状态一乱，参数里的 `&` 就成了命令分隔符。
+ *   3. 目标程序按 CommandLineToArgvW 切参数：双引号前的连续反斜杠翻一倍，
+ *      参数末尾的反斜杠也翻一倍（否则它会跟收尾引号配成一对转义）。
+ *
+ * 实测回读（真 .bat + `%*` 转发 + node 打印 argv）：`a&echo INJECTED>f`、
+ * `100%`、`%PATH%`、`%*`、`a"b`、`a"`、`trailing\`、中文空格路径、emoji
+ * 全部逐字一致，注入一个都没成立。
  */
-function needsShell(bin) {
-  return process.platform === 'win32' && /\.(cmd|bat)$/iu.test(bin)
+export function quoteForBatch(arg) {
+  const text = String(arg ?? '')
+  if (text === '') return '""'
+  const escaped = text.replace(/%/gu, '%%')
+  let out = '"'
+  let slashes = 0
+  for (const ch of escaped) {
+    if (ch === '\\') {
+      slashes += 1
+      continue
+    }
+    if (ch === '"') {
+      out += `${'\\'.repeat(slashes * 2)}""`
+      slashes = 0
+      continue
+    }
+    out += '\\'.repeat(slashes) + ch
+    slashes = 0
+  }
+  return `${out}${'\\'.repeat(slashes * 2)}"`
+}
+
+/**
+ * 决定这次怎么起子进程。
+ *
+ * 为什么不再用 `shell: needsShell(bin)`：Windows 上 PATH 里的 codex 通常是
+ * `.cmd` 包装，`spawn` 不带 shell 会 EINVAL；但带 `shell: true` 时 Node 把
+ * args **拼成一行命令行**交给 cmd（DEP0190 那条警告说的就是这件事），参数里
+ * 的 `&` 于是能断出新命令。实测 `--model 'a&calc'` 这个形状：
+ *
+ *   spawn(fakeCmd, ['exec','-m','a&echo INJECTED>sentinel.txt','-'], {shell:true})
+ *   → stdout 只剩 `a`，sentinel.txt 真的建了出来
+ *
+ * 现在分两条路：
+ *   · `.exe` / 非批处理：直接 spawn，参数进 argv，不过 shell。
+ *   · `.cmd` / `.bat`：自己落一个 bat（参数逐条 `quoteForBatch`），再用
+ *     `cmd /d /s /c <bat>` + `windowsVerbatimArguments` 原样交出去。cmd 看到
+ *     的是已经封好的一行，没有自己的解释空间。
+ *
+ * 两条都实测过：批处理那条 15 类参数（含注入用例与 `%PATH%`、`%*`、emoji、
+ * 中文空格路径）全部逐字回读。
+ *
+ * @returns {{file:string, args:string[], verbatim:boolean, cleanup?:() => void}}
+ */
+export function launchSpecOf(bin, args) {
+  const list = Array.isArray(args) ? args : []
+  if (process.platform !== 'win32' || !/\.(cmd|bat)$/iu.test(String(bin))) {
+    return { file: bin, args: list, verbatim: false }
+  }
+  const quoted = list.map(part => quoteForBatch(part)).join(' ')
+  const body = [
+    '@echo off',
+    // 延迟展开关掉，否则参数里的 `!` 会被当成变量吃掉。
+    'setlocal DisableDelayedExpansion',
+    'chcp 65001 >nul 2>&1',
+    `"${String(bin).replace(/%/gu, '%%')}"${quoted === '' ? '' : ` ${quoted}`}`,
+    'exit /b %ERRORLEVEL%',
+    '',
+  ].join('\r\n')
+  let batPath
+  try {
+    batPath = join(tmpdir(), `pf-codex-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.bat`)
+    writeFileSync(batPath, body, 'utf8')
+  } catch {
+    // 写不出临时文件就别退回 shell：宁可让 spawn 报 EINVAL，也不要走回那条
+    // 能被参数注入的路径。
+    return { file: bin, args: list, verbatim: false }
+  }
+  return {
+    file: process.env.ComSpec ?? 'cmd.exe',
+    args: ['/d', '/s', '/c', batPath],
+    verbatim: true,
+    cleanup: () => {
+      try {
+        rmSync(batPath, { force: true })
+      } catch {
+        /* 删不掉就算了，在系统临时目录里 */
+      }
+    },
+  }
 }
 
 function statOf(path) {
-  try { return statSync(path) } catch { return undefined }
+  try {
+    return statSync(path)
+  } catch {
+    return undefined
+  }
 }
 
 function isFile(path) {
@@ -531,9 +656,7 @@ function knownDirs(env, home) {
 }
 
 function binaryNames() {
-  return process.platform === 'win32'
-    ? ['codex.exe', 'codex.cmd', 'codex.bat']
-    : ['codex']
+  return process.platform === 'win32' ? ['codex.exe', 'codex.cmd', 'codex.bat'] : ['codex']
 }
 
 /**

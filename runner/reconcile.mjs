@@ -31,23 +31,25 @@ import { parseRequirementChecks } from '../checks/requirement.mjs'
 /**
  * @param changedFiles 这一轮快照 diff 出来的文件路径。传 undefined 表示「不知道」
  *                     （快照关了），此时沿用老行为；传空数组表示「确定一个都没写」。
- * @returns {{ ok: boolean, verdict: string, reason: string, gate?: object }}
+ * @returns {Promise<{ ok: boolean, verdict: string, reason: string, gate?: object }>}
  *   ok      —— 产物是否达标（true 才允许把熔断降级成「完成」）
  *   verdict —— PASS / FAIL / UNVERIFIED / NO_CHANGE，写进日志给人看
  *   reason  —— 一句话说清凭什么这么判
  */
 export async function reconcileAfterFault({ requirementText, cwd, settings, changedFiles }) {
   const entries = parseRequirementChecks(requirementText)
-  const withCmd = (Array.isArray(entries) ? entries : [])
-    .filter(entry => typeof entry?.cmd === 'string' && entry.cmd.trim() !== '')
+  const withCmd = (Array.isArray(entries) ? entries : []).filter(
+    entry => typeof entry?.cmd === 'string' && entry.cmd.trim() !== '',
+  )
 
   if (withCmd.length === 0) {
     return {
       ok: false,
       verdict: 'UNVERIFIED',
-      reason: (Array.isArray(entries) ? entries.length : 0) === 0
-        ? 'Requirement.md 里解析不出任何要求，没法客观核验'
-        : `Requirement.md 里 ${entries.length} 条要求一条 check 都没写，没法客观核验这一阶干完没有`,
+      reason:
+        (Array.isArray(entries) ? entries.length : 0) === 0
+          ? 'Requirement.md 里解析不出任何要求，没法客观核验'
+          : `Requirement.md 里 ${entries.length} 条要求一条 check 都没写，没法客观核验这一阶干完没有`,
     }
   }
 
@@ -93,8 +95,9 @@ export async function reconcileAfterFault({ requirementText, cwd, settings, chan
         ok: false,
         verdict: 'NO_CHANGE',
         gate,
-        reason: `${withCmd.length} 条 check 全过，但这一轮一个文件都没写`
-          + '（快照 diff 是空的）——判据是拿现有状态过的，证明不了这次做了什么',
+        reason:
+          `${withCmd.length} 条 check 全过，但这一轮一个文件都没写` +
+          '（快照 diff 是空的）——判据是拿现有状态过的，证明不了这次做了什么',
       }
     }
     return {
@@ -108,9 +111,7 @@ export async function reconcileAfterFault({ requirementText, cwd, settings, chan
     ok: false,
     verdict: gate.verdict,
     gate,
-    reason: gate.verdict === 'FAIL'
-      ? `check 没过（${summary}）`
-      : `有要求判不了（${summary}），不能算完成`,
+    reason: gate.verdict === 'FAIL' ? `check 没过（${summary}）` : `有要求判不了（${summary}），不能算完成`,
   }
 }
 
@@ -120,21 +121,31 @@ export async function reconcileAfterFault({ requirementText, cwd, settings, chan
  * 「通过了」必须写清是怎么过的：如果不说「check 全过」，用户下次看到「熔断但
  * 判定完成」只会更慌——他会以为插件为了让流程跑下去开始糊弄了。
  */
+/**
+ * @param {{ ok?: boolean, verdict?: string, reason?: string }} result
+ * @param {{ faultCode?: string }} [options]
+ */
 export function describeReconcile(result, { faultCode } = {}) {
   if (result?.ok === true) {
-    return `守护器熔断（${faultCode ?? '未知'}）后复核：产物已达标——${result.reason}。`
-      + '按「实施已完成」处理，继续进质检；子会话没来得及收尾而已，活是真的干完了。'
+    return (
+      `守护器熔断（${faultCode ?? '未知'}）后复核：产物已达标——${result.reason}。` +
+      '按「实施已完成」处理，继续进质检；子会话没来得及收尾而已，活是真的干完了。'
+    )
   }
   if (result?.verdict === 'BUDGET_EXCEEDED') {
     // 复核问「活干完了没有」，预算超限问「还能不能再花」。产物达标也不续跑：
     // 继续往下走就是下一阶的开销，那正是这个上限要拦住的东西。
-    return `预算超限，不作复核：${result.reason}。`
-      + '这一轮的产物先留着——回滚或继续由你决定，但流水不会再自己往下花钱。'
+    return (
+      `预算超限，不作复核：${result.reason}。` + '这一轮的产物先留着——回滚或继续由你决定，但流水不会再自己往下花钱。'
+    )
   }
   if (result?.verdict === 'NO_CHANGE') {
-    return `守护器熔断（${faultCode ?? '未知'}）后复核：${result.reason}。`
-      + '不按「完成」放行——要么这活之前就干过了，要么判据验的是状态不是变化。'
+    return (
+      `守护器熔断（${faultCode ?? '未知'}）后复核：${result.reason}。` +
+      '不按「完成」放行——要么这活之前就干过了，要么判据验的是状态不是变化。'
+    )
   }
-  return `守护器熔断（${faultCode ?? '未知'}）后复核：产物没达标——${result?.reason ?? '原因不明'}。`
-    + '按实施失败处理。'
+  return (
+    `守护器熔断（${faultCode ?? '未知'}）后复核：产物没达标——${result?.reason ?? '原因不明'}。` + '按实施失败处理。'
+  )
 }

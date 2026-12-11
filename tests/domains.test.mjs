@@ -28,7 +28,9 @@ const {
 
 const results = []
 const pending = []
-const check = (label, fn) => { pending.push({ label, fn }) }
+const check = (label, fn) => {
+  pending.push({ label, fn })
+}
 
 // ── 识别 ────────────────────────────────────────────────
 
@@ -80,7 +82,10 @@ check('字符串和数组两种入参都吃', () => {
   // 曾经这里把字符串展开成了单个字符，关键词永远匹配不上，还一路落到 generic
   const one = resolveDomain('auto', '做一季女装系列，出打版和工艺单')
   const many = resolveDomain('auto', ['做一季女装系列', '出打版和工艺单'])
-  return { ok: one.domain.id === 'fashion' && many.domain.id === 'fashion', detail: `${one.domain.id} / ${many.domain.id}` }
+  return {
+    ok: one.domain.id === 'fashion' && many.domain.id === 'fashion',
+    detail: `${one.domain.id} / ${many.domain.id}`,
+  }
 })
 
 // ── 三阶注入 ────────────────────────────────────────────
@@ -100,7 +105,10 @@ check('规划阶带术语对照，别拿软件行话套版片', () => {
 
 check('实施阶给施工规矩，工业要给公差', () => {
   const text = domainBuildRules(BUILTIN_DOMAINS.find(item => item.id === 'industrial'))
-  return { ok: text.includes('公差') && text.includes('可制造性') === false ? true : text.includes('公差'), detail: text.slice(0, 120) }
+  return {
+    ok: text.includes('公差') && text.includes('可制造性') === false ? true : text.includes('公差'),
+    detail: text.slice(0, 120),
+  }
 })
 
 check('质检阶给专业验收项，工业要查可制造性', () => {
@@ -116,21 +124,25 @@ check('每个内置领域都至少两条验收项——没有验收项等于没�
 
 check('用户写的 JSON 能读进来并参与检测', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'pf-domains-'))
-  await writeFile(join(dir, 'bakery.json'), JSON.stringify({
-    id: 'bakery',
-    name: '烘焙',
-    keywords: ['面包', '配方', '发酵'],
-    deliverables: ['配方表', '工艺曲线'],
-    planNote: ['写清发酵温度与时间'],
-    buildRules: ['配方按烘焙百分比写'],
-    qaChecks: ['含水率是否一致', '发酵时间与环境温度是否匹配'],
-  }))
+  await writeFile(
+    join(dir, 'bakery.json'),
+    JSON.stringify({
+      id: 'bakery',
+      name: '烘焙',
+      keywords: ['面包', '配方', '发酵'],
+      deliverables: ['配方表', '工艺曲线'],
+      planNote: ['写清发酵温度与时间'],
+      buildRules: ['配方按烘焙百分比写'],
+      qaChecks: ['含水率是否一致', '发酵时间与环境温度是否匹配'],
+    }),
+  )
   const loaded = await loadUserDomains(readdir, readFile, dir)
   const resolved = resolveDomain('auto', '做一个面包配方', loaded.domains)
   return {
-    ok: loaded.domains.length === 1
-      && resolved.domain.id === 'bakery'
-      && domainPlanNote(resolved.domain).includes('配方表'),
+    ok:
+      loaded.domains.length === 1 &&
+      resolved.domain.id === 'bakery' &&
+      domainPlanNote(resolved.domain).includes('配方表'),
     detail: `${loaded.domains.length} 个 / 命中 ${resolved.domain.id}`,
   }
 })
@@ -149,12 +161,15 @@ check('一个坏文件不会让插件起不来，但会被指名报出来', asyn
 check('用户领域的关键词按字面匹配，不当正则解析', async () => {
   // 用户写 `设计[稿图]` 这种不合法正则，不能被当成正则塞进 new RegExp 崩掉
   const dir = await mkdtemp(join(tmpdir(), 'pf-domains-re-'))
-  await writeFile(join(dir, 'risky.json'), JSON.stringify({
-    id: 'risky',
-    name: '带特殊字符',
-    keywords: ['设计[稿图', 'a+b(c'],
-    deliverables: ['稿子'],
-  }))
+  await writeFile(
+    join(dir, 'risky.json'),
+    JSON.stringify({
+      id: 'risky',
+      name: '带特殊字符',
+      keywords: ['设计[稿图', 'a+b(c'],
+      deliverables: ['稿子'],
+    }),
+  )
   const loaded = await loadUserDomains(readdir, readFile, dir)
   const resolved = resolveDomain('auto', '给我设计[稿图 一份', loaded.domains)
   return { ok: loaded.problems.length === 0 && resolved.domain.id === 'risky', detail: resolved.domain.id }
@@ -172,23 +187,26 @@ const files = sourceFiles()
 const pkg = JSON.parse(await readFile(join(LIVE_DIR, 'package.json'), 'utf8').catch(() => '{}'))
 
 check('三阶 prompt 都接上了领域', () => ({
-  ok: ['domainPlanNote(domain)', 'domainBuildRules(domain)', 'domainQaChecks(domain)']
-    .every(token => host.includes(token)),
+  ok: ['domainPlanNote(domain)', 'domainBuildRules(domain)', 'domainQaChecks(domain)'].every(token =>
+    host.includes(token),
+  ),
 }))
 
 check('领域在函数级，三阶都够得着', () => {
   // 这个坑在 aesthetic 那轮踩过：写进 if (fromStage <= 2) 里就抛 ReferenceError。
   // 拆分后这段在 runner/pipeline.mjs，顺序关系仍要在同一个文件里成立。
   return {
-    ok: orderHolds(files, 'const domain = picked.domain', 'if (fromStage <= 2) {')
-      && orderHolds(files, 'const domain = picked.domain', 'domainQaChecks(domain)'),
+    ok:
+      orderHolds(files, 'const domain = picked.domain', 'if (fromStage <= 2) {') &&
+      orderHolds(files, 'const domain = picked.domain', 'domainQaChecks(domain)'),
     detail: '声明要早于分支与使用',
   }
 })
 
 check('行当记进了 state 与日志', () => ({
-  ok: host.includes('domain: { id: domain.id, name: domain.name, reason: picked.reason }')
-    && host.includes('行当：${domain.name}'),
+  ok:
+    host.includes('domain: { id: domain.id, name: domain.name, reason: picked.reason }') &&
+    host.includes('行当：${domain.name}'),
 }))
 
 check('能查、能切', () => ({

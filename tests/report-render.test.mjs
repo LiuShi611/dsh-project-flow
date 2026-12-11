@@ -12,9 +12,7 @@ import assert from 'node:assert/strict'
 import { pathToFileURL } from 'node:url'
 import { sibling } from './paths.mjs'
 
-const mod = await import(
-  pathToFileURL(sibling('bin/report.mjs')).href + `?t=${Date.now()}`
-)
+const mod = await import(pathToFileURL(sibling('bin/report.mjs')).href + `?t=${Date.now()}`)
 const { conclusionOf, renderHtml, renderMarkdown, summaryLine } = mod
 
 const BASE = {
@@ -48,9 +46,7 @@ const BASE = {
     },
   },
   retry_count: { total: 1, stage_retries: 0, reworks: 1, rollbacks: 0, stage_calls: 4 },
-  files_modified: [
-    { path: 'src/a.js', change: 'modified', added_lines: 3, deleted_lines: 1, measured: true },
-  ],
+  files_modified: [{ path: 'src/a.js', change: 'modified', added_lines: 3, deleted_lines: 1, measured: true }],
   remaining_risks: ['没测并发场景'],
   context: {
     intent: '把 add 改成加法',
@@ -81,10 +77,14 @@ const over = patch => ({ ...BASE, ...patch })
 
 test('三态结论各不相同，测试失败那条说清两边对不上', () => {
   const failed = conclusionOf(BASE)
-  const ok = conclusionOf(over({ requirement_met: true, requirement_source: { ...BASE.requirement_source, exit_code: 0 } }))
-  const none = conclusionOf(over({
-    requirement_source: { ...BASE.requirement_source, ran: false, exit_code: null, note: '没有测试命令' },
-  }))
+  const ok = conclusionOf(
+    over({ requirement_met: true, requirement_source: { ...BASE.requirement_source, exit_code: 0 } }),
+  )
+  const none = conclusionOf(
+    over({
+      requirement_source: { ...BASE.requirement_source, ran: false, exit_code: null, note: '没有测试命令' },
+    }),
+  )
   assert.equal(failed.key, 'test_failed')
   assert.equal(ok.key, 'verified')
   assert.equal(none.key, 'unverified')
@@ -93,9 +93,11 @@ test('三态结论各不相同，测试失败那条说清两边对不上', () =>
 })
 
 test('没跑外部测试时，结论不能暗示验证过', () => {
-  const none = conclusionOf(over({
-    requirement_source: { ran: false, exit_code: null, note: '没配 testCommand' },
-  }))
+  const none = conclusionOf(
+    over({
+      requirement_source: { ran: false, exit_code: null, note: '没配 testCommand' },
+    }),
+  )
   assert.doesNotMatch(none.label, /通过|已验证/u)
 })
 
@@ -152,19 +154,23 @@ test('html 带上结论的样式类，颜色对得上', () => {
 })
 
 test('html 把用户写的内容转义 —— 意图里塞脚本也炸不了页面', () => {
-  const html = renderHtml(over({
-    context: { ...BASE.context, intent: '<script>alert(1)</script> 顺便把 <b>加粗</b> 也测掉' },
-  }))
+  const html = renderHtml(
+    over({
+      context: { ...BASE.context, intent: '<script>alert(1)</script> 顺便把 <b>加粗</b> 也测掉' },
+    }),
+  )
   assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/u)
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/u)
   assert.match(html, /&lt;b&gt;/u)
 })
 
 test('html 转义文件名和风险里的尖括号', () => {
-  const html = renderHtml(over({
-    files_modified: [{ path: 'a<b>.js', change: 'modified', added_lines: 1, deleted_lines: 0, measured: true }],
-    remaining_risks: ['<img src=x onerror=alert(1)>'],
-  }))
+  const html = renderHtml(
+    over({
+      files_modified: [{ path: 'a<b>.js', change: 'modified', added_lines: 1, deleted_lines: 0, measured: true }],
+      remaining_risks: ['<img src=x onerror=alert(1)>'],
+    }),
+  )
   assert.doesNotMatch(html, /<img src=x onerror/u)
   assert.match(html, /a&lt;b&gt;\.js/u)
 })
@@ -200,9 +206,11 @@ test('字段类型乱掉也不抛 —— 报告是观察者，不该因为数据
 })
 
 test('没有预算记录时明说没有，不编一个上限', () => {
-  const text = renderMarkdown(over({
-    cost_incurred: { ...BASE.cost_incurred, budget: null },
-  }))
+  const text = renderMarkdown(
+    over({
+      cost_incurred: { ...BASE.cost_incurred, budget: null },
+    }),
+  )
   assert.doesNotMatch(text, /预算上限/u)
   assert.doesNotMatch(text, /超了/u)
 })

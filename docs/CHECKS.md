@@ -67,10 +67,88 @@ requirements: ["改完要能跑测试\ncheck: npm run test:ci"]
 命令走 `execFile`，不经过 shell。所以 `;`、`|`、`&&` 不会被解释，它们只是普通参数。
 白名单比的是命令首 token 的 basename（`C:\tools\node.exe` 认成 `node`）。
 
+### 非 strict 模式下 `node -e` 等于任意代码执行
+
+这一条必须单独说，因为它不是一个「稍微宽一点」的默认值，而是一个明确的取舍：
+
+**默认（`checkStrictEval: false`）下，`node -e` / `node --eval` / `node -p` /
+`python -c` / `npm exec` / `pnpm dlx` 这些「直接执行一段代码」的入口，
+`node -e` 和 `python -c` 这两种是放行的。**
+
+也就是说：**写进判据的那条命令可以执行任意代码。** 它不是「挡手滑」，它是
+「不挡刻意」——判据命令本来就是你（或模型替你）写的，写
+`node -e "require('fs').rmSync(…)"` 和写 `node build.mjs` 在这条路上没有区别，
+插件不替你做这个判断。
+
+默认放行的原因很实际：写轻量判据时 `node -e "process.exit(0)"` 是最省事的写法，
+一刀切会把插件自己的基本用法搞掉。
+
+**`checkStrictEval` 是唯一的一个收紧开关。** 打开之后上面这些入口一律拒，
+记 `denied`。除此之外没有第二档，也没有「只拦某种写法」的中间状态——要么
+接受判据能跑任意代码，要么关掉这一整类写法。
+
+```yml
+checkStrictEval: true    # 默认 false。开了之后 node -e / python -c / npm exec 全拒
+```
+
+以下几类**不受这个开关影响**，任何模式下都拒（它们连脚本入口都不经过，
+直接注入代码）：
+
+- `node -r` / `--require` / `--import` / `--loader` / `--experimental-loader`
+- `python -m` 的高危模块：`runpy` `code` `pty` `webbrowser` `http.server` `pip` `ensurepip` `ctypes`
+- `git -c <危险键>` 和 `git config <危险键> <值>`：`core.pager` `core.hooksPath`
+  `core.fsmonitor` `core.sshCommand` `core.askpass` `diff.external` `credential.helper`
+  `filter.*` `alias.*`。这两种写法改的是同一份配置，能挂到同一个外部命令上，
+  所以拦就一起拦。
+- `git --upload-pack` / `--receive-pack` / `--exec`
+
+### 严格模式下 git 只认只读子命令
+
+`checkStrictEval: true` 时，git 还有一道额外的白名单——只放行这九个：
+
+```
+status  log  diff  show  ls-files  rev-parse  hash-object  cat-file  version
+```
+
+其余子命令一概拒。为什么不再用黑名单：能执行外部命令的 git 子命令不是一个能
+穷举的集合。补了 `-c` 和 `config` 之后实测还漏着这些——
+
+```
+git rebase -x "node evil.js" HEAD~2     每条提交跑一遍
+git bisect run node evil.js             每个候选提交跑一遍
+git submodule foreach "node evil.js"    每个子模块跑一遍
+git difftool --extcmd=node              用 node 当对比工具
+```
+
+而且 `git rebase -x` 的短写法放行、长写法 `--exec` 却被拦——同一件事两种写法
+一条拦一条放，这个不一致本身就说明黑名单走不到头。改成白名单之后这四条和以后
+再冒出来的同类子命令一起关掉。
+
+非严格档（默认）不套这道白名单：那一档 `node -e` 都是放行的，单独卡 git 只是
+让人写不成判据。要收紧就把 `checkStrictEval` 打开。
+
+Windows 上判据命令如果落到 `.cmd` / `.bat`（`npm`、`pnpm` 在 Windows 上就是），
+插件会生成一个临时批处理来跑它。参数在写进那个批处理之前会按批处理语义逐条封好：
+
+- 内部双引号写成 `""`（cmd 认这个；`\"` 在 cmd 眼里既不是转义也不是边界，
+  引号状态一乱，参数里的 `&` 就成了命令分隔符）；
+- `%` → `%%`，`!` 靠 `setlocal DisableDelayedExpansion` 保住；
+- 双引号前和参数末尾的反斜杠翻一倍（否则会跟收尾引号配成一对转义）。
+
+封好之后 `& | < >` 只是参数的一部分，不会断出新命令。实测（真 `.bat` + `%*` 转发
++ node 回读 argv）：`a" & echo INJECTED & "`、`x" | echo INJECTED`、`x" > f.txt`、
+`x" < nul & echo INJECTED`、`a&b`、`foo | bar` 全部逐字回读；`%PATH%`、`%*`、
+`100%`、中文空格路径、emoji、引号边界也都一字不差。
+
+换行和空字符仍然整体拒（exit 126）——那两个在批处理里没法表示，写进去就是改文件结构。
+
+`.exe` 类命令不走这条路，参数直接进 argv，连 cmd 都不碰。
+
 ## 配置
 
 ```yml
 checkAllowedCommands: ''        # 额外放行的命令，逗号或空格分隔
+checkStrictEval: false          # true = 拒掉 node -e / python -c / npm exec 这类代码执行入口
 checkTimeoutMs: 120000          # 单条超时，不是一轮总和；超时记 timeout: true 并判 FAIL
 checkStdoutTailChars: 8000      # stdout+stderr 只留尾部这么多字符
 ```

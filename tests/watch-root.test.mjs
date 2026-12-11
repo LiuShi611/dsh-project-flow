@@ -35,6 +35,7 @@ const SETTINGS = {
   domain: 'auto',
   maxRework: 2,
   maxConcurrentProjects: 2,
+  deliveryMode: 'safe',
 }
 
 let home
@@ -50,12 +51,16 @@ before(async () => {
   otherDir = join(base, '默认工作区')
   await mkdir(join(flowDir, '.project-flow', 'demo'), { recursive: true })
   await mkdir(otherDir, { recursive: true })
-  await writeFile(join(flowDir, '.project-flow', 'demo', 'state.json'), JSON.stringify({
-    stage: 3,
-    status: '实施中',
-    rework: 0,
-    updatedAt: '2026-12-02T00:00:00Z',
-  }), 'utf8')
+  await writeFile(
+    join(flowDir, '.project-flow', 'demo', 'state.json'),
+    JSON.stringify({
+      stage: 3,
+      status: '实施中',
+      rework: 0,
+      updatedAt: '2026-12-02T00:00:00Z',
+    }),
+    'utf8',
+  )
 })
 
 after(async () => {
@@ -80,12 +85,16 @@ test('在项目子目录里：回到工作流根去扫，并认出是哪个项�
   const proj = join(flowDir, 'newproj')
   await mkdir(proj, { recursive: true })
   await mkdir(join(flowDir, '.project-flow', 'newproj'), { recursive: true })
-  await writeFile(join(flowDir, '.project-flow', 'newproj', 'state.json'), JSON.stringify({
-    stage: 2,
-    status: '规划中',
-    rework: 0,
-    updatedAt: '2026-12-02T00:00:00Z',
-  }), 'utf8')
+  await writeFile(
+    join(flowDir, '.project-flow', 'newproj', 'state.json'),
+    JSON.stringify({
+      stage: 2,
+      status: '规划中',
+      rework: 0,
+      updatedAt: '2026-12-02T00:00:00Z',
+    }),
+    'utf8',
+  )
 
   const snap = await mod.panelSnapshot(proj, SETTINGS)
   assert.equal(snap.root, flowDir, '根必须是工作流目录，不是项目目录')
@@ -121,12 +130,16 @@ test('配了绝对 flowRoot 也不跨栏取数据', async () => {
 test('自己的 .project-flow 优先：别再往上找', async () => {
   // 把工作流目录直接当工作区打开时，它自己就是完整工作区
   await mkdir(join(flowDir, '.project-flow', 'inner'), { recursive: true })
-  await writeFile(join(flowDir, '.project-flow', 'inner', 'state.json'), JSON.stringify({
-    stage: 1,
-    status: '需求',
-    rework: 0,
-    updatedAt: '2026-12-02T00:00:00Z',
-  }), 'utf8')
+  await writeFile(
+    join(flowDir, '.project-flow', 'inner', 'state.json'),
+    JSON.stringify({
+      stage: 1,
+      status: '需求',
+      rework: 0,
+      updatedAt: '2026-12-02T00:00:00Z',
+    }),
+    'utf8',
+  )
   const snap = await mod.panelSnapshot(flowDir, SETTINGS)
   assert.equal(snap.root, flowDir)
   assert.ok(snap.projects.some(item => item.project === 'inner'))
@@ -138,19 +151,36 @@ test('★ 工作区根本身：往下找到「工作流」子目录，显示那�
   const wsRoot = join(base, 'ws')
   const flowSub = join(wsRoot, '工作流')
   await mkdir(join(flowSub, '.project-flow', 'p1'), { recursive: true })
-  await writeFile(join(flowSub, '.project-flow', 'p1', 'state.json'), JSON.stringify({
-    stage: 2, status: '规划中', rework: 0, updatedAt: '2026-12-02T00:00:00Z',
-  }), 'utf8')
+  await writeFile(
+    join(flowSub, '.project-flow', 'p1', 'state.json'),
+    JSON.stringify({
+      stage: 2,
+      status: '规划中',
+      rework: 0,
+      updatedAt: '2026-12-02T00:00:00Z',
+    }),
+    'utf8',
+  )
   // 工作区根自己也放一个项目，用来证明不会把它当成流程数据
   await mkdir(join(wsRoot, '.project-flow', 'other'), { recursive: true })
-  await writeFile(join(wsRoot, '.project-flow', 'other', 'state.json'), JSON.stringify({
-    stage: 1, status: '需求', rework: 0, updatedAt: '2026-12-01T00:00:00Z',
-  }), 'utf8')
+  await writeFile(
+    join(wsRoot, '.project-flow', 'other', 'state.json'),
+    JSON.stringify({
+      stage: 1,
+      status: '需求',
+      rework: 0,
+      updatedAt: '2026-12-01T00:00:00Z',
+    }),
+    'utf8',
+  )
 
   const snap = await mod.panelSnapshot(wsRoot, { ...SETTINGS, flowRoot: wsRoot })
   assert.equal(snap.inside, true)
   assert.equal(snap.root, flowSub, '要落到「工作流」子目录')
-  assert.deepEqual(snap.projects.map(p => p.project), ['p1'])
+  assert.deepEqual(
+    snap.projects.map(p => p.project),
+    ['p1'],
+  )
 })
 
 test('★ 配了工作区根：别的栏一律不显示项目', async () => {
@@ -177,6 +207,9 @@ test('★ 面板写到状态栏正在看的那个目录，不写会话当前目�
 
   const atRoot = await readFile(join(flowDir, '.project-flow', 'panel.json'), 'utf8')
   assert.equal(JSON.parse(atRoot).routes.plan, '继承主对话')
+  // 交付模式也要落进 panel.json：状态栏浮层的三档切换器靠它高亮当前项。
+  // 只写 routes / maxRework 的话，客户端拿不到当前是哪一档，只能自己猜。
+  assert.equal(JSON.parse(atRoot).deliveryMode, 'safe')
   // 子目录里不许有自己的那份
   await assert.rejects(
     () => readFile(join(proj, '.project-flow', 'panel.json'), 'utf8'),
@@ -191,8 +224,5 @@ test('★ 不在工作流范围内：一个字节都不写', async () => {
   assert.equal(out, undefined)
   const after = await readFile(join(flowDir, '.project-flow', 'panel.json'), 'utf8')
   assert.equal(after, before, '别处调用不该改动工作流那份')
-  await assert.rejects(
-    () => readFile(join(otherDir, '.project-flow', 'panel.json'), 'utf8'),
-    '别处也不该新建一份',
-  )
+  await assert.rejects(() => readFile(join(otherDir, '.project-flow', 'panel.json'), 'utf8'), '别处也不该新建一份')
 })

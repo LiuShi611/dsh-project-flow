@@ -29,4 +29,3 @@ export function compileParameters(spec) {
     ...(required.length === 0 ? {} : { required }),
   }
 }
-

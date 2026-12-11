@@ -9,12 +9,21 @@
 实施段每次写文件，插件追加一行 JSON 到 `.project-flow/<project>/ledger/patch-ledger.jsonl`：
 
 ```json
-{"index":1,"batchId":"proj-R1","stage":3,"path":"src/a.ts","beforeSha":"abc...","afterSha":"def...","status":"applied","ts":"2026-12-04T12:00:00Z"}
+{
+  "index": 1,
+  "batchId": "proj-R1",
+  "stage": 3,
+  "path": "src/a.ts",
+  "beforeSha": "abc...",
+  "afterSha": "def...",
+  "status": "applied",
+  "ts": "2026-12-04T12:00:00Z"
+}
 ```
 
 - 逐行 JSON 追加写，不覆盖——返工几轮就有几批
 - `batchId` 用「项目 + 轮次」拼，一次实施段的所有写入共用一个
-- `beforeSha` 是写入前的文件哈希，文件原来不存在记 `null`
+- `beforeSha` 记的是这一批写入**之后**的文件哈希，名字有历史原因（早先打算记写入前）。回滚不靠它判断要不要还原，靠 `beforeCommit` 那张快照 + `git hash-object` 比对。文档以前写「写入前的哈希」，跟代码对不上，2026-12-07 改正
 - `afterSha` 是写入后的文件哈希，文件被删记 `null`
 - `status` 只有 `applied` / `reverted` 两个值
 - 回滚条目追加在末尾，用 `rollbackOf` 指回原条目 `index`

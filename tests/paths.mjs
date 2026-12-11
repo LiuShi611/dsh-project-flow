@@ -164,16 +164,18 @@ export function dependencyPath() {
 export function checkDependencies() {
   if (dependencyPath() !== '') return true
 
-  console.error(''
-    + '跑测试前缺依赖：从被验目录解析不到 @deepseek-ai/schemastery。\n'
-    + `被验目录：${LIVE_DIR}\n`
-    + '\n'
-    + '三种办法，挑一种：\n'
-    + '  1. 就地装依赖（在包根，也就是 package.json 所在那一层）：\n'
-    + '       npm i\n'
-    + '  2. 已经装进 DSH 的 profile 了，就指过去验：\n'
-    + '       PF_LIVE_DIR=<profile>/node_modules/dsh-project-flow node tests/run-all.mjs\n'
-    + '  3. 只想确认包没缺文件，不想装东西：\n'
-    + '       node -e "console.log(require(\'fs\').readdirSync(\'.\').join(\' \'))"\n')
+  console.error(
+    '' +
+      '跑测试前缺依赖：从被验目录解析不到 @deepseek-ai/schemastery。\n' +
+      `被验目录：${LIVE_DIR}\n` +
+      '\n' +
+      '三种办法，挑一种：\n' +
+      '  1. 就地装依赖（在包根，也就是 package.json 所在那一层）：\n' +
+      '       npm i\n' +
+      '  2. 已经装进 DSH 的 profile 了，就指过去验：\n' +
+      '       PF_LIVE_DIR=<profile>/node_modules/dsh-project-flow node tests/run-all.mjs\n' +
+      '  3. 只想确认包没缺文件，不想装东西：\n' +
+      "       node -e \"console.log(require('fs').readdirSync('.').join(' '))\"\n",
+  )
   return false
 }

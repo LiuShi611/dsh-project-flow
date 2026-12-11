@@ -10,7 +10,7 @@
  *
  * 任何一条不过就非零退出。输出是 {case, expected, actual, pass} 一行一条。
  */
-import { readFile, readdir } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -18,7 +18,7 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const CORPUS = join(HERE, 'corpus')
 const PLUGIN = process.env.PF_LIVE_DIR ?? join(HERE, '..')
 
-const mod = await import(pathToFileURL(join(PLUGIN, 'index.js')).href + `?t=${Date.now()}`)
+const mod = await import(pathToFileURL(join(PLUGIN, 'core.mjs')).href + `?t=${Date.now()}`)
 const { parseIssueBlock, parseRequirementChecks, parseAssertionBlock, gateAssertions } = mod
 
 const openOf = issues => issues.filter(item => item.status === 'open' || item.status === 'reopened')
@@ -52,7 +52,13 @@ const CASES = [
     why: '复验轮：一条关单两条还开着，编号不能重排',
     judge: text => {
       const all = parseIssueBlock(text)
-      return { open: openOf(all).length, closed: closedOf(all).length, ids: openOf(all).map(i => i.id).join(',') }
+      return {
+        open: openOf(all).length,
+        closed: closedOf(all).length,
+        ids: openOf(all)
+          .map(i => i.id)
+          .join(','),
+      }
     },
     expect: { open: 2, closed: 1, ids: 'Q-001,Q-003' },
   },
@@ -96,7 +102,10 @@ const CASES = [
     judge: text => {
       const assertions = parseAssertionBlock(text)
       // gateAssertions 返回的是对象（还带 failed/unverified 明细），不是一句话。
-      return { verdict: gateAssertions(assertions, 2).verdict, fail: assertions.filter(item => item.status === 'fail').length }
+      return {
+        verdict: gateAssertions(assertions, 2).verdict,
+        fail: assertions.filter(item => item.status === 'fail').length,
+      }
     },
     expect: { verdict: 'FAIL', fail: 1 },
   },

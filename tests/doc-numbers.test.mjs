@@ -48,11 +48,12 @@ check('能从 run-all.mjs 里数出套数', () => ({
 const readme = await readFile(join(LIVE_DIR, 'README.md'), 'utf8')
 
 check('README 里所有「N 套」都等于实际套数', () => {
-  const hits = [...readme.matchAll(/(\d+)\s*套/gu)].map((m) => Number(m[1]))
-  const wrong = hits.filter((n) => n !== actual)
+  const hits = [...readme.matchAll(/(\d+)\s*套/gu)].map(m => Number(m[1]))
+  const wrong = hits.filter(n => n !== actual)
   return {
     ok: wrong.length === 0,
-    detail: wrong.length === 0 ? `${hits.length} 处，都是 ${actual}` : `实际 ${actual}，README 里写的是 ${wrong.join('、')}`,
+    detail:
+      wrong.length === 0 ? `${hits.length} 处，都是 ${actual}` : `实际 ${actual}，README 里写的是 ${wrong.join('、')}`,
   }
 })
 
@@ -62,15 +63,15 @@ check('README 至少提到一次套数（否则这条测试形同虚设）', () 
 
 check('CONTRIBUTING 里的套数也对得上', async () => {
   const text = await readFile(join(LIVE_DIR, 'CONTRIBUTING.md'), 'utf8')
-  const hits = [...text.matchAll(/(\d+)\s*套/gu)].map((m) => Number(m[1]))
-  const wrong = hits.filter((n) => n !== actual)
+  const hits = [...text.matchAll(/(\d+)\s*套/gu)].map(m => Number(m[1]))
+  const wrong = hits.filter(n => n !== actual)
   return { ok: wrong.length === 0, detail: wrong.length ? `写的是 ${wrong.join('、')}` : `${hits.length} 处都对` }
 })
 
 check('KNOWN_ISSUES 里的套数也对得上', async () => {
   const text = await readFile(join(LIVE_DIR, 'docs', 'KNOWN_ISSUES.md'), 'utf8')
-  const hits = [...text.matchAll(/(\d+)\s*套/gu)].map((m) => Number(m[1]))
-  const wrong = hits.filter((n) => n !== actual)
+  const hits = [...text.matchAll(/(\d+)\s*套/gu)].map(m => Number(m[1]))
+  const wrong = hits.filter(n => n !== actual)
   return { ok: wrong.length === 0, detail: wrong.length ? `写的是 ${wrong.join('、')}` : `${hits.length} 处都对` }
 })
 
@@ -95,6 +96,6 @@ for (const item of results) {
   console.log(`${ok ? '✔' : '✖'} ${item.label}${ok || detail === '' ? '' : `\n   → ${detail}`}`)
 }
 
-const failed = results.filter((r) => r.ok !== true).length
+const failed = results.filter(r => r.ok !== true).length
 console.log(`\n${results.length - failed}/${results.length} 通过`)
 process.exit(failed === 0 ? 0 : 1)

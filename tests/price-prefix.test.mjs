@@ -40,7 +40,7 @@ check('斜杠和冒号写法也剥得掉', () => {
 
 check('没有前缀的不动它', () => {
   const cases = ['kimi-k3.1-pro', 'glm-5.3', 'deepseek-v4.1-flash', 'hy4flash']
-  const bad = cases.filter((m) => bareModelId(m) !== m)
+  const bad = cases.filter(m => bareModelId(m) !== m)
   return { ok: bad.length === 0, detail: bad.join(',') }
 })
 
@@ -77,7 +77,8 @@ check('带前缀和不带前缀，同一个模型价必须一样', () => {
   for (const [plain, prefixed] of pairs) {
     const a = priceFor(plain)
     const b = priceFor(prefixed)
-    if (a.input !== b.input || a.output !== b.output) bad.push(`${plain}: ${a.input}/${a.output} vs ${b.input}/${b.output}`)
+    if (a.input !== b.input || a.output !== b.output)
+      bad.push(`${plain}: ${a.input}/${a.output} vs ${b.input}/${b.output}`)
   }
   return { ok: bad.length === 0, detail: bad.join('; ') }
 })
@@ -95,7 +96,7 @@ check('真的 max 级仍然按 max 级算', () => {
 })
 
 check('内置价表里的模型走 builtin，不被族规则盖掉', () => {
-  const bad = Object.keys(BUILTIN_PRICE).filter((id) => priceFor(id).confidence !== 'builtin')
+  const bad = Object.keys(BUILTIN_PRICE).filter(id => priceFor(id).confidence !== 'builtin')
   return { ok: bad.length === 0, detail: bad.join(',') }
 })
 
@@ -124,6 +125,6 @@ for (const item of results) {
   console.log(`${ok ? '✔' : '✖'} ${item.label}${ok || detail === '' ? '' : `\n   → ${detail}`}`)
 }
 
-const failed = results.filter((r) => r.ok !== true).length
+const failed = results.filter(r => r.ok !== true).length
 console.log(`\n${results.length - failed}/${results.length} 通过`)
 process.exit(failed === 0 ? 0 : 1)

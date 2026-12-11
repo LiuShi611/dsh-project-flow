@@ -40,4 +40,3 @@ export async function writeNextStep(cwd, project, text) {
   }
   return text
 }
-

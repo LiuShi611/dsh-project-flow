@@ -71,12 +71,30 @@ async function harness(script) {
         }
       },
     },
-    tools: { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
-    systemPrompt: { section() { return () => {} }, getSectionOrder() { return 2800 } },
-    effect(fn) { effects.push(fn) },
+    tools: {
+      register(tool) {
+        tools.set(tool.name, tool)
+        return () => tools.delete(tool.name)
+      },
+    },
+    systemPrompt: {
+      section() {
+        return () => {}
+      },
+      getSectionOrder() {
+        return 2800
+      },
+    },
+    effect(fn) {
+      effects.push(fn)
+    },
     inject() {},
-    get() { return undefined },
-    on() { return () => {} },
+    get() {
+      return undefined
+    },
+    on() {
+      return () => {}
+    },
     logger: { info() {}, warn() {}, error() {} },
     root: {},
   }
@@ -109,7 +127,9 @@ const happy = await (async () => {
     if (options.label.includes('实施')) {
       return {
         text: '```json\n{"summary":"在 src.txt 加了 world","files":["src.txt"]}\n```',
-        before: async () => { await writeFile(join(workdir, 'src.txt'), 'hello\nworld\n', 'utf8') },
+        before: async () => {
+          await writeFile(join(workdir, 'src.txt'), 'hello\nworld\n', 'utf8')
+        },
       }
     }
     if (options.label.includes('质检')) {
@@ -130,9 +150,7 @@ check('diff 里是真实改动，不是自述', () => ({
   ok: qaPrompt.includes('+world') && qaPrompt.includes('src.txt'),
   detail: qaPrompt.slice(-400),
 }))
-check('质检规则里写明 diff 高于自述', () => (
-  qaPrompt.includes('diff 是事实，自述是说法')
-))
+check('质检规则里写明 diff 高于自述', () => qaPrompt.includes('diff 是事实，自述是说法'))
 
 const contextPath = join(happy.stateDir, '..', 'context.json')
 check('盲区确认后被记住', () => existsSync(contextPath))
@@ -147,10 +165,11 @@ const contextTool = happy.tools.get('project_context')
 check('project_context 工具注册上了', () => typeof contextTool?.execute === 'function')
 const ctxOut = await contextTool.execute({}, { agent: happy.agent })
 check('project_context 报告找到了，并带出五格', () => ({
-  ok: ctxOut.found === true
-    && ctxOut.line.includes(BLINDSPOTS.permissions)
-    && ctxOut.line.includes('权限')
-    && ctxOut.line.includes('数据流向'),
+  ok:
+    ctxOut.found === true &&
+    ctxOut.line.includes(BLINDSPOTS.permissions) &&
+    ctxOut.line.includes('权限') &&
+    ctxOut.line.includes('数据流向'),
   detail: ctxOut.line.slice(0, 300),
 }))
 check('project_context 明确说「能沿用就沿用」', () => ctxOut.line.includes('能沿用的照原样交上去'))

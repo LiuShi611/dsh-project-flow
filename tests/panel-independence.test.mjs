@@ -21,19 +21,24 @@ const host = sourceText()
 const client = await readFile(join(LIVE_DIR, 'client.js'), 'utf8')
 
 test('target 的四档：自己的在跑的 → 自己碰过的 → 当前目录 → 归属未知的老项目', () => {
-  assert.ok(client.includes('const target = mine ?? owned[0] ?? focused ?? legacy[0]'),
-    'target 应该是这四档；明确不归我的（owned === false）永远不该被顶上来')
+  assert.ok(
+    client.includes('const target = mine ?? owned[0] ?? focused ?? legacy[0]'),
+    'target 应该是这四档；明确不归我的（owned === false）永远不该被顶上来',
+  )
 })
 
 test('「归属未知」和「不归我」是两件事', () => {
-  assert.ok(client.includes('const legacy = panel.projects.filter(project => project.owned !== true && project.owned !== false)'),
-    '老项目是「不知道归谁」，不能跟「明确不是我的」混成一个桶')
+  assert.ok(
+    client.includes(
+      'const legacy = panel.projects.filter(project => project.owned !== true && project.owned !== false)',
+    ),
+    '老项目是「不知道归谁」，不能跟「明确不是我的」混成一个桶',
+  )
 })
 
 test('owned 按最近更新排序，不是拿到哪个算哪个', () => {
   assert.ok(client.includes('project.owned === true'), '要按 owned 过滤')
-  assert.ok(client.includes('localeCompare(String(left.updatedAt'),
-    '同一个对话开过多个项目时，要显示最近更新的那个')
+  assert.ok(client.includes('localeCompare(String(left.updatedAt'), '同一个对话开过多个项目时，要显示最近更新的那个')
 })
 
 test('宿主把 ownerSessions 落盘，不是只留在内存里', () => {
@@ -59,16 +64,16 @@ test('老项目归属未知，不能一刀切成「不是我的」', () => {
     host.includes(': null,'),
     '没有 ownerSessions 的老项目要输出 null，不能输出 false——否则升级当天历史项目全消失',
   )
-  assert.ok(client.includes('project.owned !== true && project.owned !== false'),
-    '客户端要单独把「归属未知」挑出来')
+  assert.ok(client.includes('project.owned !== true && project.owned !== false'), '客户端要单独把「归属未知」挑出来')
 })
 
 test('没有自己的项目时显示空态，不借别人的结论', () => {
   assert.ok(
-    client.includes("const verdict = target === undefined ? '' : verdictOf([target])"),
+    client.includes("const verdict = target === undefined ? '' : verdictOf([target], chipLocale)"),
     '以前是 verdictOf(panel.projects)——target 为空时拿全表算，还是别人的数据',
   )
-  assert.ok(client.includes('这个对话还没开工'), '空态要有明确说法')
+  // 空态那句话走词典（`chip.otherProjects`），英文界面下不能写中文。
+  assert.ok(client.includes("tr(chipLocale, 'chip.otherProjects'"), '空态要有明确说法')
 })
 
 test('停止按钮：自己 → 自己碰过在跑的 → 归属未知在跑的', () => {

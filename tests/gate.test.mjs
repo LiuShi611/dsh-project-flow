@@ -2,14 +2,9 @@ import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { sibling } from './paths.mjs'
 import assert from 'node:assert/strict'
-const {
-  DIMENSION_KEYS,
-  evaluateReadiness,
-  guardToolCall,
-  extractReadiness,
-  interceptAdvanceClaim,
-  buttonState,
-} = await import(pathToFileURL(sibling('gate.mjs')).href + `?t=${Date.now()}`)
+const { DIMENSION_KEYS, evaluateReadiness, guardToolCall, extractReadiness, buttonState } = await import(
+  pathToFileURL(sibling('gate.mjs')).href + `?t=${Date.now()}`
+)
 
 /** 五个维度全填满的样板。 */
 const FULL = {
@@ -33,10 +28,12 @@ test('分数够 + 盲区全填 → 放行', () => {
 })
 
 test('分数够但有一个盲区空着 → 拦（一票否决）', () => {
-  const r = evaluateReadiness(sheet({
-    score: 100,
-    blindspots: { ...FULL, concurrency: '' },
-  }))
+  const r = evaluateReadiness(
+    sheet({
+      score: 100,
+      blindspots: { ...FULL, concurrency: '' },
+    }),
+  )
   assert.equal(r.ready, false)
   assert.equal(r.uiState, 'blocked')
   assert.deepEqual(r.emptyBlindspots, ['concurrency'])
@@ -110,9 +107,11 @@ test('标点不算长度，「好，行，可以。」骗不过去', () => {
 })
 
 test('空着和太笼统分开报，别混成一句', () => {
-  const r = evaluateReadiness(sheet({
-    blindspots: { ...FULL, permissions: '', stack: '已确认' },
-  }))
+  const r = evaluateReadiness(
+    sheet({
+      blindspots: { ...FULL, permissions: '', stack: '已确认' },
+    }),
+  )
   assert.deepEqual(r.emptyBlindspots, ['permissions'])
   assert.deepEqual(r.vagueBlindspots, ['stack'])
   assert.match(r.reason, /还没有结论/u)
@@ -129,7 +128,11 @@ test('没交自查表 → missing', () => {
 })
 
 test('score 缺失或不是数字 → malformed', () => {
-  for (const bad of [{ blindspots: FULL }, { score: '96', blindspots: FULL }, { score: Number.NaN, blindspots: FULL }]) {
+  for (const bad of [
+    { blindspots: FULL },
+    { score: '96', blindspots: FULL },
+    { score: Number.NaN, blindspots: FULL },
+  ]) {
     const r = evaluateReadiness({ assumptions: [], ...bad })
     assert.equal(r.uiState, 'malformed', JSON.stringify(bad))
     assert.equal(r.ready, false)
@@ -163,7 +166,7 @@ test('三个推进工具都拦，问问题和只读工具放行', () => {
   for (const name of ['project_run', 'project_resume', 'project_rollback']) {
     assert.equal(guardToolCall({ toolName: name, readiness: r }).allow, false, name)
   }
-  for (const name of ['ask_user_question', 'project_readiness', 'project_status', 'read']) {
+  for (const name of ['ask_user_question', 'project_context', 'project_status', 'read']) {
     assert.equal(guardToolCall({ toolName: name, readiness: r }).allow, true, name)
   }
 })
@@ -198,9 +201,10 @@ test('verdict 再喂一次结果不变', () => {
 // ── JSON 抽取 ────────────────────────────────────────
 
 test('从围栏 JSON 里抽取自查表', () => {
-  const text = '我想了想……\n```json\n'
-    + JSON.stringify({ score: 92, blindspots: FULL, assumptions: ['用 SQLite'] })
-    + '\n```\n请回答下面几个问题。'
+  const text =
+    '我想了想……\n```json\n' +
+    JSON.stringify({ score: 92, blindspots: FULL, assumptions: ['用 SQLite'] }) +
+    '\n```\n请回答下面几个问题。'
   const parsed = extractReadiness(text)
   const r = evaluateReadiness(parsed)
   assert.equal(r.ready, false)
@@ -217,19 +221,6 @@ test('抽不出来返回 undefined，走 missing 分支', () => {
   assert.equal(extractReadiness('我就直接开始做了'), undefined)
   assert.equal(extractReadiness(''), undefined)
   assert.equal(extractReadiness(undefined), undefined)
-})
-
-// ── 文本层兜底 ───────────────────────────────────────
-
-test('门控没过时拦「我这就开始规划」，问句不误伤', () => {
-  const r = evaluateReadiness(sheet({ score: 90 }))
-  assert.equal(interceptAdvanceClaim({ text: '好的，我这就开始规划阶段。', readiness: r }).block, true)
-  assert.equal(interceptAdvanceClaim({ text: '能告诉我目标吗？', readiness: r }).block, false)
-})
-
-test('门控过了就不再拦文本', () => {
-  const r = evaluateReadiness(sheet())
-  assert.equal(interceptAdvanceClaim({ text: '我这就开始规划。', readiness: r }).block, false)
 })
 
 // ── 按钮 ────────────────────────────────────────────

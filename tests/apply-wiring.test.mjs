@@ -100,7 +100,8 @@ function fakeHost({ withWebServer = false, withCommands = false } = {}) {
       }
       take(fn(inner))
       return () => {}
-    },    on() {
+    },
+    on() {
       return () => {}
     },
     get(name) {
@@ -115,8 +116,16 @@ test('apply 把十个工具全挂上', () => {
   const { ctx, record } = fakeHost()
   mod.apply(ctx, {})
   const expected = [
-    'project_run', 'project_resume', 'project_doctor', 'project_snapshots', 'project_rollback',
-    'project_status', 'project_context', 'project_estimate', 'project_models', 'project_set_model',
+    'project_run',
+    'project_resume',
+    'project_doctor',
+    'project_snapshots',
+    'project_rollback',
+    'project_status',
+    'project_context',
+    'project_estimate',
+    'project_models',
+    'project_set_model',
   ]
   assert.deepEqual([...record.tools].sort(), [...expected].sort())
 })
@@ -127,10 +136,10 @@ test('apply 注入系统提示段', () => {
   assert.deepEqual(record.sections, ['project-flow:policy'])
 })
 
-test('宿主有 webServer 时四条只读路由都挂上', () => {
+test('宿主有 webServer 时四条只读路由 + 一条 /act 都挂上', () => {
   const { ctx, record } = fakeHost({ withWebServer: true })
   mod.apply(ctx, {})
-  assert.equal(record.routes.length, 4, `实际挂了 ${record.routes.length} 条：${record.routes.join(', ')}`)
+  assert.equal(record.routes.length, 5, `实际挂了 ${record.routes.length} 条：${record.routes.join(', ')}`)
   // 每条都要出现在自己的插件前缀下，别撞别人的路由
   for (const path of record.routes) assert.match(path, /^\/plugins\/dsh-project-flow\//u)
 })

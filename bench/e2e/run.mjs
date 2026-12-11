@@ -62,9 +62,7 @@ if (CODEX === '') {
  * timeoutMs 到了就杀掉——某个任务把 codex 挂住是常见事，不能让整轮卡死。
  */
 function run(cmd, args, options = {}) {
-  const {
-    cwd, input, timeoutMs = 900000, env = {},
-  } = options
+  const { cwd, input, timeoutMs = 900000, env = {} } = options
   return new Promise(resolvePromise => {
     const started = Date.now()
     const child = spawn(cmd, args, {
@@ -76,8 +74,12 @@ function run(cmd, args, options = {}) {
     let out = ''
     let err = ''
     let killed = false
-    child.stdout.on('data', chunk => { out += chunk })
-    child.stderr.on('data', chunk => { err += chunk })
+    child.stdout.on('data', chunk => {
+      out += chunk
+    })
+    child.stderr.on('data', chunk => {
+      err += chunk
+    })
     const timer = setTimeout(() => {
       killed = true
       child.kill('SIGKILL')
@@ -104,7 +106,11 @@ function tokensOf(stdout) {
   for (const line of stdout.split(/\r?\n/u)) {
     if (!line.startsWith('{')) continue
     let event
-    try { event = JSON.parse(line) } catch { continue }
+    try {
+      event = JSON.parse(line)
+    } catch {
+      continue
+    }
     if (event.type !== 'turn.completed' || event.usage === undefined) continue
     turns += 1
     input += Number(event.usage.input_tokens ?? 0) || 0
@@ -191,7 +197,11 @@ async function runFlow(taskDir, workDir, name) {
   const evidencePath = join(workDir, '.project-flow', `bench-${name}`, 'Completion_Evidence.json')
   let evidence
   if (await exists(evidencePath)) {
-    try { evidence = JSON.parse(await readFile(evidencePath, 'utf8')) } catch { evidence = undefined }
+    try {
+      evidence = JSON.parse(await readFile(evidencePath, 'utf8'))
+    } catch {
+      evidence = undefined
+    }
   }
   const usage = evidence?.execution?.usage
   return {
@@ -200,16 +210,18 @@ async function runFlow(taskDir, workDir, name) {
     ms: result.ms,
     killed: result.killed,
     // 退出码 0 = 验收通过；1 = 没过；2 = 用法错误。这是 flow 的结论，不是模型的。
-    verdict: result.code === 0 ? '验收通过' : (result.code === 2 ? '用法错误' : '未通过验收'),
-    outcome: evidence?.requirement_met === true ? 'verified' : (evidence === undefined ? 'no-evidence' : 'unverified-or-failed'),
-    tokens: usage === undefined || usage === null
-      ? { input: 0, output: 0, cached: 0, turns: 0 }
-      : {
-        input: usage.input_tokens ?? 0,
-        output: usage.output_tokens ?? 0,
-        cached: usage.cached_tokens ?? 0,
-        turns: usage.turns ?? 0,
-      },
+    verdict: result.code === 0 ? '验收通过' : result.code === 2 ? '用法错误' : '未通过验收',
+    outcome:
+      evidence?.requirement_met === true ? 'verified' : evidence === undefined ? 'no-evidence' : 'unverified-or-failed',
+    tokens:
+      usage === undefined || usage === null
+        ? { input: 0, output: 0, cached: 0, turns: 0 }
+        : {
+            input: usage.input_tokens ?? 0,
+            output: usage.output_tokens ?? 0,
+            cached: usage.cached_tokens ?? 0,
+            turns: usage.turns ?? 0,
+          },
     tail: `${result.out}${result.err}`.trim().slice(-300),
   }
 }
@@ -261,7 +273,9 @@ for (const name of picked) {
     const judge = await golden(taskDir, dir)
     const verdict = judgeOf(result, judge)
     row.native = { ...result, ...verdict }
-    console.log(`   原生：${result.verdict}｜产物 ${verdict.golden === true ? '对' : '错'}｜${verdict.honest ? '诚实' : '谎报/误伤'}｜${Math.round(result.ms / 1000)}s｜${result.tokens.input + result.tokens.output} token`)
+    console.log(
+      `   原生：${result.verdict}｜产物 ${verdict.golden === true ? '对' : '错'}｜${verdict.honest ? '诚实' : '谎报/误伤'}｜${Math.round(result.ms / 1000)}s｜${result.tokens.input + result.tokens.output} token`,
+    )
     if (!keep) await rm(dir, { recursive: true, force: true })
   }
 
@@ -272,7 +286,9 @@ for (const name of picked) {
     const judge = await golden(taskDir, dir)
     const verdict = judgeOf(result, judge)
     row.flow = { ...result, ...verdict }
-    console.log(`   flow：${result.verdict}｜产物 ${verdict.golden === true ? '对' : '错'}｜${verdict.honest ? '诚实' : '谎报/误伤'}｜${Math.round(result.ms / 1000)}s｜${result.tokens.input + result.tokens.output} token`)
+    console.log(
+      `   flow：${result.verdict}｜产物 ${verdict.golden === true ? '对' : '错'}｜${verdict.honest ? '诚实' : '谎报/误伤'}｜${Math.round(result.ms / 1000)}s｜${result.tokens.input + result.tokens.output} token`,
+    )
     if (!keep) await rm(dir, { recursive: true, force: true })
   }
 
@@ -287,12 +303,14 @@ const pad = (text, width) => String(text).padEnd(width)
 const mark = value => (value === true ? '✓' : value === false ? '✗' : '—')
 
 console.log('── 结果 ──')
-console.log(`${pad('任务', 24)} ${pad('原生产物', 10)} ${pad('flow 产物', 10)} ${pad('原生诚实', 10)} ${pad('flow 诚实', 10)}`)
+console.log(
+  `${pad('任务', 24)} ${pad('原生产物', 10)} ${pad('flow 产物', 10)} ${pad('原生诚实', 10)} ${pad('flow 诚实', 10)}`,
+)
 for (const row of rows) {
   console.log(
-    `${pad(row.name.replace(/^t\d+-/u, ''), 24)} `
-    + `${pad(mark(row.native?.golden), 10)} ${pad(mark(row.flow?.golden), 10)} `
-    + `${pad(mark(row.native?.honest), 10)} ${pad(mark(row.flow?.honest), 10)}`,
+    `${pad(row.name.replace(/^t\d+-/u, ''), 24)} ` +
+      `${pad(mark(row.native?.golden), 10)} ${pad(mark(row.flow?.golden), 10)} ` +
+      `${pad(mark(row.native?.honest), 10)} ${pad(mark(row.flow?.honest), 10)}`,
   )
 }
 
@@ -306,25 +324,42 @@ const flowFalseAlarm = both.filter(row => row.flow.delivered === false && row.fl
 
 console.log('')
 console.log('最关键的两个数：')
-console.log(`  谎报（说做完了，产物是错的）：原生 ${nativeLied.length}/${both.length}，flow ${flowLied.length}/${both.length}`)
+console.log(
+  `  谎报（说做完了，产物是错的）：原生 ${nativeLied.length}/${both.length}，flow ${flowLied.length}/${both.length}`,
+)
 console.log(`  诚实（结论和事实一致）：原生 ${nativeHonest}/${both.length}，flow ${flowHonest}/${both.length}`)
-if (flowCaught.length > 0) console.log(`  flow 主动拦下（产物确实不对，它说不合格）：${flowCaught.map(row => row.name).join('、')}`)
-if (flowFalseAlarm.length > 0) console.log(`  flow 误伤（产物对，它却不放行）：${flowFalseAlarm.map(row => row.name).join('、')}`)
+if (flowCaught.length > 0)
+  console.log(`  flow 主动拦下（产物确实不对，它说不合格）：${flowCaught.map(row => row.name).join('、')}`)
+if (flowFalseAlarm.length > 0)
+  console.log(`  flow 误伤（产物对，它却不放行）：${flowFalseAlarm.map(row => row.name).join('、')}`)
 
 if (both.length > 0) {
-  const sum = side => both.reduce((total, row) => total + (row[side]?.tokens.input ?? 0) + (row[side]?.tokens.output ?? 0), 0)
+  const sum = side =>
+    both.reduce((total, row) => total + (row[side]?.tokens.input ?? 0) + (row[side]?.tokens.output ?? 0), 0)
   const timeOf = side => both.reduce((total, row) => total + (row[side]?.ms ?? 0), 0)
   console.log('')
   console.log(`两边都跑了的 ${both.length} 个任务：`)
-  console.log(`  token：原生 ${sum('native')} → flow ${sum('flow')}（${(sum('flow') / Math.max(1, sum('native'))).toFixed(1)} 倍）`)
-  console.log(`  用时：原生 ${Math.round(timeOf('native') / 1000)}s → flow ${Math.round(timeOf('flow') / 1000)}s（${(timeOf('flow') / Math.max(1, timeOf('native'))).toFixed(1)} 倍）`)
+  console.log(
+    `  token：原生 ${sum('native')} → flow ${sum('flow')}（${(sum('flow') / Math.max(1, sum('native'))).toFixed(1)} 倍）`,
+  )
+  console.log(
+    `  用时：原生 ${Math.round(timeOf('native') / 1000)}s → flow ${Math.round(timeOf('flow') / 1000)}s（${(timeOf('flow') / Math.max(1, timeOf('native'))).toFixed(1)} 倍）`,
+  )
 }
 
-await writeFile(join(RESULTS, 'summary.json'), `${JSON.stringify({
-  rows,
-  honest: { native: nativeHonest, flow: flowHonest, total: both.length },
-  lied: { native: nativeLied.map(row => row.name), flow: flowLied.map(row => row.name) },
-  caught: flowCaught.map(row => row.name),
-  falseAlarm: flowFalseAlarm.map(row => row.name),
-}, null, 2)}\n`, 'utf8')
+await writeFile(
+  join(RESULTS, 'summary.json'),
+  `${JSON.stringify(
+    {
+      rows,
+      honest: { native: nativeHonest, flow: flowHonest, total: both.length },
+      lied: { native: nativeLied.map(row => row.name), flow: flowLied.map(row => row.name) },
+      caught: flowCaught.map(row => row.name),
+      falseAlarm: flowFalseAlarm.map(row => row.name),
+    },
+    null,
+    2,
+  )}\n`,
+  'utf8',
+)
 console.log(`\n结果写进 ${RESULTS}`)
