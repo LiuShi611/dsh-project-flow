@@ -317,7 +317,8 @@ export async function panelReportOf(watch, name) {
         }
       : tallyAssertions(fromFile),
     // 挂掉的命令：权威记录里带了明细就用它，否则退回从报告里读。
-    failed: haveAuthority && Array.isArray(authoritative.failed) ? authoritative.failed.slice(0, 40) : failedOf(fromFile),
+    failed:
+      haveAuthority && Array.isArray(authoritative.failed) ? authoritative.failed.slice(0, 40) : failedOf(fromFile),
     // 面板要能区分「这份数是命令跑出来的」还是「从报告里读回来的」。
     source: haveAuthority ? 'state.json（插件跑的退出码）' : 'QA_Report.md（报告里写的）',
   }

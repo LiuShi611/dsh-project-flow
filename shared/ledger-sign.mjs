@@ -120,7 +120,10 @@ export function signLedgerEntry(entry) {
 
 /** 用给定密钥算签名。验签那条路要靠它避免「顺手建密钥」。 */
 function macOf(entry, key) {
-  const mac = createHmac('sha256', key).update(canonicalOf(entry)).digest('hex').slice(0, SIG_BYTES * 2)
+  const mac = createHmac('sha256', key)
+    .update(canonicalOf(entry))
+    .digest('hex')
+    .slice(0, SIG_BYTES * 2)
   return `${SIG_VERSION}:${mac}`
 }
 

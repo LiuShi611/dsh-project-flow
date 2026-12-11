@@ -3,7 +3,7 @@
  */
 import { join, isAbsolute, relative, resolve } from 'node:path'
 import { mkdirSync, appendFileSync, readFileSync, existsSync, writeFileSync } from 'node:fs'
-import { readFile, rm } from 'node:fs/promises'
+import { rm } from 'node:fs/promises'
 import { fileSha256, messageOf, nowIso, stateDir, stripBom } from '../shared/util.mjs'
 import { anySignedEntry, signLedgerEntry, verifyLedgerEntry } from '../shared/ledger-sign.mjs'
 import { createLogger } from '../shared/logger.mjs'
@@ -193,8 +193,7 @@ function deleteVerdict({ entry, currentSha, inTree, commitResolved, excluded, wh
     return {
       action: 'blocked',
       note:
-        `路径在快照排除目录内（${why}），快照里永远不会有它，` +
-        '不能据此推断「写入前不存在」；要删请自己确认后手删',
+        `路径在快照排除目录内（${why}），快照里永远不会有它，` + '不能据此推断「写入前不存在」；要删请自己确认后手删',
     }
   }
   if (!commitResolved) {

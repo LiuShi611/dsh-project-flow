@@ -101,7 +101,7 @@ git 也只放行九个只读子命令。细节见 [CHECKS.md](CHECKS.md#非-stri
 | `runner/tools/rollback.mjs: create` | 320 |
 | `host/codex.mjs: createCodexCtx` | 273 |
 | `issues/issue.mjs: mergeIssueRounds` | 255 |
-| `runner/tools/execute-run.mjs: createExecuteRun` | 244 |
+| `runner/tools/execute-run.mjs: createExecuteRun` | 245 |
 | `runner/stage.mjs: attemptOnce` | 235 |
 | `bin/flow.mjs: cmdRun` | 217 |
 
@@ -111,7 +111,7 @@ git 也只放行九个只读子命令。细节见 [CHECKS.md](CHECKS.md#非-stri
 
 上表也因此动了几行：`runStage` 349→365、`runner/tools/run.mjs: create` 311→335（并发名额那段）、`runner/tools/rollback.mjs: create` 298→320（batchId 参数与校验）。`issues/issue.mjs: mergeIssueRounds` 是新进榜的（255 行，互斥检测与编号收敛），`evidence.mjs: buildEvidence` 掉出前十。都不是新增大函数，是这一批改动落到了本来就大的函数里。
 
-2026-12-11 三战那一批（S1 安全收口）又动了两处：`runner/tools/execute-run.mjs: createExecuteRun` 242→244（守护器那段提成模块级函数 `makeWatchdog`，把「非法预算会让整个项目起不来」这个输入接住）。这是净增行——拆出去的那段还不够抵消调用处那一行，如实记在这里。
+2026-12-11 三战那一批（S1 安全收口）又动了两处：`runner/tools/execute-run.mjs: createExecuteRun` 242→245（守护器那段提成模块级函数 `makeWatchdog`，把「非法预算会让整个项目起不来」这个输入接住，外加 biome 重排后多两行）。这是净增行——拆出去的那段还不够抵消调用处那一行，如实记在这里。
 
 ### 返工上限用尽但质检判了 PASS，仍会停机
 

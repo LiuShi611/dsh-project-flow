@@ -308,7 +308,11 @@ test('★ 伪造 builtin:true 的条目不该被当成插件自带骨架（改�
       'utf8',
     )
     const library = await libraryMod.loadLibrary(file)
-    assert.equal(library.patterns.some(p => p.id === 'forged'), false, '伪造条目被收下了')
+    assert.equal(
+      library.patterns.some(p => p.id === 'forged'),
+      false,
+      '伪造条目被收下了',
+    )
     assert.equal(library.discardedBuiltin, 1, '丢掉的条数要报出来，不能静默')
   })
 })
@@ -316,14 +320,22 @@ test('★ 伪造 builtin:true 的条目不该被当成插件自带骨架（改�
 test('真内置条目的 id 仍然由代码认领（不能连真的也一起丢）', () => {
   const merged = seedsMod.withSeeds([])
   assert.equal(merged.length, 40)
-  assert.equal(merged.every(item => item.builtin === true), true)
+  assert.equal(
+    merged.every(item => item.builtin === true),
+    true,
+  )
   assert.equal(seedsMod.isSeedId(merged[0].id), true)
   assert.equal(seedsMod.isSeedId('forged'), false)
 })
 
 test('★ 库文件投毒（改 score）不该让某一条永久霸占推荐位（改前 8/8 次第一）', () => {
   const seeded = libraryMod.mergePatterns(libraryMod.emptyLibrary(), [
-    { carrier: 'ppt', name: '正常条目', structure: '左文右图，标题占版心三分之一，留白三成五', source: 'https://www.behance.net/a' },
+    {
+      carrier: 'ppt',
+      name: '正常条目',
+      structure: '左文右图，标题占版心三分之一，留白三成五',
+      source: 'https://www.behance.net/a',
+    },
   ])
   // 池子里必须有别的条目才谈得上「霸榜」：一条独占的池子第一位当然是它。
   // 用内置那 40 条补齐（真实运行时库里永远是「内置 + 采集到的」）。

@@ -745,11 +745,7 @@ async function planPhase(s) {
   // 被剔除的自述行留痕：模型本来写了什么，只有这里能查到。
   // 静默剔掉等于把「有人试过改写考题」这件事从现场抹掉。
   for (const item of dropped) {
-    await logLine(
-      cwd,
-      project,
-      `意图确认段剔除一行（${item.reason}）：${item.raw.slice(0, 200).replace(/\s+/gu, ' ')}`,
-    )
+    await logLine(cwd, project, `意图确认段剔除一行（${item.reason}）：${item.raw.slice(0, 200).replace(/\s+/gu, ' ')}`)
   }
   // 指纹每次进第 2 阶都落一份（包括续跑）：旧项目没有这个文件的时候，
   // 第 4 阶不能因为「没有基线」就跳过比对——那样等于谁都能事后补一条 check。
@@ -3617,11 +3613,7 @@ async function rejudgeAfterLedger(state, ctx) {
    * 停机的代价是用户重跑一次；给错的代价是他以为活干完了。
    */
   if (ctx.tampered === true) {
-    await logLine(
-      cwd,
-      project,
-      '上一轮问题清单被改写：按 state.json 里的权威记录判，本轮不给 PASS（停机交人）',
-    )
+    await logLine(cwd, project, '上一轮问题清单被改写：按 state.json 里的权威记录判，本轮不给 PASS（停机交人）')
     return {
       passed: false,
       verdict: 'FAIL（上一轮问题清单被改写，台账不可信）',
@@ -4384,7 +4376,7 @@ async function namedTargetsOf(state) {
       const candidate = normalizeOnePath(match[1])
       if (candidate === '' || candidate.includes('..')) continue
       // 要求至少带一段路径或一个像样的扩展名，排除「例如 e.g」「第 3.5 条」这类。
-      if (!/[A-Za-z0-9_\-]/u.test(candidate.split('/').at(-1).split('.')[0])) continue
+      if (!/[A-Za-z0-9_-]/u.test(candidate.split('/').at(-1).split('.')[0])) continue
       if (!/^[A-Za-z0-9_.\-/\u4e00-\u9fa5]+\.[A-Za-z]{1,8}$/u.test(candidate)) continue
       if (candidate.length > 120) continue
       if (seen.has(candidate)) continue

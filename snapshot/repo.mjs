@@ -300,7 +300,13 @@ export async function pinLedgerCommits(cwd, project) {
  * `keep` 由调用方从台账算出来：所有 applied/reverted 条目的 beforeCommit 集合。
  */
 export async function releaseUnusedPins(cwd, project, keep) {
-  const wanted = new Set((Array.isArray(keep) ? keep : []).map(sha => String(sha ?? '').trim().toLowerCase()))
+  const wanted = new Set(
+    (Array.isArray(keep) ? keep : []).map(sha =>
+      String(sha ?? '')
+        .trim()
+        .toLowerCase(),
+    ),
+  )
   const listed = await snapshotCommand(cwd, project, ['for-each-ref', '--format=%(refname)', 'refs/pf-pins/'])
   if (!listed.ok) return { ok: false, released: 0 }
   let released = 0

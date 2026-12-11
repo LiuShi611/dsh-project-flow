@@ -298,7 +298,10 @@ const PLACEHOLDER_HOSTS = [
 
 /** 主机名是不是保留/占位域名。 */
 function isPlaceholderHost(host) {
-  const name = String(host ?? '').trim().toLowerCase().replace(/\.$/u, '')
+  const name = String(host ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\.$/u, '')
   if (name === '') return true
   // 本机地址：127.0.0.0/8、0.0.0.0、::1
   if (name === '0.0.0.0' || name === '::1' || name === '[::1]') return true

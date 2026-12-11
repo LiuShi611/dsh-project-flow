@@ -188,7 +188,8 @@ export function createExecuteRun(ctx, rt) {
     // 现在同一个进程里、同一个 budgetUsd 的项目加入同一个池；判断时既看自己
     // 那份（单项目别超），也看池子总量（加起来别超）。收工时 dispose 会退出池子，
     // 下一个项目不会背着前面已经花掉的钱。
-    const watchdog = settings.watchdogEnabled === false ? undefined : makeWatchdog(cwd, project, settings, priceTableNow)
+    const watchdog =
+      settings.watchdogEnabled === false ? undefined : makeWatchdog(cwd, project, settings, priceTableNow)
     watchdog?.setWindows({
       plan: settings.silentMsPlan,
       build: settings.silentMsBuild,

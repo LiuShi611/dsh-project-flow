@@ -123,7 +123,8 @@ export function textOf(output) {
  * 的语义了。窗口从上一个块的结束位置起算，避免把结论块的正文算进引导语里
  * （「结论 FAIL」这几个字出现在上一块里，不该让下一块被误判成示例）。
  */
-const EXAMPLE_HINT = /(示例|样例|例子|格式参考|输出格式|格式说明|这样写|照这个格式|长这样|模板|example|e\.g\.|sample|format)/iu
+const EXAMPLE_HINT =
+  /(示例|样例|例子|格式参考|输出格式|格式说明|这样写|照这个格式|长这样|模板|example|e\.g\.|sample|format)/iu
 
 function looksLikeExample(text, blockStart, floorAt) {
   const from = Math.max(floorAt, blockStart - 200)
@@ -215,7 +216,12 @@ export function parseJsonBlock(text, marker) {
   const distinct = new Set(source_.map(key))
   if (distinct.size > 1) {
     // 保守取 FAIL：任何一个块说是 FAIL，就不能给 PASS。
-    const failOne = source_.find(item => String(item?.[marker] ?? '').trim().toUpperCase() === 'FAIL')
+    const failOne = source_.find(
+      item =>
+        String(item?.[marker] ?? '')
+          .trim()
+          .toUpperCase() === 'FAIL',
+    )
     if (failOne !== undefined) {
       return { ...failOne, __conflicts: source_.map(key) }
     }
@@ -307,10 +313,7 @@ export function safeIntentLine(line) {
   if (OVERRIDE_INTENT.test(oneLine) === true) return { text: '', dropped: true, reason: '含绕过要求的指令' }
 
   // 字段名打散：`- req:` / `cmd:` 这些长得像判据字段，正文里不该出现。
-  const text = oneLine.replace(
-    /(^|[\s(（])(-\s*)?(req|cmd|exit|checkExit|check)\s*:/giu,
-    '$1$2$3（自述）:',
-  )
+  const text = oneLine.replace(/(^|[\s(（])(-\s*)?(req|cmd|exit|checkExit|check)\s*:/giu, '$1$2$3（自述）:')
   return { text, dropped: false, reason: '' }
 }
 
@@ -366,7 +369,9 @@ export function openIssuesSnapshot(issues) {
   const list = Array.isArray(issues) ? issues : []
   return list
     .filter(item => {
-      const status = String(item?.status ?? '').trim().toLowerCase()
+      const status = String(item?.status ?? '')
+        .trim()
+        .toLowerCase()
       return status !== 'closed' && status !== 'resolved' && status !== 'invalid'
     })
     .map(item => ({

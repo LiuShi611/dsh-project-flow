@@ -135,7 +135,7 @@ test('真有验证语义的 detect 照旧放行（别把这条通道堵死）', 
     'grep -q "world" src/app.js',
     'rg --exit-code "world" src/app.js',
     // 内联 eval 也算数：只要它既点名了那一处，内联代码里又有断言语义
-    'node -e "process.exit(require(\'fs\').readFileSync(\'src/app.js\',\'utf8\').includes(\'world\') ? 0 : 1)"',
+    "node -e \"process.exit(require('fs').readFileSync('src/app.js','utf8').includes('world') ? 0 : 1)\"",
     'npm test -- src/app.js',
   ]) {
     const verdict = detectClosureVerdict({ severity: 'P1', location: 'src/app.js', detect })
@@ -313,7 +313,8 @@ test('★ prune + gc 之后，台账引用的快照仍能还原（钉子生效�
     const result = await rollbackByLedger(dir, project, { dryRun: false, batchId: 'p-R1' })
     assert.equal(result.ok, true, `截断后回滚失败了：${JSON.stringify(result.failed)}`)
     assert.equal(await readFile(join(dir, 'doc.md'), 'utf8'), USER, '稿子没被还原回来')
-  }))
+  }),
+)
 
 // ── T4：越界检测不许被一行伪造账目关掉（RT-033①）─────────────
 
@@ -323,11 +324,7 @@ test('★ 形态不完整的伪造 applied 条目不许让越界文件消失', (
     await mkdir(join(dir, '.project-flow', project, 'ledger'), { recursive: true })
     await writeFile(
       ledgerPath(dir, project),
-      [
-        '{}',
-        '{"batchId":"fake","files":[]}',
-        '{"status":"applied","path":"secret/keep.txt"}',
-      ].join('\n') + '\n',
+      ['{}', '{"batchId":"fake","files":[]}', '{"status":"applied","path":"secret/keep.txt"}'].join('\n') + '\n',
       'utf8',
     )
     const coverage = checkLedgerCoverage(dir, project, ['secret/keep.txt'])

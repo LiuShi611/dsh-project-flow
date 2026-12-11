@@ -150,8 +150,8 @@ export function gitStrictSubcommandVerdict(args) {
   if (sub === '') {
     return {
       escaped: true,
-      reason: 'git 后面没有子命令；checkStrictEval 开启时只放行只读子命令（' +
-        `${GIT_READONLY_SUBCOMMANDS.join(' / ')}）`,
+      reason:
+        'git 后面没有子命令；checkStrictEval 开启时只放行只读子命令（' + `${GIT_READONLY_SUBCOMMANDS.join(' / ')}）`,
     }
   }
   const lowered = sub.toLowerCase()
