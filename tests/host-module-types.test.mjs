@@ -31,12 +31,22 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isSourceCheckout } from './paths.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const LIVE_DIR = join(HERE, '..')
+
+/**
+ * 这一套验的是「源码仓库里的依赖声明齐不齐」。
+ *
+ * `tsconfig.json` 和 `types/` 按设计不进发布包（`check-pack.mjs` 明确禁止），
+ * 所以包里没有可查的对象。跟 `scripts/typecheck.mjs` 在包里时的口径一致：
+ * 没有可查的对象不是失败，但要说明白，而不是悄悄跳过。
+ */
+const SOURCE_ONLY = '这条要在源码仓库里才有对象可查（包里没有 tsconfig.json / types/），当前是对着发布包跑的'
 
 /** 不参与扫描的目录：第三方、测试、跑测试时留下的产物。 */
 const SKIP_DIRS = new Set(['node_modules', '.git', 'soak-reports', 'coverage', 'results'])
@@ -156,9 +166,20 @@ function specifiersOf(source) {
   return found
 }
 
-/** tsconfig 的 exclude 里那些文件——本机调试用的、不参与门禁的。 */
+/**
+ * tsconfig 的 exclude 里那些文件——本机调试用的、不参与门禁的。
+ *
+ * 包里没有 tsconfig.json（`check-pack.mjs` 明确禁它），这时返回空集：
+ * 「一个文件都不排除」。排除清单只影响扫不扫本机调试脚本，不影响判据
+ * 本身——少排一个文件最多多扫出一行 import，不会把真问题放过去。
+ */
 function tsconfigExcludes() {
-  const raw = readFileSync(join(LIVE_DIR, 'tsconfig.json'), 'utf8')
+  let raw
+  try {
+    raw = readFileSync(join(LIVE_DIR, 'tsconfig.json'), 'utf8')
+  } catch {
+    return new Set()
+  }
   const json = JSON.parse(
     raw
       .split('\n')
@@ -223,6 +244,15 @@ function declaredModules() {
 }
 
 test('源码 import 的每个包，要么能装上，要么在 types/ 里声明过', () => {
+  // 判据的右半边是「types/ 里有没有声明」。包里压根没有 types/（按设计
+  // 不进包），那就没有可对照的声明表——无从判断，说明白而不是判红。
+  //
+  // 注意这里只放过「整张表都不在」这一种情形。types/ 在、某一条缺，仍然判红。
+  if (declaredModules().size === 0 && !existsSync(join(LIVE_DIR, 'types'))) {
+    assert.ok(true, SOURCE_ONLY)
+    return
+  }
+
   const imported = importedPackages()
   const declared = declaredPackages()
   const modules = declaredModules()
@@ -248,6 +278,11 @@ test('源码 import 的每个包，要么能装上，要么在 types/ 里声明�
 })
 
 test('types/ 里没有发霉的声明（声明了却没人 import）', () => {
+  // 同上：包里没有 types/，「一条声明都没有」和「声明表不存在」得分开看。
+  if (!existsSync(join(LIVE_DIR, 'types'))) {
+    assert.ok(true, SOURCE_ONLY)
+    return
+  }
   const imported = importedPackages()
   const modules = declaredModules()
   const stale = [...modules].filter(name => !imported.has(name))
@@ -255,6 +290,10 @@ test('types/ 里没有发霉的声明（声明了却没人 import）', () => {
 })
 
 test('宿主模块的声明写在 types/host.d.ts 里，跟 react 那份分开', () => {
+  if (!isSourceCheckout()) {
+    assert.ok(true, SOURCE_ONLY)
+    return
+  }
   // 分开放的理由是给读的人看：client.d.ts 是浏览器端、host.d.ts 是宿主进程端。
   // 两者混在一起，下次找「这个宿主模块在哪声明」得从头翻。
   const modules = declaredModules()
@@ -268,6 +307,10 @@ test('宿主模块的声明写在 types/host.d.ts 里，跟 react 那份分开',
 })
 
 test('typecheck 的 include 覆盖 types/（否则声明了 tsc 也看不见）', () => {
+  if (!isSourceCheckout()) {
+    assert.ok(true, SOURCE_ONLY)
+    return
+  }
   const tsconfig = JSON.parse(
     readFileSync(join(LIVE_DIR, 'tsconfig.json'), 'utf8')
       .split('\n')

@@ -179,3 +179,30 @@ export function checkDependencies() {
   )
   return false
 }
+
+/**
+ * 这一套验的是不是「源码仓库」而不是「发布包」。
+ *
+ * 有些门禁对象**只存在于源码仓库**，从来不发到包里：
+ *
+ *   - `tsconfig.json` / `types/`：`check-pack.mjs` 明确禁止它们进包（工程门禁
+ *     配置对装包的人没意义），所以包里没有；
+ *   - `scripts/check-arch.mjs`：`files` 里只收 `typecheck.mjs` 和 `soak.mjs`，
+ *     架构扫描脚本不进包；
+ *   - `docs/KNOWN_ISSUES.md` 的大函数表：它记的是源码仓库里的函数体量。
+ *
+ * 这些断言在包里必然失败——不是代码坏了，是**验的对象不在这儿**。
+ * 但包又是自带 `tests/` 的，用户解压后应该能 `node tests/run-all.mjs` 验自己，
+ * 所以不能靠「包里不跑这几套」来回避，那样 README 说的「包里和仓库里
+ * 跑出来是同一份」就成了空话。
+ *
+ * 判据不能是 `existsSync('tsconfig.json')` 这种单点——换个缺文件就漏了。
+ * 这里看的是「源码仓库专属的那组东西」在不在齐：齐了才算源码仓库。
+ *
+ * 注意这不是「跳过验证」：判断本身是断言的一部分，两套走哪条路都要有明确
+ * 交代（见 `tests/pack-types.test.mjs` 里那条「包里这几套会自己降级而不是红」）。
+ */
+export function isSourceCheckout() {
+  const sourceOnly = ['tsconfig.json', join('types', 'host.d.ts'), join('docs', 'KNOWN_ISSUES.md')]
+  return sourceOnly.every(rel => existsSync(join(LIVE_DIR, rel)))
+}

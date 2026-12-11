@@ -108,8 +108,23 @@ test('源码仓库里 typecheck 真跑 tsc（缺输入那条降级不会把真�
 
 // ── 三、prepublishOnly 不许引用包里没有的东西 ───────────────
 
+/**
+ * `prepublishOnly` 只在源码仓库里存在——npm 发布时会把它从 package.json
+ * 里剥掉（钩子已经执行完了，留着没意义）。所以装好的包里这个字段是
+ * `undefined`，两条断言在那儿没有可查的对象。
+ *
+ * 这不是「跳过验证」：包里那条 `prepublishOnly 不存在` 本身也要断言，
+ * 不然「剥掉了」和「本来就没写」分不出来。
+ */
+const SOURCE_ONLY = '这条要在源码仓库里才有对象可查（包里 prepublishOnly 已被 npm 剥掉），当前是对着发布包跑的'
+
 test('prepublishOnly 的每一步都能在源码仓库里跑（不许挂一个只对某台机器有效的命令）', () => {
-  const steps = String(pkg.scripts.prepublishOnly ?? '')
+  if (pkg.scripts.prepublishOnly === undefined) {
+    // 装好的包：npm 已经把这个钩子剥掉了，它没机会再跑第二遍
+    assert.ok(true, SOURCE_ONLY)
+    return
+  }
+  const steps = String(pkg.scripts.prepublishOnly)
     .split('&&')
     .map(part => part.trim())
     .filter(part => part !== '')
@@ -122,7 +137,29 @@ test('prepublishOnly 的每一步都能在源码仓库里跑（不许挂一个�
 })
 
 test('prepublishOnly 里包含新加的架构门禁', () => {
+  if (pkg.scripts.prepublishOnly === undefined) {
+    assert.ok(true, SOURCE_ONLY)
+    return
+  }
   assert.match(String(pkg.scripts.prepublishOnly), /check:arch/u, 'prepublishOnly 没跑 check:arch，那架构门禁就没人盯')
+})
+
+test('装好的包里 prepublishOnly 确实被剥掉了（不是「本来就没写」）', () => {
+  // 上一条在包里会走降级分支。降级不能只靠「字段是 undefined」——真有人
+  // 手滑删了源码仓库的 prepublishOnly，包里也是 undefined，两件事分不出来。
+  // 所以这里反过来验：源码仓库里它必须在，包里它必须不在。
+  //   源码仓库（有 tsconfig.json）→ prepublishOnly 必须有
+  //   发布包（没有 tsconfig.json）→ prepublishOnly 必须没有
+  const isSource = existsSync(join(LIVE_DIR, 'tsconfig.json'))
+  if (isSource) {
+    assert.equal(
+      typeof pkg.scripts.prepublishOnly,
+      'string',
+      '源码仓库里 prepublishOnly 不见了——发版前那串门禁就没人跑',
+    )
+  } else {
+    assert.equal(pkg.scripts.prepublishOnly, undefined, '装好的包里还留着 prepublishOnly——那是 npm 该剥掉的东西')
+  }
 })
 
 // ── 四、门禁配置不许漏进包 ──────────────────────────────────
