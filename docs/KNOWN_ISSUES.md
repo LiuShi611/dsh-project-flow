@@ -99,11 +99,13 @@ git 也只放行九个只读子命令。细节见 [CHECKS.md](CHECKS.md#非-stri
 | `runner/stage.mjs: runStage` | 365 |
 | `runner/tools/run.mjs: create` | 335 |
 | `runner/tools/rollback.mjs: create` | 320 |
+| `bin/flow.mjs: cmdRun` | 281 |
 | `host/codex.mjs: createCodexCtx` | 273 |
 | `runner/tools/execute-run.mjs: createExecuteRun` | 268 |
 | `flow.schema.mjs: validateFlow` | 258 |
 | `issues/issue.mjs: mergeIssueRounds` | 255 |
-| `runner/stage.mjs: attemptOnce` | 235 |
+
+**0.16.2 换了两个名字**：`bin/flow.mjs: cmdRun` 从 268 涨到 281（新增了参数校验和恒真判据两道闸），把 `runner/stage.mjs: attemptOnce`（235）挤出了前十。这次涨的是真加进去的检查，不是顺手堆的代码——`validateArgs` 和恒真预检都抽成了独立函数，`cmdRun` 里只剩调用。
 
 **为什么这次没顺手拆**：那一批的每一行改动都配了回归测试，拆大函数是纯重构、不改变行为。两件事混在一批里，返工时说不清红的是重构引入的还是修复引入的。`node scripts/check-arch.mjs --list` 会把它们按体量列出来，下次动手前先看这张表。
 

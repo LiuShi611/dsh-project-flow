@@ -4,6 +4,117 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
 这里放当前主版本线（0.16.x）的完整记录。上一代往下的 28 个版本在 [docs/CHANGELOG_ARCHIVE.md](docs/CHANGELOG_ARCHIVE.md)，按版本号搜。
 
+## [0.16.2] - 2026-12-12
+
+### 一、`flow init` 生成的模板里有一条恒真判据
+
+**为什么**：模板第 1 条判据写的是 `node -e "process.exit(0)"`。它跟「健康检查接口做出来了没有」毫无关系——不管代码写成什么，那条命令都退出 0。用户照着模板改一半就 `flow run`，第 1 条要求拿到的 PASS 是命令自带的。
+
+这是这套东西最不能出的错。**假通过比没判据更糟**：没判据至少报告里写着「未验证」，假通过会被当成验过了，而用户没有任何办法从报告上把它辨认出来。
+
+**实锤**：
+
+```
+$ flow init
+$ cat task.json | grep check
+    "check": "node -e \"process.exit(0)\"",     ← 恒真
+$ flow run --dry-run
+（0.16.1：一路放行，跑到第 4 阶给 PASS）
+```
+
+**改了什么**：三层。
+
+1. **模板换成恒假占位**：`node -e "throw new Error('ReplaceMe')"`。占位没换就跑，它一定红。写成恒假而不是删掉，是因为删掉会退化成「这条没判据」——从「假通过」变成「未验证」是好转，但仍然没告诉用户这里该填东西。
+2. **新增 `checks/tautology.mjs`**：判定「一条命令有没有一个能让它退非 0 的世界」。五层：剥包运行器（`npx --yes true` 里真正跑的是 `true`）→ 确凿恒真的命令名（`true` / `:` / `echo` / `ls` / `cat` / `sleep` …）→ 常量退出码（`exit 0`）→ 内联代码剥掉 `process.exit(N)` 后还剩什么 → 有没有断言语义/跑测试/跑判据脚本。**只在 confident 时判恒真**：`node check.mjs` 这种看不到内容的判据脚本一律放行，因为把「看不出来」当成「恒真」去拦，正常判据会被挡在门外，那个代价更高。
+3. **两处入口都接上**：`flow run` 在起子会话之前拦；`project_run` 在 `planPhase` 最开头停——**一个子会话都不起**。第二处是重点：`project_run` 才是主入口，模型给你写 `checks:[{req:1,check:'true'}]` 时，CLI 那道闸根本不在路上。
+
+判据本身不放宽的地方：`if (r.status !== 'ok') process.exit(1)` 不是恒真——它有一个退 1 的世界。判定器先剥掉 `process.exit(N)` 再看剩下什么，剩下比较或断言就是真判据。
+
+**测试**：`tests/p0-fixes.test.mjs` 五条（模板不带恒真判据、占位是恒假的、占位没换被拦、手写恒真被拦、真判据不误拦）；`tests/tautology-flow.test.mjs` 六条（流水入口停、`node -e "process.exit(0)"` 停、内联判据停、停下时不留 `Requirement.md`、真判据照常跑、`allowUnverified` 放行）。
+
+### 二、四个命令行参数列了允许值，却从不校验
+
+**为什么**：帮助里把 `--sandbox` 的三个值写得很清楚，解析时一个都没验。`--sandbox banana` 会原样递给 codex，报错发生在子会话里，长得像「codex 挂了」。更糟的是 `--lang`：`flow run --lang en` 被接受、跑完给你一份中文报告，因为**只有 `cmdReport` 读过这个参数**，`run` 那条路上一个字没读。
+
+`--max-rework -1` 也没被拒——`Number('-1')` 是 -1，返工上限变成负数，循环一次都不进；`--max-rework abc` 变成 `NaN`，`rework > NaN` 恒为 false，表现和「不限次」撞在一起。
+
+**实锤**：
+
+```
+$ flow run --sandbox banana
+（0.16.1：一路跑到起 codex，报错说 sandbox 模式不认识）
+$ flow run --lang en
+（0.16.1：接受，输出全中文——帮助里写着「只影响报告与账单的措辞」）
+$ flow run --max-rework -1
+（0.16.1：接受，rework > -1 一开始就成立）
+```
+
+**改了什么**：`validateArgs(args)` 在 `main()` 里对所有子命令跑一遍，枚举和数字**解析期直接报错**，不静默回退：
+
+- `--sandbox` 只认 `read-only` / `workspace-write` / `danger-full-access`
+- `--mode` 只认 `safe` / `quick` / `lite`
+- `--lang` 只认 `zh-CN` / `en`（`normalizeLocale` 兜底退回中文是「认不出来时别崩」，不是「接受任意值」——命令行上得像这样当场拒）
+- `--format` 只认 `md` / `markdown` / `html` / `json`
+- `--max-rework` 必须是 ≥ 0 的整数
+
+`--lang` 同时接进 `configure()`：`run` 的报告和账单现在真的会跟着它走。没显式给就不传，让 `settingsOf()` 按配置文件来——传一个默认值进去会把配置里的 `en` 压成中文。
+
+**测试**：`tests/p0-fixes.test.mjs` 五条：`--sandbox` 乱给被拒且三个合法值不被误拒、`--max-rework` 的 `-1`/`abc`/`1.5` 被拒而 `0` 放行、`--lang` 四种写错被拒、`--lang en` 在 report 上真出英文、`--mode`/`--format` 同样在解析期校验。
+
+### 三、README 和 SECURITY 的隐私说明跟实际行为不一致
+
+**为什么**：原话是「纯本地运行，不起外部请求、不上传代码或数据」。这句话不算撒谎——插件本身确实不联网——但它把两件真事盖住了：
+
+- **子会话读到的文件内容会发给模型服务**。实施段要改代码就得先读代码，读到的内容随 prompt 发到你配的那个 provider 的接口。
+- **开了审美采集，模型可能联网**。`aestheticSearch` 默认 `auto`，审美这一维启用时 prompt 会提示模型用 `web_search` / `web_fetch` 去参考现成设计。
+
+读者会把它理解成「我的代码不出本机」。那是错的。
+
+**实锤**：
+
+```
+$ grep -n "不上传代码或数据" README.md
+11:纯本地运行，不起外部请求、不上传代码或数据。
+$ grep -n "aestheticSearch" config/defaults.mjs
+33:  aestheticSearch: 'auto',
+```
+
+**改了什么**：README 首屏那句重写成两半分——「插件本身不发任何请求：没有遥测、没有崩溃上报、没有版本检查回连」，紧接着「但它要指挥模型干活，所以数据会经过你配的那个模型服务」。**真话一句没删**（没有遥测是真的），只是把范围说准。
+
+SECURITY.md 那段展开成三条：子会话的文件内容去向、审美采集的可选联网（并给出关掉的办法：设成 `off`）、判据命令的数据留存。最后加一句「能决定数据出不出去的是你的模型路由配置，不是这个插件的开关」。
+
+**测试**：`tests/p0-fixes.test.mjs` 四条：README 不再有那两句绝对化表述、说清了「插件不发但模型会」、SECURITY 里那条原本就写准的「子会话拿到的上下文」没被删掉、审美采集的联网说明在。
+
+### 四、发布脚本契约不一致
+
+**为什么**：两处。一是 `package.json` 的 `scripts` 里写着 `check:arch` / `check:pack`，而 `files` 白名单里没有那两个脚本——装包的人敲 `npm run check:arch` 得到「文件不存在」。二是 `SECURITY.md` 和 `docs/TROUBLESHOOTING.md` 都提到一个 `prepare` 脚本「会改 `bin/flow.mjs` 的权限位」，而 `package.json` 里**从来没有过** `prepare`。
+
+**实锤**：
+
+```
+$ npm pack && tar -tzf dsh-project-flow-0.16.1.tgz | grep scripts/
+package/scripts/soak.mjs
+package/scripts/typecheck.mjs
+                                    ← check-arch.mjs / check-pack.mjs 不在
+$ node -p "require('./package.json').scripts.prepare"
+undefined                           ← 文档说的那个脚本不存在
+```
+
+**改了什么**：两边都按「发出去」修，而不是按「删掉」：
+
+- **两个脚本进包**：`scripts/check-arch.mjs` 和 `scripts/check-pack.mjs` 加进 `files`，并从 `check-pack.mjs` 自己的禁项表里拿掉。它们都只读、都能对任何目录跑，本来就不是发版专属——`check-arch` 在装好的包里扫的是同一份代码，结果和源码仓库一致。
+- **`prepare` 从文档里删掉**，并说清它从来没存在过。`docs/TROUBLESHOOTING.md` 那条「pnpm 问 Ignored build scripts」改成「这个包没有任何 install 脚本，可以直接忽略」——那是真的，而且比让人去改 `.npmrc` 省事。
+
+**测试**：`tests/p0-fixes.test.mjs` 三条：`package.json` 里每个 `check:*` 要么脚本在 `files` 里、要么 `docs/MAINTAINERS.md` 点名说了它只在源码仓库有效；文档提到的 npm 生命周期钩子都真的存在（并且能区分「在澄清它不存在」和「在声称它有」）；`package.json` 里没有 `prepare` 且文档不假装有。
+
+---
+
+这一版测试从 82 套加到 **84 套**（新增 `p0-fixes`、`tautology-flow`）。架构门禁 701 → **710 个函数**。
+
+`docs/MAINTAINERS.md` 那张「哪些门禁只在源码仓库有效」的表跟着改了三行：`check:arch` / `check:pack` 从「文件不存在」变成「能跑」，另加一句说清它们 0.16.2 起进包。
+
+---
+
 ## [0.16.1] - 2026-12-11
 
 ### 一、本机全绿、CI 全红：`tsc` 的绿灯是环境凑出来的

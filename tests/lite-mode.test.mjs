@@ -157,7 +157,9 @@ async function run({
 test(
   'lite 不派规划、不派质检：只起实施一个子会话',
   async () => {
-    const { seen } = await run({ checkCmd: 'process.exit(0)' })
+    const { seen } = await run({
+      checkCmd: "const t=require('fs').readFileSync('src.txt','utf8'); if(!t.includes('world')) process.exit(1)",
+    })
     assert.equal(seen.length, 1, `lite 只该起一次子会话，实际起了 ${seen.length} 次：${seen.join(' / ')}`)
     assert.match(seen[0], /实施/u)
   },
@@ -168,7 +170,10 @@ test(
   '对照：safe 起三次子会话（规划 / 实施 / 质检）',
   async () => {
     // 这条不是多余——没有它，上面那条「只起一次」可能只是因为整条流水没跑起来。
-    const { seen } = await run({ deliveryMode: 'safe', checkCmd: 'process.exit(0)' })
+    const { seen } = await run({
+      deliveryMode: 'safe',
+      checkCmd: "const t=require('fs').readFileSync('src.txt','utf8'); if(!t.includes('world')) process.exit(1)",
+    })
     assert.equal(seen.length, 3, `safe 该起三次，实际 ${seen.length} 次：${seen.join(' / ')}`)
     assert.ok(
       seen.some(label => /规划/u.test(label)),
@@ -187,7 +192,9 @@ test(
 test(
   'lite + 判据全过：outcome 是 passed，证据包口径是 requirement_checks',
   async () => {
-    const { result, evidence } = await run({ checkCmd: 'process.exit(0)' })
+    const { result, evidence } = await run({
+      checkCmd: "const t=require('fs').readFileSync('src.txt','utf8'); if(!t.includes('world')) process.exit(1)",
+    })
     assert.equal(result.outcome, 'passed')
     assert.equal(result.verification, 'verified')
     assert.equal(evidence.requirement_met, true)
@@ -259,7 +266,10 @@ test(
 test(
   'lite + 改动超过 5 个文件：劝一句切回 safe，但仍然照常收尾',
   async () => {
-    const { result, nextStep } = await run({ checkCmd: 'process.exit(0)', filesToWrite: 7 })
+    const { result, nextStep } = await run({
+      checkCmd: "const t=require('fs').readFileSync('src.txt','utf8'); if(!t.includes('world')) process.exit(1)",
+      filesToWrite: 7,
+    })
     assert.match(String(result.note), /切回 safe|建议.*safe/u, `note 里没有升级提示：${result.note}`)
     assert.match(nextStep, /safe/u, 'Next_Step.md 里也要留一句——那是唯一收工后还留着的东西')
     // 只劝不拦：这条活本身判据全过，不该因为文件多就被拦下。
@@ -271,7 +281,10 @@ test(
 test(
   'lite + 改动没超阈值：不许无端劝人升级（提示太吵等于没有提示）',
   async () => {
-    const { result } = await run({ checkCmd: 'process.exit(0)', filesToWrite: 1 })
+    const { result } = await run({
+      checkCmd: "const t=require('fs').readFileSync('src.txt','utf8'); if(!t.includes('world')) process.exit(1)",
+      filesToWrite: 1,
+    })
     assert.doesNotMatch(String(result.note), /切回 safe/u, `只改一个文件也在劝升级：${result.note}`)
   },
   { timeout: 40000 },
@@ -280,7 +293,11 @@ test(
 test(
   'safe 模式不出现 lite 的升级提示（那句话只属于轻量模式）',
   async () => {
-    const { result } = await run({ deliveryMode: 'safe', checkCmd: 'process.exit(0)', filesToWrite: 7 })
+    const { result } = await run({
+      deliveryMode: 'safe',
+      checkCmd: "const t=require('fs').readFileSync('src.txt','utf8'); if(!t.includes('world')) process.exit(1)",
+      filesToWrite: 7,
+    })
     assert.doesNotMatch(String(result.note), /轻量模式提示/u, `safe 也冒出了 lite 的提示：${result.note}`)
   },
   { timeout: 40000 },
@@ -293,7 +310,10 @@ test(
   async () => {
     // 加 lite 的时候最容易做的事就是把 quick 的 if 顺手改成「quick 或 lite」，
     // 那会让 quick 在判据没过时也不再派质检。这条钉住它。
-    const { seen } = await run({ deliveryMode: 'quick', checkCmd: 'process.exit(0)' })
+    const { seen } = await run({
+      deliveryMode: 'quick',
+      checkCmd: "const t=require('fs').readFileSync('src.txt','utf8'); if(!t.includes('world')) process.exit(1)",
+    })
     assert.equal(seen.length, 1, `quick + 判据全过该只起实施一个，实际 ${seen.length} 个`)
   },
   { timeout: 40000 },
@@ -321,7 +341,7 @@ test(
     //
     // 命令走脚本文件，不带任何引号——理由见 NODE_SHELL 上面那段。
     const { evidence, probeText } = await run({
-      checkCmd: 'process.exit(0)',
+      checkCmd: "const t=require('fs').readFileSync('src.txt','utf8'); if(!t.includes('world')) process.exit(1)",
       testScript: 'probe.mjs',
       testCommandOf: dir => `${NODE_SHELL} ${join(dir, 'probe.mjs')}`,
       probe: 'probe.txt',

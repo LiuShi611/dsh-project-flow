@@ -80,12 +80,14 @@
 | `npm run typecheck` | 要 `tsconfig.json` + `types/` + 装了 `typescript`。前者在 `files` 里没有，`tsconfig.json` 还是 `scripts/check-pack.mjs` 的禁项 | 报「这是源码仓库的门禁」并列出缺什么，**退出 0** |
 | `npm run lint` | 要 `biome.json` 和 `@biomejs/biome`，两者都不进包 | `biome` 命令不存在 |
 | `npm run format` / `npm run format:check` | 同上 | `biome` 命令不存在 |
-| `npm run check:arch` | 要 `scripts/`，那整棵目录不进包 | 文件不存在 |
-| `npm run check:pack` | 要一个 `.tgz`，本来就是发版时用的 | 报「当前目录没有 .tgz」 |
+| `npm run check:arch` | **脚本在包里**，扫的是当前目录。装好的包里代码是同一份，扫得出同样的结果 | 能跑，结果和源码仓库一致（`--list` 也能用） |
+| `npm run check:pack` | **脚本在包里**，但它要一个 `.tgz` 参数——发版时才知道打哪个包 | 不带参数时报「当前目录没有 .tgz」，带上包路径就能校验 |
 | `npm run soak` | 要跑 8 小时，且要完整源码 | 能跑，但没意义 |
 
 **为什么 `typecheck` 的退出码是 0 而不是 1**：没有可查的对象不等于查了没过。装好的包里跑类型检查得到失败，人会去查自己的代码，而原因跟他无关——那比直接说「这里查不了」更费时间。
 
+**`check:arch` / `check:pack` 0.16.2 起进包了。** 之前 `package.json` 里写着这两个脚本、包里却没有对应文件——装包的人敲 `npm run check:arch` 得到「文件不存在」，那是空承诺。现在两个脚本都在 `files` 里：它们只读、能对任何目录跑，本来就不是发版专属。
+
 `types/` 里那两个 `.d.ts`（`client.d.ts` 的 react 存根、`domain.d.ts` 的形状）的读者是 `tsc --noEmit`，不是装包的人：包对外只暴露 `index.js`、`core.mjs`、`client.js` 三个入口，没有一个走 `.d.ts`。所以没把它们塞进 `files`。
 
-`prepublishOnly` 链着 lint / format:check / typecheck / check:arch / bench / test。这条链只在源码仓库里跑（`npm publish` 就是从源码仓库发的），所以上面那些「包里缺输入」不会影响发版。
+`prepublishOnly` 链着 lint / format:check / typecheck / check:arch / bench / test。这条链只在源码仓库里跑（`npm publish` 就是从源码仓库发的），所以上面那些「包里缺输入」不会影响发版。这个包**没有 `prepare`**：早先几份文档提到它，但那从来不存在。

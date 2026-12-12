@@ -22,24 +22,17 @@ npm i     # 在包目录里跑，不是全局
 
 `tests/run-all.mjs` 开头会先按 Node 的解析规则试解析一次，缺就直接说「缺 peer 依赖，跑 npm i」，不用等二十几套各报一遍。如果你看到的是那一句，说明版本还不老，照做就行。
 
-### pnpm 装的时候问 `Ignored build scripts`，或者 `prepare` 被拒
+### pnpm 装完提示 `Ignored build scripts: dsh-project-flow`
 
-**看到**：pnpm 8+ 装完打印一段「Ignored build scripts: dsh-project-flow」，或者直接拒绝执行 `prepare`。
+**看到**：pnpm 8+ 装完打印一段「Ignored build scripts: dsh-project-flow」。
 
-**为什么**：pnpm 默认不跑依赖的 install 脚本，要显式允许。这个包的 `prepare` 只做一件事——把 `bin/flow.mjs` 的权限和换行修一下，不动别的。
+**为什么**：pnpm 默认不跑依赖的 install 脚本。**这个包没有任何 install 脚本**——没有 `prepare`、没有 `postinstall`，所以这条提示可以直接忽略，不用放行。
 
-**现在做什么**：在项目的 `.npmrc` 里加一行，或者用 pnpm 的交互式命令放行：
+（0.16.1 之前这里写着「它的 `prepare` 会把 `bin/flow.mjs` 的权限和换行修一下」。那个脚本从来没存在过：`package.json` 里一直没有 `prepare`。文档点名了一个不存在的东西，照着做出错也找不到原因。）
 
-```ini
-# .npmrc
-enable-pre-post-scripts=true
-```
+**现在做什么**：什么都不用做。`bin/flow.mjs` 的执行位由 npm 的 `bin` 字段负责（`"bin": { "flow": "./bin/flow.mjs" }`），装的时候会自动处理；Windows 上 `flow` 会生成一个 `.cmd` 垫片，也不依赖执行位。
 
-```sh
-pnpm approve-builds        # 交互式勾选
-```
-
-不想改配置也行，装完手动补一句（Windows 上是改文件，Linux/macOS 是 `chmod +x`）。这个脚本不是必需的，不跑也能用，只是 `bin/flow.mjs` 可能没有执行位。
+万一 `flow` 命令真的不可用，直接用 `node <包目录>/bin/flow.mjs` 就能跑，不依赖权限位。
 
 ### DSH 里 `dsh plugin add` 报找不到包
 
@@ -220,7 +213,7 @@ CODEX_CLI_PATH="C:\Users\you\AppData\Local\OpenAI\Codex\bin\...\codex.exe" flow 
 chmod +x node_modules/dsh-project-flow/bin/flow.mjs
 ```
 
-用 pnpm 装的时候 `prepare` 会自动做，没做就手动补。
+用 pnpm 装的时候执行位一般是对的（npm 的 `bin` 字段会处理），不对就手动补一句。**没有 `prepare` 会替你补**——这个包没有任何 install 脚本。
 
 ### macOS：外部用户报过 `/flow` steer 卡住
 

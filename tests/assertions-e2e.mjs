@@ -198,18 +198,31 @@ check('一：未过的那条进了 issues，第 3 阶才照着改', () =>
 )
 
 // ── 二：一条有 check、一条没有 → 没那条记 unverified，不许算 PASS ──
-
+//
+// 这条要的是「第 1 条判据过、第 2 条没判据」。0.16.2 换过一次夹具：
+// 原来判据是恒真的 `process.exit(0)`，会在流水入口被拦（那正是 P0 要拦的），
+// 走不到断言汇总那一步。现在用真读文件的判据，配 onBuild 把 src.txt 写成
+// 含 world 的样子——判据真过，且可证伪。
 const s2 = await runOnce({
-  requirements: [`src.txt 要有 world\ncheck: ${NODE} -e "process.exit(0)"`, '代码要好读'],
+  requirements: [
+    `src.txt 要有 world\ncheck: ${NODE} -e "const t=require('fs').readFileSync('src.txt','utf8'); if(!t.includes('world')) process.exit(1)"`,
+    '代码要好读',
+  ],
+  onBuild: async ({ dir }) => {
+    await writeFile(join(dir, 'src.txt'), 'hello\nworld\n', 'utf8')
+  },
 })
 check('二：混着写时，没 check 的那条不许算 PASS（整轮 FAIL）', () => ({
   ok: s2.value.outcome !== 'passed' && /FAIL/u.test(s2.value.verdict),
   detail: `${s2.value.outcome}｜${s2.value.verdict}`,
 }))
 check('二：报告里第 2 条记成 unverified，第 1 条记成 pass', () => ({
+  // 窗口从 200 放宽到 800：`cmd:` 那一行会带完整的可执行文件路径和整段内联代码，
+  // 真实夹具下它比 200 字符长得多，原来的窗口跨不过去，于是真值明明对、
+  // 断言却红。这类「窗口写死长度」的断言最容易在换夹具时假红。
   ok:
-    /- req: 2[\s\S]{0,200}?status: unverified/u.test(s2.report) &&
-    /- req: 1[\s\S]{0,200}?status: pass/u.test(s2.report),
+    /- req: 2[\s\S]{0,800}?status: unverified/u.test(s2.report) &&
+    /- req: 1[\s\S]{0,800}?status: pass/u.test(s2.report),
   detail: s2.report.slice(0, 300),
 }))
 check('二：判不了的原因写进了 issues', () => s2.value.issues.some(line => line.includes('没有 check，判不了')))
@@ -217,7 +230,9 @@ check('二：判不了的原因写进了 issues', () => s2.value.issues.some(lin
 // ── 三：中途改判据 → 第 4 阶停机报「判据被改」────────────────
 
 const s3 = await runOnce({
-  requirements: [`src.txt 要有 world\ncheck: ${NODE} -e "process.exit(0)"`],
+  requirements: [
+    `src.txt 要有 world\ncheck: ${NODE} -e "const t=require('fs').readFileSync('src.txt','utf8'); if(!t.includes('world')) process.exit(1)"`,
+  ],
   onBuild: async ({ stateDir }) => {
     // 实施段动手脚：把 check 换成一个永远过的命令。指纹是第 2 阶记的，
     // 第 4 阶复算就会发现对不上。

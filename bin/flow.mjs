@@ -37,6 +37,7 @@ import { homedir } from 'node:os'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { configure, settingsOf } from '../config/settings.mjs'
 import { buildCheckEntries } from '../checks/requirement.mjs'
+import { tautologyVerdict } from '../checks/tautology.mjs'
 import { createPipeline } from '../runner/pipeline.mjs'
 import { createCodexCtx, findCodexBinary } from '../host/codex.mjs'
 import { Watchdog } from '../watchdog.mjs'
@@ -47,6 +48,101 @@ import { normalizeLocale } from '../shared/i18n/index.mjs'
 
 const SANDBOX_MODES = ['read-only', 'workspace-write', 'danger-full-access']
 
+/** `--mode` 的三档。跟 config/schema.mjs 里那个枚举保持一致。 */
+const DELIVERY_MODES = ['safe', 'quick', 'lite']
+
+/** `--lang` 认的两种。`normalizeLocale` 对认不出的值会退回 zh-CN——那是兜底，
+ *  不是「接受任意值」。命令行上得当场拒，不然 `--lang en` 写成 `--lang eng`
+ *  会静默出中文报告，用户以为英文版就是这个样子。 */
+const LANGS = ['zh-CN', 'en']
+
+/** `--format` 认的几种。 */
+const REPORT_FORMATS = new Set(['md', 'markdown', 'html', 'json'])
+
+/**
+ * `flow init` 生成的占位判据里那个标记。
+ *
+ * 判据是「占位没换」还是「写错了」，处置不同：前者是还没准备好，要给一句
+ * 能照着做的话；后者是真错，要说清错在哪。靠命令里的标记区分——占位那条
+ * 命令是我们自己写的，标记就放在 `throw new Error('ReplaceMe')` 里。
+ */
+const PLACEHOLDER_MARK = /ReplaceMe/u
+
+/**
+ * 命令行参数校验。**所有枚举和数字参数都在这里直接报错，不静默回退。**
+ *
+ * 为什么专门写一段（P0 第 2 条）：`--sandbox` 的帮助里列了三个允许值，但从来
+ * 没有校验过——`--sandbox banana` 会原样递给 codex，报错发生在子会话里，长得
+ * 像「codex 挂了」。`--max-rework -1` 会变成返工上限 -1，返工循环一次都不进，
+ * 报告上却写着「已返工 0/2」。这两类错误都有一个共同点：**命令被接受了，
+ * 后果在很远的地方才现形**。
+ *
+ * 校验只管「值本身合不合法」，不管「这个选项在这一步有没有意义」——后者各
+ * 子命令自己管。
+ *
+ * @param {Record<string, unknown>} args parseArgs 的产物
+ * @returns {string[]} 人话错误，空数组表示没问题
+ */
+function validateArgs(args) {
+  const problems = []
+
+  if (args.sandbox !== undefined) {
+    const value = String(args.sandbox)
+    if (SANDBOX_MODES.includes(value) !== true) {
+      problems.push(`--sandbox 只认 ${SANDBOX_MODES.join(' / ')}，收到的是「${value}」`)
+    }
+  }
+
+  if (args.mode !== undefined) {
+    const value = String(args.mode)
+    if (DELIVERY_MODES.includes(value) !== true) {
+      problems.push(`--mode 只认 ${DELIVERY_MODES.join(' / ')}，收到的是「${value}」`)
+    }
+  }
+
+  if (args.lang !== undefined) {
+    const value = String(args.lang)
+    if (LANGS.includes(value) !== true) {
+      problems.push(`--lang 只认 ${LANGS.join(' / ')}，收到的是「${value}」`)
+    }
+  }
+
+  if (args.format !== undefined) {
+    const value = String(args.format).toLowerCase()
+    if (REPORT_FORMATS.has(value) !== true) {
+      problems.push(`--format 只认 ${[...REPORT_FORMATS].join(' / ')}，收到的是「${value}」`)
+    }
+  }
+
+  // 数字参数：必须是一个非负整数。
+  //
+  // `--max-rework -1` 之前会被接受（`Number('-1')` 是 -1），返工上限变成负的，
+  // 循环一次都不进。`--max-rework abc` 会变成 NaN，NaN 在比较里全是 false，
+  // 表现和「不限次」撞在一起——最坏的一种静默。
+  //
+  // 这里只列一个，但写成表是为了下面接着加参数时不用改循环：
+  // 一条一条 if 下去，加第二个的时候一定会有人复制粘贴漏掉某个判断。
+  //
+  // 用对象数组而不是元组：元组在 `checkJs` 下会被推断成 `unknown[]`，
+  // `rule.min` 就报 TS2339。对象字面量的字段类型是推得出来的。
+  const numeric = [{ flag: '--max-rework', raw: args['max-rework'], min: 0 }]
+  for (const item of numeric) {
+    const { flag, raw } = item
+    if (raw === undefined) continue
+    const text = String(raw).trim()
+    if (/^-?\d+$/u.test(text) !== true) {
+      problems.push(`${flag} 要一个整数，收到的是「${raw}」`)
+      continue
+    }
+    const value = Number(text)
+    if (value < item.min) {
+      problems.push(`${flag} 不能小于 ${item.min}，收到的是 ${value}`)
+    }
+  }
+
+  return problems
+}
+
 /** 数改动文件时不算进去的目录：产物和临时状态不是「改了项目」。 */
 const NOT_PROJECT_CHANGES = ['.project-flow/', '.flow-home/', 'node_modules/']
 
@@ -55,7 +151,17 @@ const TEMPLATE = `${JSON.stringify(
     intent: '给这个项目加一个健康检查接口',
     requirements: ['访问 /health 返回 JSON，里面 status 是 ok', '现有测试全部还能跑过'],
     checks: [
-      { req: 1, check: 'node -e "process.exit(0)"', checkExit: 0 },
+      // 第 1 条是**占位**，必须自己替换。
+      //
+      // 0.16.1 之前这里写的是 `node -e "process.exit(0)"`——一条恒真检查。
+      // 照着模板填完直接跑，第 1 条要求拿到的「过」是命令自带的，跟接口有
+      // 没有做出来毫无关系。假通过比没判据更糟：没判据至少报告写着「未验证」。
+      //
+      // 现在是**一条必然失败的命令**：占位没换就跑，它会红，并且 `flow run`
+      // 会在起子会话之前直接拦住，告诉你该换成什么。写成恒假而不是删掉，是因为
+      // 删掉会退化成「这条没判据」——从「假通过」变成「未验证」是好转，但仍没
+      // 告诉用户这里该填东西。
+      { req: 1, check: 'node -e "throw new Error(\'ReplaceMe\')"', checkExit: 0 },
       { req: 2, check: 'npm test', checkExit: 0 },
     ],
     constraints: '只改实现和测试，CI 配置和依赖锁文件不要动',
@@ -456,6 +562,15 @@ async function cmdRun(args) {
     // 轻量模式下窗口放得比默认更松一点：codex 的流本来就密，
     // 会触发的多半是真卡住，不是渲染慢。
     snapshotEnabled: true,
+    // `--lang` 必须在这里落下去（P0 第 2 条）。
+    //
+    // 以前只有 `cmdReport` 读了它，`run` 一个字没读——于是 `flow run --lang en`
+    // 被接受、跑完给你一份中文报告，而帮助里明明写着「只影响报告与账单的措辞」。
+    // 命令被接受了却什么都没发生，比报错难查得多：用户会以为「英文版长这样」。
+    //
+    // 只覆盖显式给过的时候。没给就留 undefined，让 settingsOf() 按配置文件
+    // 或默认值来——传一个 'zh-CN' 进去会把配置文件里的 en 压成一路上都是中文。
+    ...(args.lang !== undefined ? { locale: normalizeLocale(String(args.lang)) } : {}),
   })
   const settings = settingsOf()
   // 命令行开关压过配置文件。settingsOf() 会把文件里的值盖在 base 上，
@@ -493,6 +608,61 @@ async function cmdRun(args) {
         '  1. 给这几条补上 check（task.json 的 checks 里加 { "req": 3, "check": "…" }，' +
         '也可以直接写在 requirements 那一行后面：`要求文本 || check: 命令`）\n' +
         '  2. 确实写不出命令的活（纯文档、纯汇报），加 --allow-unverified 明说这次按模型判断算过\n',
+    )
+    process.exit(2)
+  }
+
+  // ── 恒真判据：起子会话之前就拦 ───────────────────────────
+  //
+  // 一条判据如果「无论被验的东西写成什么样都退出 0」，它带来的 PASS 是命令
+  // 自带的。这种假通过比没判据更糟——没判据至少报告里写着「未验证」，假通过
+  // 会被当成验过了，而用户没有任何办法从报告上把它辨认出来。
+  //
+  // 两处要拦，理由不同：
+  //   · **占位没换**（模板里那条 `throw new Error('ReplaceMe')`）：用户照着
+  //     `flow init` 的模板改了一半就跑了。这是「还没准备好」，不是「写错了」，
+  //     所以要给出能照着做的一句话。
+  //   · **恒真命令**（`true` / `node -e "process.exit(0)"` / `echo`）：写的时候
+  //     以为自己在验，实际没验。这是真错。
+  //
+  // 只在 confident 时拦。判定器拿不准（`node check.mjs` 这种我们看不到内容的
+  // 判据脚本）时一律放行——把「看不出来」当成「恒真」去拦，会把正常判据挡在
+  // 门外，那个代价更高。
+  const tautologies = []
+  const placeholders = []
+  for (const entry of covered) {
+    if (PLACEHOLDER_MARK.test(entry.cmd) === true) {
+      placeholders.push(entry)
+      continue
+    }
+    const verdict = tautologyVerdict(entry.cmd)
+    if (verdict.tautology === true && verdict.confident === true) {
+      tautologies.push({ ...entry, why: verdict.why })
+    }
+  }
+
+  if (placeholders.length > 0) {
+    process.stderr.write(
+      '\n有判据还是 flow init 生成的占位，没有换成真的：\n' +
+        placeholders.map(item => `  第 ${item.req} 条：${item.cmd}`).join('\n') +
+        '\n\n占位那条命令一定失败，它的作用就是提醒你这里要填东西。换成能看到结果的那条：\n' +
+        "  · 起服务再问一次：  curl -sf http://127.0.0.1:8080/health | grep -q \"'status':'ok'\"\n" +
+        "  · 读产物再比一次：  node -e \"const r=require('./out.json'); if(r.status!=='ok') process.exit(1)\"\n" +
+        '  · 跑测试：          npm test\n' +
+        '判断标准只有一条：**代码没改对的时候，这条命令会红**。\n',
+    )
+    process.exit(2)
+  }
+
+  if (tautologies.length > 0) {
+    process.stderr.write(
+      '\n这些判据恒真——不管代码写成什么样它们都退出 0，给了 PASS 也说明不了任何事：\n' +
+        tautologies.map(item => `  第 ${item.req} 条：${item.cmd}\n      └ ${item.why}`).join('\n') +
+        '\n\n判据要有一个「能失败」的世界。换成能看见结果的那种：\n' +
+        '  · 恒真的 node -e "process.exit(0)" → node -e "const r=require(\'./out.json\'); if(r.status!==\'ok\') process.exit(1)"\n' +
+        '  · 恒真的 echo / true / cat     → 加一段比较：curl -sf URL | grep -q 期望值\n' +
+        '  · 也可以写成判据脚本：          node check.mjs（里面自己做判断）\n\n' +
+        '确实写不出命令的活（纯文档、纯汇报），加 --allow-unverified 明说这次按模型判断算过。\n',
     )
     process.exit(2)
   }
@@ -640,8 +810,6 @@ async function cmdRun(args) {
 
 // ── report ────────────────────────────────────────────────
 
-const REPORT_FORMATS = new Set(['md', 'markdown', 'html', 'json'])
-
 function readJsonFile(path) {
   try {
     return JSON.parse(stripBom(readFileSync(path, 'utf8')))
@@ -731,6 +899,16 @@ function cmdReport(args) {
 async function main() {
   const args = parseArgs(process.argv.slice(2))
   if (args.help === true) usage(0)
+  // 参数校验放在最前面：任何子命令都先过这道。
+  //
+  // 放这儿而不是各子命令里，是因为「静默回退」的伤害跟哪个子命令无关——
+  // `--lang eng` 在 run 上是不出英文报告，在 report 上还是不出英文报告，
+  // 用户两次都以为「这个功能不好使」。
+  const problems = validateArgs(args)
+  if (problems.length > 0) {
+    process.stderr.write(`参数有问题：\n${problems.map(line => `  - ${line}`).join('\n')}\n\n-h 看用法\n`)
+    process.exit(2)
+  }
   const command = args._[0]
   if (command === undefined) usage(2)
   if (command === 'doctor') return cmdDoctor(args)

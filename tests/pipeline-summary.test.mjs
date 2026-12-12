@@ -83,14 +83,14 @@ const QA_DOC_CONFLICT = wrap({
 /**
  * 跑一次完整流水。
  *
- * @param checkCmd  判据命令的 node 参数（'process.exit(0)' 或 'process.exit(1)'）
+ * @param checkCmd  判据命令的 node 参数（"const t=require('fs').readFileSync('src.txt','utf8'); if(!t.includes('world')) process.exit(1)" 或 'process.exit(1)'）
  * @param breakBuild 实施段直接返回 error，用来造「没跑到第 4 阶」
  * @param maxRework undefined 表示不传（走 settings 兜底）
  * @param qa        质检每轮回什么；给数组则按第几次质检取
  * @param buildWrites 实施段每轮写什么；false 表示一个字都不写（造零改动返工）
  */
 async function run({
-  checkCmd = 'process.exit(0)',
+  checkCmd = "const t=require('fs').readFileSync('src.txt','utf8'); if(!t.includes('world')) process.exit(1)",
   breakBuild = false,
   maxRework,
   deliveryMode = 'quick',
@@ -201,7 +201,11 @@ test(
     assert.equal(evidence.requirement_source.kind, 'requirement_checks')
     assert.equal(evidence.requirement_source.ran, true)
     assert.equal(evidence.requirement_source.exit_code, 0)
-    assert.match(evidence.requirement_source.command, /process\.exit\(0\)/u)
+    // 判据原文要落进证据包：报告上得能看见「验的是什么」，不能只有一个 exit_code。
+    // 这里只验「命令原文被记下来了」，不绑死某条具体命令——夹具换过一次
+    // （`process.exit(0)` 恒真，0.16.2 起会在这道闸被拦，已换成真读文件的判据），
+    // 断言跟着命令原文跑才是对的。
+    assert.match(evidence.requirement_source.command, /readFileSync|process\.exit/u)
   },
   { timeout: 30000 },
 )
@@ -238,7 +242,14 @@ test(
     // 完整复现那天的事：codex 连不上，三次全败、零改动；判据是
     // 「文件在且内容对」，而 src.txt 开工前就满足。以前这里会返回 passed，
     // 账单上写「要求 1/1」，证据包里却写着 requirement_met: false。
-    const { result } = await run({ breakBuild: true, maxRework: 0, snapshot: true })
+    //
+    // 夹具换过一次（0.16.2）：原来判据是 `process.exit(0)`——恒真，正是
+    // 0.16.2 要拦的那种，会在流水入口被拦下来，这条用例就走不到零改动那段。
+    // 现在用的是「真读 src.txt 看有没有 world」的判据，配合 initial 直接把
+    // src.txt 写成含 world 的样子——于是判据同样「开工前就满足」，但它是
+    // 可证伪的（文件内容不对会红）。这样「判据全过 + 零改动」这个组合还在，
+    // 验的还是那天那件事。
+    const { result } = await run({ breakBuild: true, maxRework: 0, snapshot: true, initial: 'hello\nworld\n' })
     assert.equal(result.outcome, 'blocked', '零改动还判 PASS，就是 12/6 那次')
     assert.equal(result.stage, 3)
     assert.equal(result.assertions, null)

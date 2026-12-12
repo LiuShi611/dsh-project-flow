@@ -55,6 +55,7 @@ import { loadUserDomains, resolveDomain, domainPlanNote, domainBuildRules, domai
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { shouldUseDesktop, desktopBuildNote, desktopQaNote } from '../desktop.mjs'
 import { criteriaInPlay, describeAssertions, gateAssertions, renderQaFrontMatter } from '../checks/assertion.mjs'
+import { tautologyVerdict } from '../checks/tautology.mjs'
 import { allowedCommandsOf, checkDenial, runRequirementChecks } from '../checks/command.mjs'
 import {
   buildCheckEntries,
@@ -661,7 +662,6 @@ async function runPipelineOf(ctx, options) {
     const stop = await planPhase(s)
     if (stop !== undefined) return stop
   }
-
   if (s.currentTicket === '') return ticketMissingStop(s)
 
   for (;;) {
@@ -720,6 +720,69 @@ async function ticketMissingStop(s) {
  * @param {Record<string, any>} s
  * @param {number[]} emptied 剔空的那些要求的序号（1 起）
  */
+/**
+ * 找出「恒真」的判据：不管被验的东西写成什么样，它们都退出 0。
+ *
+ * 判定逻辑在 `checks/tautology.mjs`（和 CLI 那道闸共用同一份），这里只负责
+ * 把 `requirements` 里的内联判据和 `checks` 列表合起来过一遍。
+ *
+ * 只收 confident 的那些。拿不准的（判据脚本 `node check.mjs` 我们看不到内容）
+ * 放过——把「看不出来」当成「恒真」去拦，会把正常判据挡在门外，代价更高。
+ *
+ * @returns {Array<{req: number, cmd: string, why: string}>}
+ */
+function findTautologyChecks(requirements, checks, settings) {
+  if (settings?.allowUnverified === true) return []
+  const entries = buildCheckEntries(requirements, checks).filter(entry => entry.cmd !== '')
+  const bad = []
+  for (const entry of entries) {
+    const verdict = tautologyVerdict(entry.cmd)
+    if (verdict.tautology === true && verdict.confident === true) {
+      bad.push({ req: entry.req, cmd: entry.cmd, why: verdict.why })
+    }
+  }
+  return bad
+}
+
+/**
+ * 判据恒真时停机。
+ *
+ * 跟 `requirementEmptiedStop` 一样：停在**规划段之前**，一个子会话都不起，
+ * 一分钱都不花。停的理由要写进 Next_Step.md——用户下次打开要能看懂为什么
+ * 这轮没跑，以及该改什么。
+ */
+async function tautologyStop(s, tautologies) {
+  const { cwd, project } = s
+  const list = tautologies.map(item => `第 ${item.req} 条「${item.cmd}」：${item.why}`).join('；')
+  const why = `判据恒真，验不了任何东西——${list}。` + '这类命令不管代码写成什么样都退出 0，它给出的 PASS 是命令自带的。'
+  await writeState(cwd, project, { stage: 2, status: 'tautology-checks', lastError: why })
+  await logLine(cwd, project, why)
+  return craft(s, {
+    outcome: 'blocked',
+    stage: 2,
+    rework: s.rework,
+    plan: s.planText,
+    buildSummary: '',
+    verdict: '判据恒真，没开跑',
+    issues: tautologies.map(item => `第 ${item.req} 条的要求配了一条恒真判据：${item.cmd}（${item.why}）`),
+    note: await writeNextStep(
+      cwd,
+      project,
+      explainStop({
+        stage: 2,
+        verdict: '判据恒真',
+        reason: why,
+        resumable: true,
+        next:
+          '换成一条「代码没改对的时候会红」的命令：能比较结果、能断言、能跑测试都行。' +
+          "比如 `node -e \"const r=require('./out.json'); if(r.status!=='ok') process.exit(1)\"`，" +
+          '或者写一个判据脚本 `node check.mjs`。' +
+          '确实写不出命令的活（纯文档、纯汇报），加 allowUnverified 明说这次按模型判断算过。',
+      }),
+    ),
+  })
+}
+
 async function requirementEmptiedStop(s, emptied) {
   const { cwd, project } = s
   const names = emptied.join('、')
@@ -757,6 +820,13 @@ async function planPhase(s) {
   const { ctx, cwd, project, settings, confirmation, constraints, domain } = s
   const { aesthetic } = s
   const patterns = s.patterns
+
+  // 恒真判据：一条都不许带进流水（P0 第 1 条的另一半）。理由见 tautologyStop。
+  //
+  // CLI 那条路已经在起子会话之前拦了，但 `project_run` 才是主入口——模型给你
+  // 写 `checks:[{req:1,check:'true'}]` 时，CLI 那道闸根本不在路上。
+  const tautologies = findTautologyChecks(s.requirements, s.checks, settings)
+  if (tautologies.length > 0) return await tautologyStop(s, tautologies)
 
   /**
    * 意图确认段里被剔除的自述行。

@@ -170,10 +170,31 @@ test('--dry-run 只检查环境：不花钱、不起会话', () => {
   scratch(dir => {
     const result = run(['init'], dir)
     assert.equal(result.code, 0)
+    // 0.16.2 起模板里那条是恒假占位（`throw new Error('ReplaceMe')`），
+    // 直接 --dry-run 会被拦。要走到「环境没问题」，得先把占位换掉——这正是
+    // 模板想要的引导。这里换一条同样必然通过、但**可证伪**的判据。
+    const taskPath = join(dir, 'task.json')
+    const task = JSON.parse(readFileSync(taskPath, 'utf8'))
+    task.checks = [{ req: 1, check: 'node --test x.mjs', checkExit: 0 }, task.checks[1]]
+    writeFileSync(taskPath, JSON.stringify(task, null, 2), 'utf8')
+
     const dry = run(['run', '--dry-run'], dir)
     assert.equal(dry.code, 0, dry.err)
     assert.match(dry.out, /没花钱/u)
     assert.match(dry.out, /要求 \d+ 条，有判据 \d+ 条/u)
+  })
+})
+
+test('占位没换就 --dry-run：拦下来并说清该换成什么', () => {
+  // 模板刚生成的状态。这条守的是「照着模板改一半就跑」那个最常见的失败，
+  // 也是 0.16.1 之前最隐蔽的假通过入口。
+  scratch(dir => {
+    const result = run(['init'], dir)
+    assert.equal(result.code, 0)
+    const dry = run(['run', '--dry-run'], dir)
+    assert.equal(dry.code, 2, '占位没换应该以用法错误退出')
+    assert.match(dry.err, /占位/u)
+    assert.match(dry.err, /换成/u, '要给出替换示例，不能只说一句「不行」')
   })
 })
 
@@ -288,7 +309,11 @@ test('report：不认识的格式当场拒，别默默输出别的', () => {
     writeEvidence(dir, 'demo', EV)
     const result = run(['report', '--project', 'demo', '--format', 'pdf'], dir)
     assert.equal(result.code, 2)
-    assert.match(result.err, /md \/ html \/ json/u)
+    // 0.16.2 起格式校验统一走 validateArgs，措辞变成「--format 只认 …」。
+    // 断言只认「点到了 --format」和「列出了可用值」这两件事，不绑死整句——
+    // 那两句换个顺序或加个词就让测试红，而红的原因跟行为无关。
+    assert.match(result.err, /--format/u)
+    assert.match(result.err, /md|html|json/iu)
   })
 })
 

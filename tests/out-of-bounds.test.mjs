@@ -43,7 +43,12 @@ const PLAN = wrap({ plan: '改文件', buildTicket: '改文件' })
  * @param forbidden 契约里的「不许碰」清单
  * @param claimed   实施段自述的 files（默认不写，模拟「什么都不说」）
  */
-async function run({ writes, forbidden = [], claimed, checkCmd = 'process.exit(0)' } = {}) {
+async function run({
+  writes,
+  forbidden = [],
+  claimed,
+  checkCmd = "const t=require('fs').readFileSync('src.txt','utf8'); if(!t.includes('world')) process.exit(1)",
+} = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'pf-oob-'))
   await writeFile(join(dir, 'base.txt'), 'base\n', 'utf8')
   const git = args => execFileSync('git', args, { cwd: dir, stdio: 'ignore' })

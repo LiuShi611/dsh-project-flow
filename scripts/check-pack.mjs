@@ -96,10 +96,14 @@ const FORBIDDEN = [
   { pattern: /\.ps1$/iu, why: '本地 PowerShell 辅助脚本（含本机路径/发版流程）' },
   { pattern: /(^|\/)docs\/moments-cards\//u, why: '营销导出图与 HTML 卡片' },
   { pattern: /(^|\/)docs\/(CHANGELOG_ARCHIVE|ARTICLE)\.md$/u, why: '已在 files 排除的长文归档' },
-  { pattern: /(^|\/)scripts\/check-pack\.mjs$/u, why: '发版自检脚本本身不必入包' },
   { pattern: /(^|\/)test-inactive-ctx\.mjs$/u, why: '临时本地复现脚本（含本机 DSH 安装路径）' },
   { pattern: /(^|\/)_tools\//u, why: '本地重构测绘脚手架' },
   { pattern: /(^|\/)(biome\.json|tsconfig\.json|\.editorconfig)$/u, why: '本地工程门禁配置' },
+  // 注意：`scripts/check-arch.mjs` 和 `scripts/check-pack.mjs` 本来在这张禁项表里
+  // （「发版自检脚本本身不必入包」）。0.16.2 起拿掉了——`package.json` 一直把
+  // `check:arch` / `check:pack` 写在 scripts 里，那两个脚本却不在包里，装包的人
+  // 敲 `npm run check:arch` 得到「文件不存在」。要么把脚本发出去，要么把 scripts
+  // 删掉；发出去是更好的那一边：两个脚本都只读、都能对任何目录跑，不是发版专属。
 ]
 
 /** 少一个就装不上，或者少了读者会骂。 */
