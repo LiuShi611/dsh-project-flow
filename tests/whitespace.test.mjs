@@ -13,7 +13,7 @@ import assert from 'node:assert/strict'
 import { deflateSync } from 'node:zlib'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import {
   decodePng,
   analyzeWhitespace,
@@ -253,6 +253,61 @@ test('扫描目录：按文件名排序、跳过解不了的、把失败单独�
     assert.equal(result.skipped.length, 1)
     assert.match(result.skipped[0].file, /p03\.png/u)
     assert.match(formatWhitespaceReport(result), /自动留白硬算结果/u)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('候选目录是父子关系时同一张图只算一次', async () => {
+  // `runner/pipeline.mjs` 传的是 `[cwd/preview, cwd]`：先单独扫 preview，
+  // 再扫 cwd 时递归又会钻回 preview 把同一张收一遍。不去重的话 checked 翻倍、
+  // 报告里同一张图打印两行——看起来像「有两张图都有问题」。
+  const dir = await mkdtemp(join(tmpdir(), 'pf-ws-dup-'))
+  try {
+    await mkdir(join(dir, 'preview'), { recursive: true })
+    await writeFile(
+      join(dir, 'preview', 'p01.png'),
+      makePng(40, 40, () => WHITE),
+    )
+    await writeFile(
+      join(dir, 'p02.png'),
+      makePng(40, 40, () => WHITE),
+    )
+
+    const result = await scanProjectWhitespace(dir, { dirs: [join(dir, 'preview'), dir] })
+    assert.equal(
+      result.checked,
+      2,
+      `只该有两张图，实际 ${result.checked}：${result.images.map(i => i.file).join('、')}`,
+    )
+    assert.deepEqual(
+      result.images.map(item => item.file).sort(),
+      ['p02.png', 'preview/p01.png'],
+      'preview/p01.png 只该出现一次',
+    )
+    // 报告表格里那张图只该占一行（说明段里还会出现一次，那是同一条判定的解释）
+    const report = formatWhitespaceReport(result)
+    const tableRows = report.split('\n').filter(line => line.startsWith('| `'))
+    assert.equal(tableRows.length, 2, `表格该有两行，实际 ${tableRows.length}：\n${report}`)
+    assert.equal(tableRows.filter(line => line.includes('preview/p01.png')).length, 1, `表格里重复了：\n${report}`)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('去重按绝对路径算，同一个目录写两种拼法也只算一次', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pf-ws-dup2-'))
+  try {
+    await writeFile(
+      join(dir, 'p01.png'),
+      makePng(40, 40, () => WHITE),
+    )
+    // 同一个目录，一次用相对拼法…相对路径是按进程 cwd 解析的，所以这里改用
+    // 「尾随分隔符」和「带 .」两种写法，它们指向同一个绝对路径。
+    const result = await scanProjectWhitespace(dir, {
+      dirs: [dir, join(dir, '.'), `${dir}${sep}`],
+    })
+    assert.equal(result.checked, 1, `该只算一次，实际 ${result.checked}`)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

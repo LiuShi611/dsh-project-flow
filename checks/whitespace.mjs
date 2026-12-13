@@ -17,7 +17,7 @@
  *     照判就是误杀。
  */
 import { readdir, readFile, stat } from 'node:fs/promises'
-import { extname, join, relative } from 'node:path'
+import { extname, join, relative, resolve } from 'node:path'
 import { inflateSync } from 'node:zlib'
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -515,6 +515,12 @@ async function collectPngs(dir, maxFiles, depth, found) {
   return found
 }
 
+/** 去重用的键：解析成绝对路径再比，Windows 上还要忽略大小写。 */
+function dedupeKey(full) {
+  const absolute = resolve(full)
+  return process.platform === 'win32' ? absolute.toLowerCase() : absolute
+}
+
 /**
  * 扫项目里的渲染图，逐张算留白。
  *
@@ -528,10 +534,21 @@ export async function scanProjectWhitespace(cwd, options = {}) {
   }
   const maxFiles = Number.isFinite(options.maxFiles) ? options.maxFiles : 12
   const candidates = Array.isArray(options.dirs) && options.dirs.length > 0 ? options.dirs : [cwd]
+  // 候选目录之间可能是父子关系（常见的是 `[cwd/preview, cwd]`），父目录那次
+  // 递归收图时会把子目录里已经收过的图再收一遍：同一张图进 files 两次，
+  // 报告里就打印两行，checked 也跟着虚高。按绝对路径去重。
   const files = []
+  const seen = new Set()
   for (const dir of candidates) {
     if (files.length >= maxFiles) break
-    await collectPngs(dir, maxFiles, 2, files)
+    const batch = await collectPngs(dir, maxFiles - files.length, 2, [])
+    for (const full of batch) {
+      if (files.length >= maxFiles) break
+      const key = dedupeKey(full)
+      if (seen.has(key)) continue
+      seen.add(key)
+      files.push(full)
+    }
   }
   const skipped = []
   const images = []
