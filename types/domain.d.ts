@@ -80,7 +80,13 @@ export interface PluginSettings {
   silentMsPlan: number
   silentMsBuild: number
   silentMsCheck: number
-  busyCapMs: number
+  /**
+   * 单个工具最多跑多久。只在「读不到 agent 状态且有工具在跑」时生效——
+   * agent 说自己在 running 时不受这条限制（那是 0.17.0 取掉的那根绳子）。
+   */
+  toolStallCapMs: number
+  /** 老名字，等价于 toolStallCapMs。只做兼容读，新配置别再写它。 */
+  busyCapMs?: number
   budgetUsd: number
   priceTable: string
   testCommand: string

@@ -198,7 +198,8 @@ snap.git/                 项目自己的快照仓库
 
 说清边界，别把这句话理解成「永远不会坏」：
 
-- state.json、un.lock、Requirement.md / Plan.md / QA_Report.md、证据包都走临时文件 + rename，最坏丢掉一次更新。
+- state.json、
+un.lock、Requirement.md / Plan.md / QA_Report.md、证据包都走临时文件 + rename，最坏丢掉一次更新。
 - Execution_Log.md 是追加写，被在写到一半杀掉时最后一行可能是半句；读取侧容忍这个，不会让一条残行毁掉整份日志。
 - 产物真的写坏了（磁盘满、外部程序动过），project_doctor 会报出来，但它不替你补内容——缺的那一阶得重跑。
 
@@ -258,15 +259,15 @@ snap.git/                 项目自己的快照仓库
 | `maxConcurrentProjects` | 2 | 同时跑几个项目 |
 | `maxStageRetries` | 2 | 单阶异常后额外重试几次 |
 | `stageRetryDelayMs` | 3000 | 重试基础间隔，第 n 次等 n 倍 |
-| `stageTimeoutMs` | 900000 | 单阶截止时间 |
+| `stageTimeoutMs` | 0 | 按墙钟的单阶硬止损（默认 0 = 不限） |
 | `staleLockMs` | 1800000 | 锁心跳这个时长没更新算崩溃遗留 |
 | `snapshotEnabled` | true | 关掉就没有回滚 |
 | `snapshotExcludes` | 空 | 额外排除规则，叠加在内置清单上 |
 | `flowRoot` | 空 | 工作模式只在哪个目录里开。空 = 当前工作区下的 `工作流`；填绝对路径就固定到那 |
 | `watchdogEnabled` | true | 守护器总开关 |
 | `maxRepeatErrors` | 3 | 同一个错几次判死循环 |
-| `silentMsPlan` | 1800000 | 规划阶静默窗口（30 分钟） |
-| `silentMsBuild` / `silentMsCheck` | 3600000 | 实施/质检静默窗口（60 分钟） |
+| `silentMsPlan` | 300000 | 规划阶无心跳静默窗口（5 分钟） |
+| `silentMsBuild` / `silentMsCheck` | 600000 | 实施/质检无心跳静默窗口（10 分钟） |
 | `budgetUsd` | 10 | 累计花费上限 |
 | `priceTable` | 空 | 价目表 JSON，空则按最贵一档兜底估 |
 | `testCommand` | 空 | 验收时跑的外部测试命令 |
@@ -427,6 +428,25 @@ snap.git/                 项目自己的快照仓库
 | 质检 | 逐条可核的检查项 + 破格判死条件；预览图直接喂成内容块 | `checkRules` |
 
 **质检有一条比别的都硬：** 整套版面若落入均分网格、默认居中卡片、四边等距，且找不出一处刻意的破格，直接判 FAIL。理由是「合规」是下限——一份挑不出毛病的均分版式，正是最典型的模板。
+
+### 两个硬算器（不是目测，是像素）
+
+截图只能看布局和文案，两件事必须从数据算：文字与背景的对比度、留白落在哪儿。
+
+| 模块 | 算什么 | 触发条件 |
+|---|---|---|
+| `checks/contrast.mjs` | 成对前景/背景 hex 的 WCAG 对比度（正文 4.5:1、大字 3:1） | 载体含 `page`，扫工作区里的 css/html |
+| `checks/whitespace.mjs` | PNG 像素级的留白分布：整体占比、上中下三段、左中右三栏、留白聚在哪个象限、四边安全边距 | 载体含任一视觉载体，扫 `preview/` 与工作目录 |
+
+留白那套的三条判定（数字写死在 `WHITESPACE_LIMITS`，规划、实施、质检看到的是同一组）：
+
+- 整体留白 < 25% 报拥挤（P1），> 78% 报空洞（P2）；
+- 底部 35% 区域空置 > 92% 且上半部空置 < 35% → **头重脚轻，P1，命中即 FAIL**，报出内容包围盒的坐标与底部空出的像素数；
+- 文字压进外圈 4% 安全边距带按 P2 记；满幅出血的纯背景色块不算。
+
+底色不成立时（边界圈主色占不到一半，说明是照片或渐变）只出数字不下判断——拿一个不准的留白率说「太满」就是误杀。
+
+零依赖：PNG 解码用 Node 内置 `zlib`，`dependencies` 仍然是空的。
 
 ### 版式库
 

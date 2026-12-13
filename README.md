@@ -151,7 +151,7 @@ Node 20+、DSH 0.2.0+。本机开发用 `file:` 装的要注意：pnpm 落地时
 
 |              | 状态                                                        |
 | ------------ | ----------------------------------------------------------- |
-| Node 20 / 22 | 支持，CI 在 Windows 和 Linux 上都跑 85 套测试               |
+| Node 20 / 22 | 支持，CI 在 Windows 和 Linux 上都跑 89 套测试               |
 | Node 24      | 没验过                                                      |
 | DSH 0.2.0+   | 支持                                                        |
 | Windows      | 主力开发环境，中文路径 / 长路径 / 盘符 / 尾随分隔符都有回归 |
@@ -386,7 +386,7 @@ phases:
 | `maxConcurrentProjects`                            | `2`                            | 同时跑几个项目                                                                                                                              |
 | `maxStageRetries`                                  | `2`                            | 单阶异常后额外重试几次                                                                                                                      |
 | `stageRetryDelayMs`                                | `3000`                         | 重试基础间隔，第 n 次等 n 倍                                                                                                                |
-| `stageTimeoutMs`                                   | `900000`                       | 单阶截止，毫秒，0 不限                                                                                                                      |
+| `stageTimeoutMs`                                   | `0`                            | 按墙钟的单阶硬止损，毫秒，默认 0 不限（心跳才是判活依据）                                                                                                                      |
 | `staleLockMs`                                      | `1800000`                      | 锁心跳多久没更新算崩溃遗留                                                                                                                  |
 | `snapshotEnabled`                                  | `true`                         | 关掉就没有回滚                                                                                                                              |
 | `snapshotExcludes`                                 | 空                             | 额外排除规则，逗号或换行分隔                                                                                                                |
@@ -397,7 +397,7 @@ phases:
 | `intentGate`                                       | `off`                          | 意图门控前置拦截：`off` / `enforce`。`enforce` 时自查表没过，推进类工具一律拦                                                               |
 | `watchdogEnabled`                                  | `true`                         | 守护器总开关                                                                                                                                |
 | `maxRepeatErrors`                                  | `3`                            | 同一个错出现几次判死循环                                                                                                                    |
-| `silentMsPlan` / `silentMsBuild` / `silentMsCheck` | `300000` / `900000` / `900000` | 各阶静默多久判挂死                                                                                                                          |
+| `silentMsPlan` / `silentMsBuild` / `silentMsCheck` | `300000` / `600000` / `600000` | 无心跳静默多久判挂死（仅 idle / 读不到状态时生效）                                                                                                                          |
 | `budgetUsd`                                        | `10`                           | 累计花费上限（美元，可填小数，0 = 不限）。作用域是**整个进程**：并发多项目共用一份总数，不是每个项目各一份。Codex 模式优先用宿主实报的 token；宿主不提供 usage 时退回字符估算。两者取大的那个去比，**每次调用前**查一次 |
 | `priceTable`                                       | 空                             | 价目表 JSON，`{"模型":{"input":0.14,"output":0.28}}`                                                                                        |
 | `checkAllowedCommands`                             | 空                             | 额外放行的判据命令，**只能加不能减**                                                                                                        |
@@ -414,7 +414,7 @@ phases:
 
 下面是最常被问到的几条。**完整清单——明确的取舍、已知的洞、没验过的——见 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)。**
 
-- **只有回放版长期运行样本，没有真模型多小时样本。** 有 85 套测试（单元、端到端、CLI、打包内容），也在真 Codex 上跑通过两条完整的四阶流水，并跑通了一次完整的 8 小时回放压测（`npm run soak`：480 分钟、436 轮、2 项目并行、120/120 次中断续跑全部成功，锁残留 0、`state.json` 损坏 0、RSS 48.1 → 50.5 MB）；但还没跑过连续多小时**真调模型**的多项目并发样本。长时间跑下来在真实模型后端上会不会出现新状况，碰到就报 issue，附 `flow doctor` 的输出。
+- **只有回放版长期运行样本，没有真模型多小时样本。** 有 89 套测试（单元、端到端、CLI、打包内容），也在真 Codex 上跑通过两条完整的四阶流水，并跑通了一次完整的 8 小时回放压测（`npm run soak`：480 分钟、436 轮、2 项目并行、120/120 次中断续跑全部成功，锁残留 0、`state.json` 损坏 0、RSS 48.1 → 50.5 MB）；但还没跑过连续多小时**真调模型**的多项目并发样本。长时间跑下来在真实模型后端上会不会出现新状况，碰到就报 issue，附 `flow doctor` 的输出。
 - **分批实施只在「预计改动超过 15 个文件」时才启动，而且它没有解决规模问题。** 规划段给出每个文件属于哪一批、每批自己怎么验之后，实施段会一批一个子会话地做，每批做完先跑这批自己的 verify，一批写坏了只撤这一批。但 150 文件那种规模实测四阶仍然没走完过（[docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) 有明细）——分批降低的是「一处错全盘重来」的概率，不是把大活变成小活。要改二十个文件以上的活，仍然建议按目录或按模块拆成几个项目先后跑。这条不是硬限制：代码里不拦，超了不会报错，只是没有成功样本。
 - 回滚需要 git。没有 git 时流水照跑，只是每次结论里写「快照不可用」。
 - 自愈只管「没跑完」，管不了「跑完了但做错了」。后者是回滚和质检的事。
@@ -462,7 +462,7 @@ phases:
 
 ```sh
 npm i        # 装 peer 依赖 @deepseek-ai/schemastery（公共 registry 有，约 1 MB）
-npm test     # 85 套，一条命令跑完
+npm test     # 89 套，一条命令跑完
 ```
 
 `npm i` 不能省。`index.js` 要从仓库里 import schemastery，缺它会有二十几套报 `ERR_MODULE_NOT_FOUND`——那个报错长得像代码坏了，实际只是没装。`tests/run-all.mjs` 开头会先按 Node 的解析规则试着解析一次，缺就直接告诉你下一步，不用等二十套各报一遍。
@@ -489,7 +489,7 @@ node scripts/soak.mjs --interrupt-rate 1      # 每轮都打断，专门压 stop
 PF_LIVE_DIR=D:\path\to\installed\dsh-project-flow node tests/run-all.mjs
 ```
 
-**85 套只有一个来源。** 早先包内一份、开发仓库根又一份（多几套验补丁链一致性的），那套补丁脚手架已经删了，现在只有 `tests/run-all.mjs` 这个入口——包里和仓库里跑出来的是同一份。
+**89 套只有一个来源。** 早先包内一份、开发仓库根又一份（多几套验补丁链一致性的），那套补丁脚手架已经删了，现在只有 `tests/run-all.mjs` 这个入口——包里和仓库里跑出来的是同一份。
 
 ## 改代码时怎么验
 

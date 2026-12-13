@@ -83,6 +83,14 @@ export function configure(config = {}) {
       next[key] = input[key]
     }
   }
+  if (
+    input.toolStallCapMs === undefined &&
+    typeof input.busyCapMs === 'number' &&
+    Number.isInteger(input.busyCapMs) &&
+    input.busyCapMs >= 0
+  ) {
+    next.toolStallCapMs = input.busyCapMs
+  }
   base = next
 }
 
@@ -193,6 +201,24 @@ export const settingsOf = () => {
   const BACKEND_NAMES = new Set(['spawn', 'fork', 'in-process', 'cli', 'acp'])
   for (const key of ['planProvider', 'buildProvider', 'checkProvider']) {
     if (BACKEND_NAMES.has(merged[key])) merged[key] = ''
+  }
+  // 老配置里叫 busyCapMs。改名之后如果不认这个名字，用户配置里那一条会被
+  // 静默忽略，然后他会发现「我明明调过上限，怎么还是按默认值判」。
+  // 别名读：新名字没写、老名字写了，就用老名字的值顶上。
+  //
+  // 这里以前还多一条 `merged.toolStallCapMs === CONFIG_DEFAULTS.toolStallCapMs`，
+  // 意思是「只有当值还是默认的时候才认老键」。那是错的：插件入口
+  // （cordis.patch.yml 或 configure()）把值调成非默认之后，用户在本机
+  // project-flow.json 里写的旧键就再也读不到了，而且没有任何提示——
+  // 他调过的上限静默失效。判断「该不该读老键」只看新键写没写，与当前值
+  // 是不是默认值无关。
+  if (
+    override.toolStallCapMs === undefined &&
+    typeof override.busyCapMs === 'number' &&
+    Number.isInteger(override.busyCapMs) &&
+    override.busyCapMs >= 0
+  ) {
+    merged.toolStallCapMs = override.busyCapMs
   }
   return merged
 }

@@ -4,6 +4,238 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
 这里放当前主版本线（0.16.x）的完整记录。上一代往下的 28 个版本在 源码仓库的 `docs/CHANGELOG_ARCHIVE.md`（不打进 npm 包），按版本号搜。
 
+## [0.17.2] - 2026-12-13
+
+这一版修的是「门控说进不去，可目录就在那儿」，补的是留白从形容词变成像素数字，并清掉上一版没跟上的发布配置。
+
+### 1. `cordis.patch.yml` 还留着 0.16.x 的旧默认值，会把心跳改造整个覆盖掉
+
+**为什么**：安装时 DSH 读的是 `cordis.patch.yml` 里的 `config`，它比代码里的 `CONFIG_DEFAULTS` 优先。0.17.0 把心跳改成「agent 说自己在跑就不设上限」，代码改了，这个文件没改——装上之后 15 分钟墙钟硬杀和 60 分钟静默窗口照样被灌进配置，等于改造没生效。
+
+**实锤**：
+```
+改前 cordis.patch.yml：stageTimeoutMs: 900000 / silentMsBuild: 3600000 / busyCapMs: 1800000
+代码默认 CONFIG_DEFAULTS：stageTimeoutMs: 0 / silentMsBuild: 600000 / toolStallCapMs: 1800000
+```
+
+**改了什么**：`cordis.patch.yml` 的 `stageTimeoutMs` 改成 `0`、`silentMsPlan/Build/Check` 改成 `300000/600000/600000`、`busyCapMs` 更名 `toolStallCapMs`，注释同步重写。另外加了一道机器校验（`tests/config-defaults.test.mjs`）：`cordis.patch.yml` 里写了的每一项都必须等于代码默认值，以后再漏改会直接红。
+
+**测试**：`tests/config-defaults.test.mjs`、`tests/heartbeat-authority.test.mjs`。
+
+### 2. `flowGate: strict` 下目录已存在时切不进去（三处）
+
+**为什么**：`ensureFlowRoot` 返回两个标记——`created` 表示「这次新建的」，`moved` 表示「该去这个目录」。三处调用都判了 `created`。第一次开工会建目录、`created=true`，一切正常；第二次目录已经在，`created=false`，于是 cwd 没换，紧接着被 `insideFlow` 拒掉，报「不在工作流目录里」——而那个目录明明就在那儿。
+
+**实锤**：`project_run` 连调两次（`flowGate: strict`，临时目录），第二次 `artifacts` 落在 `<dir>\.project-flow` 而不是 `<dir>\工作流\.project-flow`。
+
+**改了什么**：`runner/tools/run.mjs`、`runner/tools/resume.mjs`、`commands/slash.mjs` 三处改判 `ensured.moved === true`。`/flow` 那处同时保证 `cwd: "<dir>"` 那行照样交给模型——不判 moved 的话那行会消失，模型拿到会话默认目录，`project_run` 再被门控拒一次。
+
+**测试**：`tests/flow-create.test.mjs`（新增三条真跑用例，含反证：把 `moved` 改回 `created` 会红）。
+
+### 3. 配了绝对 `flowRoot` 但目录还没建，不会 mkdir
+
+**为什么**：`flowRootTargetOf` 只算出目标路径，不打保票它存在。配置指向一个新目录时，cwd 指过去之后门控认（路径对得上），后面每一步写入都对着不存在的目录报 ENOENT——用户看到的是「读不到 state.json」而不是「目录还没建」。
+
+**实锤**：`flowRoot` 指向 `join(dir, '还没建', '工作流')`（三层都不存在），开跑后 `existsSync` 为 `false`。
+
+**改了什么**：三处切 cwd 的地方补 `await mkdir(target, { recursive: true })` 带 try/catch。建不出来时不再静默退回：`project_run` 与 `project_resume` 把原因和试过的路径写进 `note`，`/flow` 直接返回带路径的错误。
+
+**测试**：`tests/flow-create.test.mjs`（「配了还不存在的绝对 flowRoot：开跑时自动建出来并切进去」）。
+
+### 4. 旧键 `busyCapMs` 的别名读条件过严，用户调过的上限会静默失效
+
+**为什么**：`settingsOf()` 里认旧名的条件多了一条 `merged.toolStallCapMs === CONFIG_DEFAULTS.toolStallCapMs`，意思是「只有值还是默认才认老键」。插件入口把值调成非默认之后，本机 `project-flow.json` 里写的旧键就再也读不到，而且没有任何提示。
+
+**实锤**：
+```
+configure({ toolStallCapMs: 900000 }) + 覆盖文件 { busyCapMs: 777000 }
+改前 → 900000（用户的值被丢掉）   改后 → 777000
+```
+
+**改了什么**：`config/settings.mjs` 删掉那条「值必须是默认」的附加条件，只看新键写没写。`types/domain.d.ts` 补上 `toolStallCapMs` 并把 `busyCapMs` 标成可选的兼容字段——这是 typecheck 之前红在那儿的原因。
+
+**测试**：`tests/heartbeat-authority.test.mjs`、`tests/atomic-write.test.mjs`。
+
+### 5. 跨阶复用探针时 `#agentEverRan` 没重置，诊断会说假话
+
+**为什么**：守护器只有一个 liveness，上一阶确实 running 过，下一阶从第一秒就卡死。不重置的话诊断日志说「它曾经在跑」——那句话对这一阶是假的，而且正好把人往「是不是模型在想着」引，掩盖真卡死。
+
+**实锤**：`watchAgent({status:'running'})` → 再 `watchAgent({status:'idle'})` 后静默超窗，`info.agentEverRan` 仍为 `true`。
+
+**改了什么**：`watchdog.mjs` 的 `watchAgent()` 里补 `this.#agentEverRan = false`。
+
+**测试**：`tests/heartbeat-authority.test.mjs`。
+
+### 6. 留白从形容词变成像素数字：零依赖 PNG 分析器（`checks/whitespace.mjs`）
+
+**为什么**：截图能看出「空不空」，说不清空在哪、空了多少。模型给的永远是「版面偏空」这种没法改的话，而最常见的毛病是**头重脚轻**——内容全堆在上半张，底部一大片死白，缩略图上看像被裁断了。上一版接了对比度硬算，留白这一维还停在目测。
+
+**实锤**：拿 `zhkt-curation` 的六张真实导出图跑，白底那张 `p11_1.png`（2520×1980）四段空置都在 96% 以上：
+
+```
+p11_1.png  distinct=53  bgShare=0.629  bg=#FFFFFF  ws=0.965  flat=true
+  → 整体留白 96.5%，高于上限 78% —— 判 P2 HOLLOW
+其余五张背景非纯色（边界圈主色 4%–11%），只出数字不下判断
+```
+
+改造前这一项只有「看着有点空」这种话。解码器本身也验过：`icon-256.png`（调色板 + 单 IDAT）、`p01_1.png`（真彩 1536×952 + 多 IDAT）都能解出正确宽高。
+
+**改了什么**：新增零依赖模块 `checks/whitespace.mjs`——`zlib` 解压 + 五种逐行反滤波 + 颜色类型 0/2/3/4/6 转换，全是 Node 内置能力（`dependencies` 仍为空）。输出四项数字：整体留白率（按边界圈主色算，不是整图众数）、上/中/下三段与左/中/右三栏、内容包围盒距四边各多少像素、留白聚在哪个象限。三条判定：整体 < 25% 报拥挤、> 78% 报空洞、底部 35% 空置 > 92% 且上半部空置 < 35% 报 `BOTTOM_VOID`（P1，命中即 FAIL）；贴边按外圈 4% 安全带里的非背景像素占比判，满幅出血的纯底色不算。背景不成立（边界圈主色不到一半，说明是照片或渐变）时只出数字不下判断。`runner/pipeline.mjs` 通过 `whitespaceNoteOf()` 在质检前把结果写进日志与质检上下文。
+
+**测试**：`tests/whitespace.test.mjs`（15 条，自己拼 PNG 当夹具，不依赖任何真实截图）。
+
+### 7. 留白约束写进任务书、实施规矩与返工指令
+
+**为什么**：光有检测器不够——规划不写明留白聚在哪，实施就只会四边均匀发空；返工收到「底部死白」的意见，最省事的改法是缩字号、减行距，留白率上去了可读性下来了。
+
+**实锤**：改造前 `planNote(['ppt'])` 输出里没有「留白聚在哪」「容器高度」「安全边距」任何一项；`checkRules(['ppt'])` 里没有 `92%` 这个阈值，模型拿不到同一组数字。
+
+**改了什么**：`aesthetic.mjs` 新增 `WHITESPACE_RULES` 三条（留白聚在哪个象限、禁止写死过高高度的容器、文字与边界保持短边 4% 安全内边距），接进 `planNote()`（任务书必须写明）与 `buildRules()`、`checkRules()`（质检拿到同一组阈值）。`prompts/rules.mjs` 的返工指令补一句：留白类意见要改布局或容器高度，不许靠缩字号、减行距、删内容糊过去。
+
+**测试**：`tests/whitespace.test.mjs`。
+
+### 测试
+
+- `node tests/run-all.mjs`：89 套全过（新增 `tests/whitespace.test.mjs`、`tests/config-defaults.test.mjs`）。
+- `node scripts/check-arch.mjs`、`node bench/run.mjs`、`node scripts/check-pack.mjs`、`node scripts/typecheck.mjs`、`biome lint`、`biome format` 全过。
+
+## [0.17.1] - 2026-12-13
+
+审美体系升级：吸收设计评审与工作室工艺视角，补齐新一代默认模板识别、设计 Token 契约、零依赖 WCAG 对比度硬算、五镜严重度排序与防返工改平护栏。
+
+### 1. 审美规则升级：反新一代伪高级默认风、Token 契约、五镜顺序与防改平护栏
+
+**为什么**：原先 `aesthetic.mjs` 只挡住了老一代 AI 套路（蓝紫渐变、居中卡片、思源黑体 40px Bold），模型被要求「破格」后仍容易滑入新一代伪高级默认风（米白衬线赤陶、近黑酸绿朱红、零圆角细线报刊、假序列 `01/02/03`）；且质检缺少严重度排序与防抹平护栏，容易为了破格牺牲可读性，或在多轮返工中把原本有观点的亮点磨回模板。
+
+**实锤**：修改前 `aesthetic.mjs` 的 `CARRIERS` 中 `page` 仅有 5 条布局规则，无加载/空态/错误态与微文案约束；`planNote()` 未要求成对色值 Token 表；`checkRules()` 无严重度顺序与保留亮点约束，调用 `checkRules(['page'])` 输出中不含 `五道镜头`、`别把好设计改平` 或 `One signature element`。
+
+**改了什么**：在 `aesthetic.mjs` 新增 `CRAFT_ANTI_DEFAULTS`（四条反新一代默认风与减法工艺铁律）；扩展 `CEILING_QUESTIONS` 至 5 问（新增唯一标志性元素与「删掉一件装饰」）；升级 `planNote()` 要求输出成对 hex 的设计 Token 表与默认风自检；为 `page` 载体补齐控件守惯例、交互闭环与微文案规则；在 `checkRules()` 引入五道镜头严重度顺序、「用数字说话不用形容词」与「别把好设计改平 / 不过度挑刺」双护栏；同步在 `prompts/rules.mjs` 返工指令中禁止抹平质检点出的保留亮点。
+
+**测试**：`tests/contrast-and-craft.test.mjs`、`tests/aesthetic.test.mjs`、`tests/aesthetic-flow.test.mjs`。
+
+### 2. 零依赖 WCAG 2.1 对比度硬算接入质检（`checks/contrast.mjs`）
+
+**为什么**：截图只能看布局与文案，无法准确衡量文字与背景对比度；靠模型眼估常放过浅灰字贴白底等可读性事故，或只给「文字偏淡」这类不可执行的形容词。
+
+**实锤**：运行 `node -e "import('./checks/contrast.mjs').then(m => console.log(m.contrastRatio('#AAAAAA', '#FFFFFF')))"` 返回 `2.32`（低于 WCAG AA 正文阈值 `4.5:1`）；此前 `runner/pipeline.mjs` 质检阶段未计算任何 CSS/HTML 真实色值对比度。
+
+**改了什么**：新增零依赖模块 `checks/contrast.mjs`（支持 `#RGB`/`#RRGGBB`、`:root` CSS 变量解析、`<style>` 与内联 `style` 提取、正常正文 `4.5:1` / 大字 `3.0:1` 阈值区分、跳过 `node_modules` 与渐变背景），并在 `runner/pipeline.mjs` 通过 `contrastNoteOf()` 在 `page` 载体质检前自动扫描并把精确数字明细写入日志与质检上下文。
+
+**测试**：`tests/contrast-and-craft.test.mjs`。
+
+### 测试
+
+- `node tests/run-all.mjs`：87 套全过（新增 `tests/contrast-and-craft.test.mjs`）。
+- `node scripts/check-arch.mjs`、`node bench/run.mjs`、`node scripts/check-pack.mjs` 全过。
+
+## [0.17.0] - 2026-12-13
+
+这一版重构心跳与超时机制：彻底取消「按墙钟总时长误杀长任务」的默认兜底，建立以 `agent.status` 为主信号、`agent/assistant-stream` 流式帧为补强的三态心跳权威状态机——只要模型还在思考或干活，跑多久都不停；心跳真断了 5–10 分钟内及时熔断。
+
+### 一、`stageTimeoutMs` 默认改为 `0`（取消按墙钟总时长误杀）
+
+**为什么**：2026-12-13 真实长任务（`zhkt-proposal-upgrade`）在 66 分钟产出全部文件后，因 `stageTimeoutMs` 只看墙钟在第 3600 秒被强行取消。
+
+**实锤**：
+```
+2026-12-13T06:14:57.679Z 快照 实施前 R1
+2026-12-13T07:21:05.639Z 实施 第 1 次没成：超过 3600 秒仍未结束，已取消
+```
+
+**改了什么**：`config/defaults.mjs` 与 `config/schema.mjs` 将 `stageTimeoutMs` 默认值由 `900000` 改为 `0`（不限），明确其仅作极端死循环的按墙钟硬止损。
+
+**测试**：`tests/heartbeat-authority.test.mjs`、`tests/flow-schema.test.mjs`。
+
+### 二、`LivenessProbe` 重写为三态状态机（`WORKING` 态永不设上限）
+
+**为什么**：旧版 `LivenessProbe.#tick()` 给 `agent.status !== 'idle'` 也套了 `busyCapMs` 上限，导致模型持续干活超过 30 分钟仍被判 `FAULT_TOOL_STALLED`。
+
+**实锤**：`LivenessProbe` 在 `agent.status='running'` + `toolStallCapMs=300` 条件下跑 1700ms：0.16.3 触发 `FAULT_TOOL_STALLED` → 0.17.0 全程 `undefined`（永不判死）。
+
+**改了什么**：`watchdog.mjs` 重写 `LivenessProbe.#tick()`：`agent.status !== 'idle'` 直接判 `WORKING` 并 `return`，不设时长上限；`idle` 或读不到状态才走静默窗口。
+
+**测试**：`tests/heartbeat-authority.test.mjs`、`tests/watchdog-busy.test.mjs`。
+
+### 三、三重失效兜底：`busyCapMs` 更名为 `toolStallCapMs` 并限定生效范围
+
+**为什么**：工具卡死上限的正当用途是在「读不到 `agent.status`、事件通道也断、只剩工具计数」时兜底，而不是给正常 `running` 态加缰绳。
+
+**实锤**：不传 `agent` 且 `wd.toolStart('bash')` 后超 `toolStallCapMs=300` → 触发 `FAULT_TOOL_STALLED`；传入 `agent={status:'running'}` 时不再触发。
+
+**改了什么**：`watchdog.mjs`、`config/defaults.mjs`、`config/schema.mjs`、`types/domain.d.ts` 将 `busyCapMs` 更名为 `toolStallCapMs`，`#tick()` 仅在 `!hasAgentStatus && this.#busy > 0` 时按上限判死。
+
+**测试**：`tests/heartbeat-authority.test.mjs`、`tests/watchdog-busy.test.mjs`、`tests/budget-zero.test.mjs`。
+
+### 四、老配置 `busyCapMs` 别名兼容读
+
+**为什么**：既有用户的 `project-flow.json` 或插件入参里可能仍写着 `busyCapMs`，直接删名会导致用户调过的上限静默失效。
+
+**实锤**：`configure({ busyCapMs: 600000 })` → `settingsOf().toolStallCapMs === 600000`；override 文件写 `{ "busyCapMs": 777000 }` → `settingsOf().toolStallCapMs === 777000`。
+
+**改了什么**：`config/settings.mjs` 在 `configure()` 与 `settingsOf()` 中增加 `busyCapMs` → `toolStallCapMs` 别名兼容映射（新字段未写时自动承接老字段）。
+
+**测试**：`tests/heartbeat-authority.test.mjs`、`tests/atomic-write.test.mjs`。
+
+### 五、静默窗口压短至 5 / 10 / 10 分钟，断联及时熔断
+
+**为什么**：旧默认 `silentMsPlan=1800000`、`silentMsBuild=3600000`、`silentMsCheck=3600000` 过长，真挂死时要白等一小时；现在 `WORKING` 态不计时，静默窗口只在 `idle`/无状态时生效，可以放心压短。
+
+**实锤**：`CONFIG_DEFAULTS`: `silentMsPlan=300000`、`silentMsBuild=600000`、`silentMsCheck=600000`；`agent.status` 从 `running` 切回 `idle` 后超窗口立即触发 `FAULT_SILENT_HANG`。
+
+**改了什么**：`config/defaults.mjs` 与 `watchdog.mjs` 同步默认窗口为 `300000 / 600000 / 600000`，并在 `#onSilent` 中区分「`agent.status` 为 `idle`」与「读不到子会话状态（spawn 后端）」。
+
+**测试**：`tests/heartbeat-authority.test.mjs`、`tests/watchdog.test.mjs`、`tests/_heartbeat-regression.test.mjs`。
+
+### 六、`Watchdog` / `LivenessProbe` 新增 `streamFrame(frame)` 补齐纯思考期心跳
+
+**为什么**：`session/event` 仅在消息落盘时触发，模型纯思考（`reasoning-delta`）与流式输出期间可能长时间无落盘事件。
+
+**实锤**：只喂 `probe.streamFrame({ type: 'chunk', chunk: { type: 'reasoning-delta' } })`（不 `touch`、不写文件）持续 1400ms > 500ms 窗口 → `fired === undefined`。
+
+**改了什么**：`watchdog.mjs` 在 `LivenessProbe` 与 `Watchdog` 新增 `streamFrame(frame)`，仅对 `frame.type === 'chunk'` 刷新 `#lastTouch`（忽略 `start`/`end` 标记）。
+
+**测试**：`tests/heartbeat-authority.test.mjs`、`tests/watchdog.test.mjs`。
+
+### 七、`runner/stage.mjs` 接入 `agent/assistant-stream` 并做归属过滤
+
+**为什么**：`attachHeartbeat` 原先只监听 `session/event`，拿不到进程内逐帧广播的 `agent/assistant-stream`。
+
+**实锤**：回放 6 帧 `agent/assistant-stream`（`payload.agent === child`）→ `result.heartbeat.frames >= 5` 且 `result.heartbeat.events` 同步累加。
+
+**改了什么**：`runner/stage.mjs` 在 `attachHeartbeat` 增加 `child.ctx.on('agent/assistant-stream', ...)` 监听，严格校验 `payload?.agent === child` 防止跨会话串台，并将 `beat` 扩展为 `{ events, tools, frames }`。
+
+**测试**：`tests/heartbeat-authority.test.mjs`、`tests/stage-heartbeat-wiring.test.mjs`。
+
+### 八、`stageDeadline` 阶段超时同步识别 `watchdog.working`
+
+**为什么**：旧版 `pipeline.mjs` 传给 `stageDeadline` 的 `isBusy` 只看 `watchdog?.busy === true`（工具在跑），导致模型思考与流式输出时间全部照扣阶段超时预算。
+
+**实锤**：`runStage(..., { timeoutMs: 350, isBusy: () => wd.busy || wd.working })` 在 `agent.status='running'` 下跑 900ms → `res.ok === true`（不被 abort）。
+
+**改了什么**：`watchdog.mjs` 暴露 `agentWorking` / `working` getter；`runner/pipeline.mjs` 将 `isBusy` 改为 `() => watchdog?.busy === true || watchdog?.working === true`，`onHeartbeat` 按是否带 `frame` 分发到 `touch()` / `streamFrame(frame)`。
+
+**测试**：`tests/heartbeat-authority.test.mjs`、`tests/e2e.mjs`。
+
+### 九、`logHeartbeat` 四路信号分开报账，自愈提示显示「不限」
+
+**为什么**：旧日志只报事件数与工具数，排查时看不出流式帧是否接上；且 `stageTimeoutMs === 0` 时斜杠命令和模型工具会打印令人困惑的「单段超时 0 秒」。
+
+**实锤**：`stageTimeoutMs=0` 时输出 `单段超时 不限`（旧版为 `单段超时 0 秒`）；`logHeartbeat` 输出 `X 个事件，Y 帧模型输出，Z 次工具调用，agent 状态问了 N 次（不闲 M 次）`。
+
+**改了什么**：更新 `runner/pipeline.mjs` 的 `logHeartbeat`，更新 `commands/slash.mjs` 与 `runner/tools/models.mjs` 的超时展示文案。
+
+**测试**：`tests/apply-wiring.test.mjs`、`tests/stage-heartbeat-wiring.test.mjs`。
+
+### 十、全仓配置文档、大函数表与测试套数同步至 0.17.0（86 套）
+
+**为什么**：默认值改动、测试新增至 86 套以及 `runStage` 行数变化（365→377）必须与文档和大函数表保持完全一致。
+
+**实锤**：`node tests/doc-numbers.test.mjs` 6/6 通过，`tests/arch-scan.test.mjs` 核对 `runner/stage.mjs: runStage` = 377 行通过，`node tests/run-all.mjs` 86/86 全绿。
+
+**改了什么**：同步更新 `README.md`、`CONTRIBUTING.md`、`docs/FEATURES.md`、`docs/DETAIL.md`、`docs/LAUNCH.md`、`docs/anchors/watchdog.md`、`docs/KNOWN_ISSUES.md`、`docs/TROUBLESHOOTING.md` 与 `package.json`（`0.17.0`）。
+
+**测试**：`tests/doc-numbers.test.mjs`、`tests/doc-claims.test.mjs`、`tests/arch-scan.test.mjs`、`tests/changelog-format.test.mjs`。
+
 ## [0.16.3] - 2026-12-12
 
 这一版把 0.16.2 之后剩余的全部源码缺陷、第二批默认收紧项，以及第三批离线可落地的能力一次收口：默认开启严格判据（`checkStrictEval: true`）和严格验收退出码（`strictVerification: true`，`passed_unverified` 退出码 `1`），补齐 7 处安全与状态机漏洞，并新增多文件长任务基准与跨平台矩阵手册。

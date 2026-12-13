@@ -15,6 +15,7 @@ import {
   rememberRoot,
 } from '../../workspace/paths.mjs'
 import { defineTool } from '../../shared/tool.mjs'
+import { mkdir } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { pfState } from '../../state/registry.mjs'
 import { settingsOf } from '../../config/settings.mjs'
@@ -89,13 +90,27 @@ export function create(ctx, rt) {
       const settings = settingsOf()
       let cwd = args.cwd !== undefined && isAbsolute(args.cwd) ? args.cwd : cwdOf(ctx, parent)
       const project = args.project
+      // 建不出来要留话：后面那句拒绝只说「不在工作流目录里」，看不出是权限问题。
+      let createError
+      let createAttempt
       // 配了绝对 flowRoot：这次就干在那儿，不拒绝。
       //
       // 以前这里是「配了就不挪，让门控拒绝并说清该去哪」。真机器上的结果是
       // 656 个会话没一个 cwd 落在工作流目录里，续跑一次也起不来。用户配
       // flowRoot 说的是「工作流固定在这儿」，不是「我只在这棵子树里开会话」。
+      //
+      // 挪过去之前先 mkdir：配置指向的目录还没建时，cwd 指过去之后门控认，
+      // 但读 state.json 会得到 ENOENT，用户看到的是「找不到项目」而不是
+      // 「目录还没建」。
       if (flowRootConfigured(settings) && !insideFlow(cwd, settings)) {
-        cwd = flowRootTargetOf(cwd, settings)
+        const target = flowRootTargetOf(cwd, settings)
+        try {
+          await mkdir(target, { recursive: true })
+          cwd = target
+        } catch (error) {
+          createError = error?.message ?? String(error)
+          createAttempt = target
+        }
       }
       if (
         !flowRootConfigured(settings) &&
@@ -104,7 +119,11 @@ export function create(ctx, rt) {
         !insideFlow(cwd, settings)
       ) {
         const ensured = await ensureFlowRoot(cwd, settings)
-        if (ensured.created === true) cwd = ensured.root
+        // 判 moved 而不是 created：目录早就存在时 created 是 false，
+        // 那样续跑会拿不到 root，紧接着被门控拒掉。
+        if (ensured.moved === true) cwd = ensured.root
+        createError = ensured.error
+        createAttempt = ensured.attempted
       }
       // 在这儿开过工就记下来：下次在别的目录打开会话，状态栏照样知道该看哪儿。
       // 不记的话，人一换目录，那边就只剩一句「未启用」——正是用户报的那个问题。
@@ -112,6 +131,11 @@ export function create(ctx, rt) {
       const artifacts = stateDir(cwd, project)
       if (!insideFlow(cwd, settings)) {
         const gate = flowGateMessage(cwd, settings)
+        // 建目录失败要说清是哪条路走不通，不能让用户对着「不在工作流目录里」猜。
+        const failNote =
+          createError === undefined
+            ? ''
+            : `\n\n工作流目录本来该自动建出来的，但建失败了：${createAttempt}\n${createError}\n换个能写的盘，或者把 flowRoot 配成你确定有权限的绝对路径。`
         return {
           project,
           outcome: 'blocked',
@@ -122,7 +146,7 @@ export function create(ctx, rt) {
           verdict: `不在「${FLOW_DIR_NAME}」目录里`,
           issues: [],
           artifacts,
-          note: gate,
+          note: gate + failNote,
         }
       }
       const give = note => ({

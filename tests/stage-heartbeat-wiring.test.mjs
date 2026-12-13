@@ -39,8 +39,8 @@ function fakeCtx(script, opts = {}) {
         const subject = opts.foreignEvents === true ? { id: 'somebody-else' } : session
         const childCtx = {
           on(name, fn) {
-            assert.equal(name, 'session/event', '接的必须是 session/event，别的通不了')
-            handlers.push(fn)
+            assert.ok(name === 'session/event' || name === 'agent/assistant-stream', `未知监听事件：${name}`)
+            if (name === 'session/event') handlers.push(fn)
             seen.registered += 1
             return () => {
               seen.unsubscribed += 1
@@ -100,7 +100,7 @@ test('tool/call 与 tool/result 真的接到了守护器上', async () => {
   assert.equal(result.ok, true)
   assert.deepEqual(starts, ['bash'], '工具开始要带着工具名报上来，不然熔断时不知道是哪个命令')
   assert.equal(ends, 1, '工具结束必须报，差一次计数就永远归不了零')
-  assert.deepEqual(result.heartbeat, { events: 2, tools: 1 }, '计数是自证报警的依据，必须是真实数字')
+  assert.deepEqual(result.heartbeat, { events: 2, tools: 1, frames: 0 }, '计数是自证报警的依据，必须是真实数字')
 })
 
 test('别的子会话发的事件一律不算自己的', async () => {
@@ -171,5 +171,5 @@ test('外部后端的 activation 没有 session 可接，不能因此报错', as
     }),
   )
   assert.equal(result.ok, true, '没有 session 的 activation 要照常跑完，不能因为没有事件通道就失败')
-  assert.deepEqual(result.heartbeat, { events: 0, tools: 0 })
+  assert.deepEqual(result.heartbeat, { events: 0, tools: 0, frames: 0 })
 })

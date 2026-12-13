@@ -128,7 +128,7 @@ test('Watchdog 传 budgetUsd: 0 时 beforeAttempt 不会熔断（预算这一项
   const settings = {
     maxRepeatErrors: 3,
     silentMsBuild: 600000,
-    busyCapMs: 600000,
+    toolStallCapMs: 600000,
     budgetUsd: 0,
     priceTable: '',
     cnyRate: 7,
@@ -143,7 +143,7 @@ test('Watchdog 的正限额照旧生效', () => {
   const settings = {
     maxRepeatErrors: 3,
     silentMsBuild: 600000,
-    busyCapMs: 600000,
+    toolStallCapMs: 600000,
     budgetUsd: 0.000001,
     priceTable: '',
     cnyRate: 7,

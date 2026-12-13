@@ -36,7 +36,7 @@ test('有工具在跑时，超静默窗口不判死——这正是本次修的�
   const probe = new LivenessProbe({
     cwd,
     windowMs: 400,
-    busyCapMs: 60000,
+    toolStallCapMs: 60000,
     onSilent: seconds => {
       fired = seconds
     },
@@ -59,7 +59,7 @@ test('工具返回之后重新计时，真停住了照样判死', async () => {
   const probe = new LivenessProbe({
     cwd,
     windowMs: 400,
-    busyCapMs: 60000,
+    toolStallCapMs: 60000,
     onSilent: seconds => {
       fired = seconds
     },
@@ -83,7 +83,7 @@ test('工具跑太久要判，但控制码是「卡住」不是「静默挂死�
   const probe = new LivenessProbe({
     cwd,
     windowMs: 400,
-    busyCapMs: 300,
+    toolStallCapMs: 300,
     onSilent: (seconds, detail) => {
       info = { seconds, detail }
     },
@@ -107,7 +107,7 @@ test('resetBusy 之后立刻回到静默判定', async () => {
   const probe = new LivenessProbe({
     cwd,
     windowMs: 400,
-    busyCapMs: 60000,
+    toolStallCapMs: 60000,
     onSilent: seconds => {
       fired = seconds
     },
@@ -132,7 +132,7 @@ test('toolEnd 多调几次不会把计数变成负数', async () => {
   const probe = new LivenessProbe({
     cwd,
     windowMs: 60000,
-    busyCapMs: 60000,
+    toolStallCapMs: 60000,
     onSilent: () => {},
   })
   try {
@@ -152,7 +152,7 @@ test('Watchdog 层透传 busy 状态，进新一阶时自动清零', async () =>
   const dog = new Watchdog({
     cwd,
     logPath: join(cwd, 'run.log'),
-    settings: { silentMsBuild: 400, budgetUsd: 10, busyCapMs: 60000 },
+    settings: { silentMsBuild: 400, budgetUsd: 10, toolStallCapMs: 60000 },
   })
   try {
     dog.beginStage(3, 'deepseek-v4.1-flash')
@@ -178,7 +178,7 @@ test('熔断之后 toolStart/toolEnd 不再改动状态', async () => {
   const dog = new Watchdog({
     cwd,
     logPath: join(cwd, 'run.log'),
-    settings: { silentMsBuild: 300, budgetUsd: 10, busyCapMs: 60000 },
+    settings: { silentMsBuild: 300, budgetUsd: 10, toolStallCapMs: 60000 },
   })
   try {
     dog.beginStage(3, 'deepseek-v4.1-flash')
@@ -207,7 +207,7 @@ test('pardon() 撤销熔断，signal 换成没 abort 过的新的', async () => 
   const dog = new Watchdog({
     cwd,
     logPath: join(cwd, 'run.log'),
-    settings: { silentMsBuild: 300, budgetUsd: 10, busyCapMs: 60000 },
+    settings: { silentMsBuild: 300, budgetUsd: 10, toolStallCapMs: 60000 },
   })
   try {
     dog.beginStage(3, 'deepseek-v4.1-flash')
@@ -232,7 +232,7 @@ test('pardon() 之后守护器还能再熔断——不是一次性的免死金�
   const dog = new Watchdog({
     cwd,
     logPath: join(cwd, 'run.log'),
-    settings: { silentMsBuild: 300, budgetUsd: 10, busyCapMs: 60000 },
+    settings: { silentMsBuild: 300, budgetUsd: 10, toolStallCapMs: 60000 },
   })
   try {
     dog.beginStage(3, 'deepseek-v4.1-flash')
@@ -257,7 +257,7 @@ test('没熔断时 pardon() 返回 false，什么都不改', async () => {
   const dog = new Watchdog({
     cwd,
     logPath: join(cwd, 'run.log'),
-    settings: { silentMsBuild: 60000, budgetUsd: 10, busyCapMs: 60000 },
+    settings: { silentMsBuild: 60000, budgetUsd: 10, toolStallCapMs: 60000 },
   })
   try {
     const before = dog.signal
@@ -281,7 +281,7 @@ test('agent 说它不闲，就不判死——哪怕一个事件都没有', async
   const probe = new LivenessProbe({
     cwd,
     windowMs: 400,
-    busyCapMs: 60000,
+    toolStallCapMs: 60000,
     onSilent: s => {
       fired = s
     },
@@ -304,7 +304,7 @@ test('agent 说它闲，就按正常静默规则判死', async () => {
   const probe = new LivenessProbe({
     cwd,
     windowMs: 400,
-    busyCapMs: 60000,
+    toolStallCapMs: 60000,
     onSilent: s => {
       fired = s
     },
@@ -320,13 +320,13 @@ test('agent 说它闲，就按正常静默规则判死', async () => {
   }
 })
 
-test('agent 忙过一个上限也判，控制码是「卡住」', async () => {
-  const cwd = await mkdtemp(join(tmpdir(), 'flow-agent-stall-'))
+test('agent 说 running 就没有任何上限——超过 toolStallCapMs 也不判死', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'flow-agent-working-'))
   let info
   const probe = new LivenessProbe({
     cwd,
     windowMs: 400,
-    busyCapMs: 300,
+    toolStallCapMs: 300,
     onSilent: (s, d) => {
       info = { s, d }
     },
@@ -334,9 +334,8 @@ test('agent 忙过一个上限也判，控制码是「卡住」', async () => {
   try {
     probe.watchAgent({ status: 'running' })
     await sleep(1400)
-    assert.notEqual(info, undefined, '忙不是免死金牌，忙过一个上限照样判')
-    assert.equal(info.d?.stalledTool, true)
-    assert.match(String(info.d?.label), /agent\.status=running/u, '要说清是 agent 一直不闲，不是某个工具卡住')
+    assert.equal(info, undefined, 'agent 说自己在 running 时就是有效心跳，跑多久都不能判死')
+    assert.ok(probe.agentStats.busy >= 2)
   } finally {
     probe.dispose()
     await rm(cwd, { recursive: true, force: true })
@@ -349,7 +348,7 @@ test('clearAgent 之后不再问状态，回到文件心跳判定', async () => 
   const probe = new LivenessProbe({
     cwd,
     windowMs: 400,
-    busyCapMs: 60000,
+    toolStallCapMs: 60000,
     onSilent: s => {
       fired = s
     },
@@ -374,7 +373,7 @@ test('agent 状态读不到（没有这个字段）时退回文件心跳，不�
   const probe = new LivenessProbe({
     cwd,
     windowMs: 400,
-    busyCapMs: 60000,
+    toolStallCapMs: 60000,
     onSilent: s => {
       fired = s
     },

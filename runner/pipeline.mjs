@@ -35,7 +35,17 @@ import {
   writeEvidence,
   evidenceSummary,
 } from '../evidence.mjs'
-import { resolveAesthetic, planNote, ceilingPlanNote, buildRules, checkRules, VISUAL_CARRIERS } from '../aesthetic.mjs'
+import {
+  resolveAesthetic,
+  planNote,
+  ceilingPlanNote,
+  buildRules,
+  checkRules,
+  VISUAL_CARRIERS,
+  PREVIEW_DIR,
+} from '../aesthetic.mjs'
+import { scanProjectContrast, formatContrastReport } from '../checks/contrast.mjs'
+import { scanProjectWhitespace, formatWhitespaceReport } from '../checks/whitespace.mjs'
 import {
   CARRIER_IDS,
   CUE_KEYS,
@@ -559,7 +569,7 @@ function stageOptions(s, extra) {
     onBegin: () => watchdog?.beginStage(stageNoOf(extra.stageKey), extra.model),
     // 子会话每出一步就顶一下心跳。这一条是修「静默挂死误判」的关键：
     // 没有它，一阶跑过静默窗口（实施/质检 900 秒）就必被判死，哪怕它一直在干活。
-    onHeartbeat: () => watchdog?.touch(),
+    onHeartbeat: frame => (frame === undefined ? watchdog?.touch() : watchdog?.streamFrame(frame)),
     // 但心跳救不了长命令：子会话调 bash 跑 ffmpeg，发出 tool/call 之后事件流
     // 就断了，命令跑多久断多久。下面三行把「有工具在跑」这段单独报给守护器，
     // 让它在渲染、编译、跑测试期间不算静默；收尾再清一次，免得上一次
@@ -572,8 +582,8 @@ function stageOptions(s, extra) {
     // 只靠它的话整条保护会静默失效。
     onAgent: agent => watchdog?.watchAgent(agent),
     onAgentReset: () => watchdog?.clearAgent(),
-    // 阶段超时也按这个走：只在「没在干活」的时候扣时间预算。
-    isBusy: () => watchdog?.busy === true,
+    // 阶段超时只在「确实没人在干活」的时候扣时间（工具在跑或 agent 说 running 都不扣）。
+    isBusy: () => watchdog?.busy === true || watchdog?.working === true,
     onFail: (attempt, outcome) => {
       // 每次没成都写清原因：是超时、是被取消、还是子会话自己报错。
       // 没有这一行，日志读起来就是「又跑了一遍」，看不出问题在哪。
@@ -1621,14 +1631,19 @@ async function logHeartbeat(s, built) {
   //   事件 —— 灵敏，但可能整条接不上（真机上出现过 events=0）
   //   agent 状态 —— 一定能读，但只能区分「闲」和「不闲」
   // 一行写出两个数，下次哪一道坏了当场看得出来，不用再靠文件时间戳反推。
-  const parts = [`${hb.events} 个事件`, `${hb.tools} 次工具调用`, `agent 状态问了 ${st.seen} 次（不闲 ${st.busy} 次）`]
-  if (hb.tools === 0 && st.busy === 0) {
+  const parts = [
+    `${hb.events} 个事件`,
+    `${hb.frames ?? 0} 帧模型输出`,
+    `${hb.tools} 次工具调用`,
+    `agent 状态问了 ${st.seen} 次（不闲 ${st.busy} 次）`,
+  ]
+  if (hb.tools === 0 && st.busy === 0 && (hb.frames ?? 0) === 0) {
     await logLine(
       cwd,
       project,
-      `长命令保护两道保险都没工作（${parts.join('，')}）：` +
-        '事件一次没接到、agent 状态一次没见到非 idle，这一阶碰上长命令会被误杀。' +
-        '核对 runner/stage.mjs 的参数解析和 runner/pipeline.mjs 里的 onAgent 接线。',
+      `心跳保护三条信号都没工作（${parts.join('，')}）：` +
+        '事件、流式帧一次没接到，agent 状态一次没见到非 idle，这一阶碰上长任务可能被误杀。' +
+        '核对 runner/stage.mjs 的 session/event、agent/assistant-stream 接线和 runner/pipeline.mjs 里的 onAgent 接线。',
     )
   } else {
     await logLine(cwd, project, `心跳：${parts.join('，')}`)
@@ -3335,6 +3350,31 @@ async function coverageStopOf(state, { diffPaths, rework, planText, buildSummary
  * 这一段是从原来的 `checkPhase` 里原样搬出来的。上一段的产出由 `round`
  * 带过来，本段的产出再写回 `round`，所以段与段之间没有隐式闭包。
  */
+/** 网页类视觉产出在质检前硬算真实 hex 对比度，把数字直接喂给质检。 */
+async function contrastNoteOf(cwd, project, aesthetic) {
+  if (!aesthetic?.enabled || !Array.isArray(aesthetic.carriers) || !aesthetic.carriers.includes('page')) return ''
+  const result = await scanProjectContrast(cwd)
+  await logLine(cwd, project, `对比度检查：${result.summary}`)
+  return formatContrastReport(result)
+}
+
+/**
+ * 视觉产出在质检前硬算留白分布，把头重脚轻变成能引用的坐标数字。
+ *
+ * 对比度只能从 CSS 算，留白只能从渲染结果算——两者互补，都得在质检前给出；
+ * 靠模型看三张缩略图，说不清「底部 35% 空了多少」。
+ *
+ * 只对视觉载体跑：写文章没有渲染图，扫出来只会是空。
+ */
+async function whitespaceNoteOf(cwd, project, aesthetic) {
+  const carriers = Array.isArray(aesthetic?.carriers) ? aesthetic.carriers : []
+  if (aesthetic?.enabled !== true || !carriers.some(carrier => VISUAL_CARRIERS.includes(carrier))) return ''
+  const result = await scanProjectWhitespace(cwd, { dirs: [join(cwd, PREVIEW_DIR), cwd] })
+  if (result.checked === 0) return ''
+  await logLine(cwd, project, `留白检查：${result.summary}`)
+  return formatWhitespaceReport(result)
+}
+
 async function oobPart(state, round) {
   const { ctx, cwd, project, settings, aesthetic, domain, useDesktop, watchdog } = state
   const { quickMode, liteMode, attempts } = state
@@ -3410,7 +3450,7 @@ async function oobPart(state, round) {
     tailLog((await readArtifact(cwd, project, ARTIFACT.log)) ?? ''),
     diffForQa,
     renderKnownIssues(previousIssues),
-  )}${describeAssertions(gate)}${aesthetic.enabled === true ? checkRules(aesthetic.carriers) : ''}${domainQaChecks(domain)}${useDesktop ? desktopQaNote() : ''}`
+  )}${describeAssertions(gate)}${aesthetic.enabled === true ? checkRules(aesthetic.carriers) : ''}${await contrastNoteOf(cwd, project, aesthetic)}${await whitespaceNoteOf(cwd, project, aesthetic)}${domainQaChecks(domain)}${useDesktop ? desktopQaNote() : ''}`
 
   // 有预览图就喂进去。喂不了（模型不支持看图）也有退路：prompt 里已经写了
   // 「没有预览图就写审美未核」，不会静默放行。

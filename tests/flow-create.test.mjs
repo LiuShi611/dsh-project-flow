@@ -184,3 +184,289 @@ test('flowRootOf 不配且不是系统盘，就是 cwd 下的「工作流」', (
   if (data === undefined) return
   assert.equal(flowRootOf(`${data}\\demo`, settingsOf()), join(`${data}\\demo`, '工作流'))
 })
+
+// ── 门控真跑：目录已存在时第二次也要能进去 ────────────────
+//
+// 这一节验的是「工具真的走完那段逻辑」，不是纯函数。
+// 以前的毛病正是纯函数全绿、工具里判断错了字段：
+//   if (ensured.created === true) cwd = ensured.root
+// created 只表示「这次新建的」，第二次调用时目录早就在，它是 false，
+// 于是 cwd 没换，紧接着被 insideFlow 拒掉，报「不在工作流目录里」——
+// 目录明明就在那儿。只看纯函数永远发现不了。
+
+/** 一个够 apply 跑起来的最小宿主。子会话一律失败：验的是门控，不是流水跑通。 */
+function fakeCtx() {
+  const tools = new Map()
+  const commands = new Map()
+  const cmdEffects = []
+  const commandsSvc = {
+    register(def) {
+      commands.set(def.name, def)
+      return () => commands.delete(def.name)
+    },
+  }
+  const commandsCtx = {
+    get: name => (name === 'commands' ? commandsSvc : undefined),
+    effect: fn => {
+      cmdEffects.push(fn)
+    },
+  }
+  const ctx = {
+    subagents: {
+      startActivation() {
+        return { result: Promise.reject(new Error('门控用例：子会话不起')), dispose: async () => {} }
+      },
+    },
+    tools: {
+      register(tool) {
+        tools.set(tool.name, tool)
+        return () => tools.delete(tool.name)
+      },
+    },
+    systemPrompt: { section: () => () => {}, getSectionOrder: () => 2800 },
+    // 工具注册包在 ctx.effect 里，不真跑一遍注册函数，tools 里就是空的。
+    effect(fn) {
+      const off = fn()
+      return typeof off === 'function' ? off : () => {}
+    },
+    inject(_names, fn) {
+      fn(commandsCtx)
+      for (const effect of cmdEffects) effect()
+    },
+    get: () => undefined,
+    on: () => () => {},
+    logger: { info() {}, warn() {}, error() {} },
+    root: {},
+  }
+  return { ctx, tools, commands }
+}
+
+/** 合格的盲区：门控会逐条读，写得太笼统会先被它拦掉，验不到目录逻辑。 */
+const BLIND = {
+  permissions: '只动这个临时目录里的 text.txt，不碰工作区以外任何路径，也不涉及外部账号或凭证',
+  concurrency: '单人单次运行，同一时刻只有一个流水在跑，不需要排队也不需要加锁',
+  edge_cases: '子会话失败就停在原地交人，不自动重试；目录建不出来就报错退出，不留半截产物',
+  stack: '仓库里只有纯文本文件，不加任何依赖也不需要编译，Node 内置模块够用',
+  data_flow: '读 text.txt 原内容再追加一行写回同一个文件，不经过第三方存储也不做脱敏',
+}
+
+/**
+ * 把 DSH_HOME 指到临时目录再跑。
+ *
+ * 不隔离的话 settingsOf() 会合并用户真实的 `~/.dsh/project-flow.json`
+ * （那台机器上 flowRoot 写着 D:\工作流），这一套就会往真实工作流目录里写东西。
+ */
+async function withIsolatedHome(fn) {
+  const previous = process.env.DSH_HOME
+  const home = await mkdtemp(join(tmpdir(), 'pf-create-home-'))
+  process.env.DSH_HOME = home
+  try {
+    return await fn()
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+/**
+ * 这一次调用有没有被「目录门控」拦下来。
+ *
+ * 不能只看 `outcome === 'blocked'`：阶段失败停机也是 blocked，而这一套的
+ * 子会话是故意起的假的，规划必然失败。门控的独有特征是那句判词。
+ */
+const gatedOut = value => `${value.verdict}\n${value.note}`.includes('不在「工作流」目录里')
+
+test('strict 下目录已存在时，第二次从普通目录开工也进得去', () =>
+  withIsolatedHome(() =>
+    withTemp(async dir => {
+      const flowRoot = join(dir, '工作流')
+      const { ctx, tools } = fakeCtx()
+      mod.apply(ctx, {
+        flowRoot,
+        flowGate: 'strict',
+        autoCreateFlowDir: true,
+        snapshotEnabled: false,
+        watchdogEnabled: false,
+        maxStageRetries: 0,
+        testTimeoutMs: 15000,
+      })
+
+      const tool = tools.get('project_run')
+      assert.ok(tool !== undefined, 'project_run 没注册上')
+      const call = () =>
+        tool.execute(
+          {
+            project: 'gate-twice',
+            intent: '写一个文件',
+            requirements: ['有个文件'],
+            intentConfidence: 96,
+            questionsAsked: 1,
+            blindspots: BLIND,
+            assumptions: [],
+          },
+          { agent: { session: { header: { cwd: dir } } }, signal: undefined },
+        )
+
+      const first = await call()
+      assert.equal(gatedOut(first), false, `第一次就被门控拦了：${first.verdict}`)
+      assert.equal(existsSync(flowRoot), true, '第一次应该把工作流目录建出来')
+
+      // 第二次：目录已经存在，created 是 false。这正是以前翻车的那一下。
+      const second = await call()
+      assert.equal(gatedOut(second), false, `第二次被门控拦了（目录明明已经存在）：${second.note}`)
+      assert.ok(second.artifacts.startsWith(flowRoot), `产物应该落在工作流目录里，实际 ${second.artifacts}`)
+    }),
+  ))
+
+test('配了还不存在的绝对 flowRoot：开跑时自动建出来并切进去', () =>
+  withIsolatedHome(() =>
+    withTemp(async dir => {
+      // 三层都不存在：验的是递归建，不是「父目录刚好在」。
+      const flowRoot = join(dir, '还没建', '工作流')
+      assert.equal(existsSync(flowRoot), false, '前提：这个目录此刻不存在')
+      const { ctx, tools } = fakeCtx()
+      mod.apply(ctx, {
+        flowRoot,
+        flowGate: 'strict',
+        autoCreateFlowDir: true,
+        snapshotEnabled: false,
+        watchdogEnabled: false,
+        maxStageRetries: 0,
+        testTimeoutMs: 15000,
+      })
+
+      const value = await tools.get('project_run').execute(
+        {
+          project: 'gate-mkdir',
+          intent: '写一个文件',
+          requirements: ['有个文件'],
+          intentConfidence: 96,
+          questionsAsked: 1,
+          blindspots: BLIND,
+          assumptions: [],
+        },
+        { agent: { session: { header: { cwd: dir } } }, signal: undefined },
+      )
+
+      assert.equal(existsSync(flowRoot), true, '配置指向的目录没被建出来')
+      assert.equal(gatedOut(value), false, `建了目录还是被拦：${value.note}`)
+      assert.ok(value.artifacts.startsWith(flowRoot), `产物应该落在配置的目录里，实际 ${value.artifacts}`)
+    }),
+  ))
+
+test('/flow 在目录已存在时也要把 cwd 一路传下去', () =>
+  withIsolatedHome(() =>
+    withTemp(async dir => {
+      const flowRoot = join(dir, '工作流')
+      const { ctx, commands } = fakeCtx()
+      mod.apply(ctx, {
+        flowRoot,
+        flowGate: 'strict',
+        autoCreateFlowDir: true,
+        snapshotEnabled: false,
+        watchdogEnabled: false,
+        maxStageRetries: 0,
+      })
+      const flow = commands.get('flow')
+      assert.ok(flow !== undefined, '/flow 没注册上')
+      const run = () => flow.handler({ agent: { session: { header: { cwd: dir } } }, rawInput: '做个东西' })
+
+      const first = await run()
+      assert.match(first.text, /cwd: "/, `第一次应该带上 cwd：${first.text.slice(0, 200)}`)
+      // 第二次：目录已存在，created 是 false。不判 moved 的话这一行就没了，
+      // 模型拿到的是会话默认目录，project_run 紧接着被门控拒掉。
+      const second = await run()
+      assert.match(second.text, /cwd: "/, `第二次没把 cwd 传下去：${second.text.slice(0, 200)}`)
+      assert.ok(second.text.includes(flowRoot), `cwd 应该指向工作流目录：${second.text.slice(0, 200)}`)
+    }),
+  ))
+
+// ── 没有配 flowRoot 的那条路 ────────────────────────────
+//
+// 上面三套都显式配了绝对 flowRoot，走的是「配了就直接干在那儿」那条分支，
+// 根本到不了 ensureFlowRoot。而「判 created 而不是 moved」这个错只发生在
+// ensureFlowRoot 那条分支上——没配 flowRoot、由插件自己建「工作流」目录时。
+// 所以这一条必须单独验，否则那个 bug 一套都不会红。
+
+/**
+ * 在数据盘上开临时目录。
+ *
+ * 没配 flowRoot 时 `flowRootOf` 有一条「不往系统盘上建」的规则：cwd 在 C 盘
+ * 就会把根挪到别的盘（本机是 D:\工作流）。测试目录落在系统盘上就会写到真实
+ * 工作流目录里，那是绝不能发生的事。所以先挑一个非系统盘。
+ */
+const withDataTemp = async fn => {
+  const candidates = process.platform === 'win32' ? ['D:\\', 'E:\\', 'F:\\'] : [tmpdir()]
+  let dir
+  for (const base of candidates) {
+    try {
+      dir = await mkdtemp(join(base, 'pf-create-'))
+      break
+    } catch {
+      // 这个盘不能写，试下一个
+    }
+  }
+  // 目录建出来了就一定得跑完：不能把 fn 包在「换个盘再试」的 catch 里，
+  // 那会把断言失败也当成「这个盘不能写」吞掉，然后一路退到 return undefined，
+  // 最后一条断言都没跑、测试却显示通过。
+  if (dir === undefined) return undefined
+  try {
+    return await fn(dir)
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 })
+  }
+}
+
+test('没配 flowRoot 时，第二次开工也要认已经建好的「工作流」目录', () =>
+  withIsolatedHome(async () => {
+    const done = await withDataTemp(async dir => {
+      const settings = { flowGate: 'strict', autoCreateFlowDir: true }
+      const expected = join(dir, '工作流')
+      // 自检：确认这台机器上根就落在这个临时目录下。不等说明会挪到别处，
+      // 那就不能在这儿跑（会把文件写进真实工作流目录）。
+      if (flowRootOf(dir, settings) !== expected) return `根不在临时目录下：${flowRootOf(dir, settings)}`
+
+      const { ctx, tools } = fakeCtx()
+      mod.apply(ctx, {
+        flowGate: 'strict',
+        autoCreateFlowDir: true,
+        snapshotEnabled: false,
+        watchdogEnabled: false,
+        maxStageRetries: 0,
+        testTimeoutMs: 15000,
+      })
+      const tool = tools.get('project_run')
+      assert.ok(tool !== undefined, 'project_run 没注册上')
+      const call = () =>
+        tool.execute(
+          {
+            project: 'gate-created',
+            intent: '写一个文件',
+            requirements: ['有个文件'],
+            intentConfidence: 96,
+            questionsAsked: 1,
+            blindspots: BLIND,
+            assumptions: [],
+          },
+          { agent: { session: { header: { cwd: dir } } }, signal: undefined },
+        )
+
+      const first = await call()
+      assert.equal(gatedOut(first), false, `第一次就被门控拦了：${first.note}`)
+      assert.equal(existsSync(expected), true, '第一次应该把「工作流」目录建出来')
+
+      // 第二次：目录已经在，ensureFlowRoot 返回 created=false、moved=true。
+      // 判 created 的话 cwd 不换，紧接着被门控拒。
+      //
+      // 注意：不能只看 outcome。stage 失败也是 blocked，所以这里认的是
+      // 「产物落在哪儿」——门控把 cwd 留在原目录时，产物会写到
+      // <dir>/.project-flow 而不是 <dir>/工作流/.project-flow。
+      const second = await call()
+      assert.equal(gatedOut(second), false, `第二次被门控拦了——目录明明已经建好：${expected}\n${second.note}`)
+      assert.ok(second.artifacts.startsWith(expected), `第二次的产物跑到了工作流目录外面：${second.artifacts}`)
+      return ''
+    })
+    // 没有可写的非系统盘（或根会被挪走）：写明原因而不是静默通过。
+    if (typeof done === 'string' && done !== '') assert.diagnostic(`跳过：${done}`)
+  }))

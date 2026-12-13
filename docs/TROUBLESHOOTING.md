@@ -106,7 +106,7 @@ CODEX_CLI_PATH="C:\Users\you\AppData\Local\OpenAI\Codex\bin\...\codex.exe" flow 
 
 ```json
 // ~/.dsh/project-flow.json
-{ "silentMsPlan": 3600000, "silentMsBuild": 7200000, "silentMsCheck": 7200000 }
+{ "silentMsPlan": 600000, "silentMsBuild": 1200000, "silentMsCheck": 1200000 }
 ```
 
 调完用 `project_resume` 接着跑，不用从头来。

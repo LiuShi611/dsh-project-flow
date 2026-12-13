@@ -244,7 +244,7 @@ export async function runStage(ctx, options) {
      * 「长命令保护」就静默失效了——那是最难查的一种坏法，代码全对、测试全绿、
      * 线上照样误杀。有了这两个数，调用方在一次事件都没接到时可以当场报警。
      */
-    const beat = { events: 0, tools: 0 }
+    const beat = { events: 0, tools: 0, frames: 0 }
     const start = async route =>
       subagentsOf(ctx).startActivation({
         provider: route.provider,
@@ -297,28 +297,40 @@ export async function runStage(ctx, options) {
       const child = activation?.kind === 'local' ? activation.handle?.agent : undefined
       if (child?.ctx?.on === undefined) return () => {}
       const session = child.session
-      let off
+      const offs = []
       try {
-        off = child.ctx.on('session/event', (...args) => {
-          const parsed = parseSessionEvent(args, session)
-          if (parsed.foreign === true) return
-          beat.events += 1
-          if (parsed.toolStart === true) {
-            beat.tools += 1
-            onToolStart?.(parsed.label)
-          } else if (parsed.toolEnd === true) {
-            onToolEnd?.()
-          }
-          onHeartbeat?.()
-        })
+        offs.push(
+          child.ctx.on('session/event', (...args) => {
+            const parsed = parseSessionEvent(args, session)
+            if (parsed.foreign === true) return
+            beat.events += 1
+            if (parsed.toolStart === true) {
+              beat.tools += 1
+              onToolStart?.(parsed.label)
+            } else if (parsed.toolEnd === true) {
+              onToolEnd?.()
+            }
+            onHeartbeat?.()
+          }),
+        )
+        offs.push(
+          child.ctx.on('agent/assistant-stream', payload => {
+            if (payload?.agent !== child) return
+            beat.events += 1
+            beat.frames += 1
+            onHeartbeat?.(payload?.frame)
+          }),
+        )
       } catch {
-        return () => {}
+        // 部分监听器挂失败不影响已有监听器
       }
       return () => {
-        try {
-          off?.()
-        } catch {
-          // 摘监听失败不能影响主流程收尾
+        for (const off of offs) {
+          try {
+            off?.()
+          } catch {
+            // 摘监听失败不能影响主流程收尾
+          }
         }
         // 收尾时把剩下的「在跑」全部作废：被取消的命令不会再有 tool/result，
         // 计数留着就会漏到下一阶。

@@ -17,7 +17,10 @@ export const CONFIG_DEFAULTS = Object.freeze({
   maxConcurrentProjects: 2,
   maxStageRetries: 2,
   stageRetryDelayMs: 3000,
-  stageTimeoutMs: 900000,
+  // 按墙钟的硬止损。0 = 不限（默认）。
+  // 心跳才是判活的唯一依据；这一项只在「子会话连 abort 都不响应」这种
+  // 心跳完全失效的场景下才有意义，默认关掉。
+  stageTimeoutMs: 0,
   staleLockMs: 1800000,
   snapshotEnabled: true,
   snapshotExcludes: '',
@@ -37,10 +40,10 @@ export const CONFIG_DEFAULTS = Object.freeze({
   domainsDir: '',
   watchdogEnabled: true,
   maxRepeatErrors: 3,
-  silentMsPlan: 1800000,
-  silentMsBuild: 3600000,
-  silentMsCheck: 3600000,
-  busyCapMs: 1800000,
+  silentMsPlan: 300000,
+  silentMsBuild: 600000,
+  silentMsCheck: 600000,
+  toolStallCapMs: 1800000,
   budgetUsd: 10,
   priceTable: '',
   testCommand: 'auto',

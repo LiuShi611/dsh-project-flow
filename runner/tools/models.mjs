@@ -58,7 +58,7 @@ export function create(ctx, rt) {
           ),
           stage(5, '验收', '主对话', '', '由界面顶部的模型选择决定，插件改不了'),
           `返工上限：${settings.maxRework} 次；并发项目：${settings.maxConcurrentProjects}`,
-          `自愈：单段失败重试 ${settings.maxStageRetries} 次，单段超时 ${Math.round(settings.stageTimeoutMs / 1000)} 秒，锁超过 ${Math.round(settings.staleLockMs / 60000)} 分钟无心跳算遗留`,
+          `自愈：单段失败重试 ${settings.maxStageRetries} 次，单段超时 ${settings.stageTimeoutMs > 0 ? `${Math.round(settings.stageTimeoutMs / 1000)} 秒` : '不限'}，锁超过 ${Math.round(settings.staleLockMs / 60000)} 分钟无心跳算遗留`,
           '换模型：在界面顶部切主对话模型，没单独指定的段就都跟着变；只想换某一段用 project_set_model',
           `快照：${settings.snapshotEnabled === true ? '每次实施前后各打一张，可用 project_rollback 回滚' : '已关闭（snapshotEnabled=false）'}`,
           `版权：${COPYRIGHT}`,

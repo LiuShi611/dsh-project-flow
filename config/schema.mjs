@@ -36,6 +36,7 @@ export const Config = z.object({
   // it, and treat a lock file older than staleLockMs as leftover from a crash.
   maxStageRetries: z.natural().default(D.maxStageRetries),
   stageRetryDelayMs: z.natural().default(D.stageRetryDelayMs),
+  /** 按墙钟的硬止损（毫秒）。默认 0 = 不限；心跳才是判活的唯一依据，只在子会话连 abort 都不响应时才需开启。 */
   stageTimeoutMs: z.natural().default(D.stageTimeoutMs),
   staleLockMs: z.natural().default(D.staleLockMs),
   // Snapshot / rollback knobs. Snapshots need git; without it the pipeline still
@@ -133,13 +134,12 @@ export const Config = z.object({
   silentMsBuild: z.natural().default(D.silentMsBuild),
   silentMsCheck: z.natural().default(D.silentMsCheck),
   /**
-   * 一个工具最多允许跑多久（毫秒），超了才算卡住。
+   * 读不到 agent 状态、同时有工具在跑时，最多容忍多久（毫秒），超了才算卡住。
    *
-   * 静默窗口衡量的是「有没有动静」，量不到长命令——子会话调 bash 渲视频，
-   * 九分钟一个事件都没有，跟挂死一模一样。所以工具在跑的这段时间单独按这个
-   * 上限管：默认 30 分钟，够渲一部长片；要跑更久的活就把它调大。
+   * 三重失效兜底：只在事件通道断、拿不到 agent 状态、只剩工具计数时生效。
+   * 正常状态下只要 agent.status !== 'idle' 就不受此上限约束。默认 30 分钟。
    */
-  busyCapMs: z.natural().default(D.busyCapMs),
+  toolStallCapMs: z.natural().default(D.toolStallCapMs),
   // 预算上限。用 z.number 而不是 z.natural：z.natural 只收整数，
   // 想设 2.5 美元会被 schema 挡掉并报 "expected number multiple of 1"——
   // 一个按字符估的花费上限，粒度卡在 1 美元太粗了。

@@ -17,6 +17,7 @@ import {
 } from '../../workspace/paths.mjs'
 import { buildResumePlan } from '../../workspace/resume.mjs'
 import { defineTool } from '../../shared/tool.mjs'
+import { mkdir } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { logLine } from '../../persistence/log.mjs'
 import { acquireSlot } from '../../state/registry.mjs'
@@ -268,20 +269,32 @@ export function create(ctx, rt) {
        */
       async function runProjectOnce() {
         let cwd = args.cwd !== undefined && isAbsolute(args.cwd) ? args.cwd : cwdOf(ctx, parent)
+        // 建不出来要留话：后面那句拒绝只说「不在工作流目录里」，看不出是权限问题。
+        let createError
+        let createAttempt
         // 配了绝对 flowRoot：这次就干在那儿，不拒绝。
         //
         // 以前这里是「配了就不挪，让门控拒绝并说清该去哪」。真机器上的结果是
         // 656 个会话没一个 cwd 落在工作流目录里（434 个在默认工作区、140 个在
         // 盘符根、83 个在别处），于是工作模式一次也开不起来——用户报的正是这个。
         // 用户配 flowRoot 说的是「工作流固定在这儿」，不是「我只在这棵子树里开会话」。
+        //
+        // 光挪不建也不行：配置指向的目录还没建出来时，cwd 指过去之后
+        // insideFlow 会认（路径对得上），可后面所有写入都对着一个不存在的目录，
+        // 报出来的是 ENOENT 而不是「目录还没建」。所以这里先 mkdir。
         if (flowRootConfigured(settings) && !insideFlow(cwd, settings)) {
-          cwd = flowRootTargetOf(cwd, settings)
+          const target = flowRootTargetOf(cwd, settings)
+          try {
+            await mkdir(target, { recursive: true })
+            cwd = target
+          } catch (error) {
+            createError = error?.message ?? String(error)
+            createAttempt = target
+          }
         }
         // 这道门是给人的，不是给模型的。但「建目录」这一步不该也压给人：
         // 不在工作流目录里就先替他建出来，然后把这次的工作目录指过去。
         // 边界没松——活还是在「工作流」里干——只是不用他自己去 mkdir 再切工作区。
-        let createError
-        let createAttempt
         if (
           !flowRootConfigured(settings) &&
           settings.autoCreateFlowDir === true &&
@@ -289,8 +302,10 @@ export function create(ctx, rt) {
           !insideFlow(cwd, settings)
         ) {
           const ensured = await ensureFlowRoot(cwd, settings)
-          if (ensured.created === true) cwd = ensured.root
-          // 建不出来要留话：后面那句拒绝只说「不在工作流目录里」，看不出是权限问题。
+          // 判 moved 而不是 created：created 只表示「这次新建的」，目录早就存在时
+          // 它是 false。那样第二次从同一个普通目录开工会拿不到 root，紧接着被
+          // insideFlow 拒掉，报「不在工作流目录里」——目录明明就在那儿。
+          if (ensured.moved === true) cwd = ensured.root
           createError = ensured.error
           createAttempt = ensured.attempted
         }

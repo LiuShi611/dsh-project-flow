@@ -37,7 +37,14 @@ export const FAULT = {
  * ffmpeg 老老实实跑九分钟，中途一个字都不吐——它不是在挂死，它是在干活。
  * 默认 30 分钟，够渲一部长片；真要跑更久的活，配置里调 busyCapMs。
  */
-const DEFAULT_BUSY_CAP_MS = 1800000
+/**
+ * 读不到 agent 状态、同时有工具在跑时，最多容忍多久。
+ *
+ * 这不是「干活太久了判死」，而是**三重失效兜底**：事件通道断了、agent 对象
+ * 拿不到、只剩下一个工具计数。这种情况下除了它的持续时间没有任何信息，
+ * 才拿这个数当上限。正常状态（agent 说自己在 running）不受它约束。
+ */
+const DEFAULT_TOOL_STALL_CAP_MS = 1800000
 
 /**
  * 进程级共享预算池。
@@ -319,7 +326,7 @@ export class LivenessProbe {
   /** 还没返回的工具个数。>0 表示子会话卡在一条命令里，不是在挂死。 */
   #busy = 0
   #busySince = 0
-  #busyCapMs
+  #toolStallCapMs
   #busyLabel = ''
   /**
    * 子会话本体，用来问它忙不忙。
@@ -333,12 +340,19 @@ export class LivenessProbe {
   #agentSince = 0
   #agentSeen = 0
   #agentBusy = 0
+  /** 这一阶到现在为止，agent 有没有说过自己在 running（用于诊断输出）。 */
+  #agentEverRan = false
 
-  constructor({ cwd, windowMs, onSilent, busyCapMs }) {
+  /**
+   * @param {{ cwd: string, windowMs: number, onSilent: (seconds: number, info?: object) => void,
+   *   toolStallCapMs?: number, busyCapMs?: number }} options
+   */
+  constructor({ cwd, windowMs, onSilent, toolStallCapMs, busyCapMs }) {
     this.#cwd = cwd
     this.#windowMs = windowMs
     this.#onSilent = onSilent
-    this.#busyCapMs = Number.isFinite(busyCapMs) && busyCapMs > 0 ? busyCapMs : DEFAULT_BUSY_CAP_MS
+    const cap = toolStallCapMs ?? busyCapMs
+    this.#toolStallCapMs = Number.isFinite(cap) && cap > 0 ? cap : DEFAULT_TOOL_STALL_CAP_MS
     // 间隔跟着窗口走：窗口小就查得勤，窗口大就不折腾。
     // 下限 200ms 是为了测试能验到判定本身，不是为了让线上跑这么快。
     const interval = Math.min(15000, Math.max(200, Math.floor(windowMs / 4)))
@@ -350,8 +364,8 @@ export class LivenessProbe {
     if (typeof ms === 'number' && ms > 0) this.#windowMs = ms
   }
 
-  setBusyCap(ms) {
-    if (typeof ms === 'number' && ms > 0) this.#busyCapMs = ms
+  setToolStallCap(ms) {
+    if (typeof ms === 'number' && ms > 0) this.#toolStallCapMs = ms
   }
 
   beat() {
@@ -364,6 +378,17 @@ export class LivenessProbe {
    * 这是「活着」最直接的证据，比文件 mtime 更早、更灵敏。
    */
   touch() {
+    this.#lastTouch = Date.now()
+    if (this.#fired === true) this.#fired = false
+  }
+
+  /**
+   * 模型吐出了一帧。只看 chunk 帧（含纯思考期的 reasoning-delta）。
+   * @param {{type?: string}} frame 宿主发来的 AssistantStreamFrame
+   */
+  streamFrame(frame) {
+    const kind = typeof frame?.type === 'string' ? frame.type : ''
+    if (kind !== 'chunk') return
     this.#lastTouch = Date.now()
     if (this.#fired === true) this.#fired = false
   }
@@ -417,6 +442,12 @@ export class LivenessProbe {
     // 统计在挂上新 agent 时清零：留着上一阶的数只会让人读错。
     this.#agentSeen = 0
     this.#agentBusy = 0
+    // 「这一阶有没有跑起来过」也要清。
+    //
+    // 探针可能跨阶复用（watchdog 只有一个 liveness），上一阶确实 running 过，
+    // 这一阶从第一秒就卡死。不清的话诊断日志会说「它曾经在跑」——那句话对
+    // 这一阶是假的，而且正好会把人往「是不是模型在想着」引，掩盖真卡死。
+    this.#agentEverRan = false
   }
 
   /** 松手。只清 agent 本身，统计留着给调用方读——那是诊断用的证据。 */
@@ -434,6 +465,13 @@ export class LivenessProbe {
     return this.#busy
   }
 
+  /** 主信号说了算：agent 现在是不是 running。 */
+  get agentWorking() {
+    if (this.#agent === undefined) return false
+    const status = this.#agent.status
+    return typeof status === 'string' && status !== 'idle'
+  }
+
   get idleMs() {
     return Date.now() - Math.max(this.#lastFileWrite, this.#lastBeat, this.#lastTouch)
   }
@@ -441,53 +479,46 @@ export class LivenessProbe {
   async #tick() {
     if (this.#fired) return
 
-    // 先问子会话自己：它说没闲下来，就是在干活，不管有没有事件、有没有写文件。
-    //
-    // 这一条不依赖事件通道，是长命令保护的最后一道保险。事件那条路挂过——
-    // 真机跑出来 events=0，一个事件都没接到，整条保护静默失效，而代码看着全对。
-    // 读 status 不需要通道，也就没有「接不上」这回事。
+    // 一、先问 agent：它在 running 吗。主信号不设任何上限——有心跳就不能停。
     if (this.#agent !== undefined) {
       this.#agentSeen += 1
       const status = this.#agent.status
-      if (typeof status === 'string' && status !== 'idle') {
-        this.#agentBusy += 1
-        this.#lastTouch = Date.now()
-        if (this.#agentSince === 0) this.#agentSince = Date.now()
-        const held = Date.now() - this.#agentSince
-        // 跟「有工具在跑」一样的上限：忙也不是免死金牌，忙过一个上限照样判。
-        if (held <= this.#busyCapMs) return
-        this.#fired = true
-        this.#onSilent(Math.max(1, Math.round(held / 1000)), {
-          stalledTool: true,
-          label: `agent.status=${status}`,
-          busyCount: 1,
-        })
-        return
+      if (typeof status === 'string') {
+        if (status !== 'idle') {
+          this.#agentBusy += 1
+          this.#agentEverRan = true
+          this.#lastTouch = Date.now()
+          if (this.#agentSince === 0) this.#agentSince = Date.now()
+          return
+        }
+        this.#agentSince = 0
       }
-      this.#agentSince = 0
     }
 
-    // 有工具在跑：它可能九分钟不吭声，那是正常的，不是挂死。
-    // 但不能无限等——超过上限一个都不返回，那就是真卡住了。
-    if (this.#busy > 0) {
+    // 二、三重失效兜底：只在读不到 agent 状态且有工具在跑时按 toolStallCapMs 判死。
+    const hasAgentStatus = this.#agent !== undefined && typeof this.#agent.status === 'string'
+    if (this.#busy > 0 && !hasAgentStatus) {
       const held = Date.now() - this.#busySince
-      if (held <= this.#busyCapMs) return
+      if (held <= this.#toolStallCapMs) return
       this.#fired = true
-      // 至少报 1 秒：配置调得很小时会算出 0，而「已经跑了 0 秒还没返回」
-      // 这句话读起来像 bug，不像诊断。
       this.#onSilent(Math.max(1, Math.round(held / 1000)), {
         stalledTool: true,
         label: this.#busyLabel,
         busyCount: this.#busy,
+        noAgentStatus: true,
       })
       return
     }
 
+    // 三、兜底：agent 说 idle 或读不到状态时，按静默窗口判死。
     const newest = await newestMtime(this.#cwd, 0)
     if (newest > this.#lastFileWrite) this.#lastFileWrite = newest
     if (this.idleMs > this.#windowMs) {
       this.#fired = true
-      this.#onSilent(Math.round(this.idleMs / 1000))
+      this.#onSilent(Math.round(this.idleMs / 1000), {
+        noAgentStatus: !hasAgentStatus,
+        agentEverRan: this.#agentEverRan,
+      })
     }
   }
 
@@ -844,7 +875,7 @@ export class Watchdog {
   #fault
   #onTrip
   #cwd
-  #busyCapMs
+  #toolStallCapMs
 
   /**
    * 探针报静默时的处理。
@@ -860,24 +891,28 @@ export class Watchdog {
       const which = info.label === '' ? '' : `（${info.label}）`
       this.#trip(
         FAULT.STALL,
-        `一个工具${which}已经跑了 ${seconds} 秒还没返回，判定卡住。` +
-          '它在干活、只是太久了，所以静默窗口管不到它；上限是 busyCapMs。' +
-          '接着跑之前先确认那个命令是不是真该跑这么久。',
+        `一个工具${which}已经跑了 ${seconds} 秒还没返回，而且拿不到子会话的状态——` +
+          '事件通道、agent 状态、文件写入三条信号全断，只剩这一个工具计数，判定卡住。' +
+          '上限是 toolStallCapMs。接着跑之前先确认那个命令是不是真该跑这么久。',
       )
       return
     }
-    this.#trip(FAULT.SILENT, `连续 ${seconds} 秒既没写文件也没有 API 返回，判定静默挂死`)
+    const why =
+      info?.noAgentStatus === true
+        ? `连续 ${seconds} 秒既没写文件也没有事件，而且读不到子会话的状态（这一阶可能用的是 spawn 后端）`
+        : `连续 ${seconds} 秒既没写文件也没有事件，子会话状态是 idle`
+    this.#trip(FAULT.SILENT, `${why}，判定静默挂死`)
   }
 
   constructor({ cwd, logPath, settings, onTrip = undefined, sharedBudget = false }) {
     this.#onTrip = onTrip
     this.#cwd = cwd
-    this.#busyCapMs = settings.busyCapMs
+    this.#toolStallCapMs = settings.toolStallCapMs ?? settings.busyCapMs
     this.#repeat = new RepeatBreaker({
       logPath,
       limit: settings.maxRepeatErrors ?? 3,
     })
-    this.#liveness = this.#makeProbe(settings.silentMsBuild ?? 900000)
+    this.#liveness = this.#makeProbe(settings.silentMsBuild ?? 600000)
     const limitUsd = settings.budgetUsd ?? 10
     this.#budget = new BudgetBreaker({
       limitUsd,
@@ -898,7 +933,7 @@ export class Watchdog {
     return new LivenessProbe({
       cwd: this.#cwd,
       windowMs,
-      busyCapMs: this.#busyCapMs,
+      toolStallCapMs: this.#toolStallCapMs,
       onSilent: this.#onSilent,
     })
   }
@@ -972,6 +1007,12 @@ export class Watchdog {
     this.#liveness.touch()
   }
 
+  /** 模型吐出了一帧，顶一次心跳（补纯思考期 reasoning-delta 空档）。 */
+  streamFrame(frame) {
+    if (this.#fault !== undefined) return
+    this.#liveness.streamFrame(frame)
+  }
+
   /**
    * 子会话刚发出一个工具调用。从这里到 toolEnd 之间不算静默。
    *
@@ -1004,6 +1045,11 @@ export class Watchdog {
   /** 当前有没有工具在跑。给状态栏和阶段超时用。 */
   get busy() {
     return this.#liveness.busyCount > 0
+  }
+
+  /** agent 是不是在干活。给阶段超时用，模型思考期也算在干活。 */
+  get working() {
+    return this.#liveness.agentWorking
   }
 
   /**
@@ -1058,8 +1104,8 @@ export class Watchdog {
   }
 
   #silentPlan = 300000
-  #silentBuild = 900000
-  #silentCheck = 900000
+  #silentBuild = 600000
+  #silentCheck = 600000
 
   /** 配三个窗口。 */
   setWindows({ plan, build, check }) {

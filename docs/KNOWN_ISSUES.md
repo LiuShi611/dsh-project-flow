@@ -2,7 +2,7 @@
 
 一页看全。分三类：**明确的限制**（设计如此，不会改）、**已知的洞**（知道，还没修）、**没验过的**（不知道会不会出问题）。
 
-版本 0.16.3，2026-12-12。
+版本 0.17.0，2026-12-13。
 
 ---
 
@@ -95,9 +95,9 @@ git 也只放行九个只读子命令。细节见 [CHECKS.md](CHECKS.md#非-stri
 | 位置 | 行数 |
 |---|---|
 | `client.js: FlowChip` | 985 |
-| `commands/slash.mjs: createSlash` | 889 |
-| `runner/stage.mjs: runStage` | 365 |
-| `runner/tools/run.mjs: create` | 335 |
+| `commands/slash.mjs: createSlash` | 903 |
+| `runner/stage.mjs: runStage` | 377 |
+| `runner/tools/run.mjs: create` | 349 |
 | `runner/tools/rollback.mjs: create` | 320 |
 | `host/codex.mjs: createCodexCtx` | 273 |
 | `bin/flow.mjs: cmdRun` | 270 |
@@ -129,6 +129,8 @@ git 也只放行九个只读子命令。细节见 [CHECKS.md](CHECKS.md#非-stri
 
 `issues/issue.mjs: mergeIssueRounds` 255、`runner/stage.mjs: attemptOnce` 235 都没动。
 
+2026-12-13 那几个补丁批（0.17.0–0.17.2）又动了榜上两行：`commands/slash.mjs: createSlash` 889→903（`/flow` 里补了「配了绝对 flowRoot 但目录还没建」的 mkdir 与错误分支）、`runner/tools/run.mjs: create` 335→349（同样的 mkdir，外加判 `moved` 而不是 `created`）。两处都是真加进去的分支，不是重排。
+
 ### 返工上限用尽但质检判了 PASS，仍会停机
 
 **已修（2026-12-10，M1 Batch 02）。** 这一条此前记的是：返工次数到上限时判 `stopped`，即使那一轮 `gate.verdict === 'PASS'`。
@@ -139,7 +141,6 @@ git 也只放行九个只读子命令。细节见 [CHECKS.md](CHECKS.md#非-stri
 
 ### 单阶超时 15 分钟
 
-`stageTimeoutMs` 默认 900000。长任务的一阶（尤其实施）可能超。
 
 超了会重试，重试两次还超就停。配置项可以改，但改大了要自己盯 token。
 

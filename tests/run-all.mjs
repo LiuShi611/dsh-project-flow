@@ -146,6 +146,10 @@ const SUITES = [
   // 不在那条路上。这一套验「一个子会话都不起就停」。
   ['恒真判据在流水入口被拦', 'tautology-flow.test.mjs'],
   ['0.16.3 全量缺陷与增强回归', 'v0163-fixes.test.mjs'],
+  ['0.17.0 心跳权威状态机', 'heartbeat-authority.test.mjs'],
+  ['0.17.1 对比度与工艺护栏', 'contrast-and-craft.test.mjs'],
+  ['0.17.2 留白像素分析', 'whitespace.test.mjs'],
+  ['配置默认值与 cordis.patch.yml 一致', 'config-defaults.test.mjs'],
   // 放在最后：它读 README / CONTRIBUTING / KNOWN_ISSUES 里的套数，
   // 必须拿上面这一整份清单算出来的数字去比，所以自己也得在清单里
   // ——读自己的时候顺手把「我加进来了」也算上。

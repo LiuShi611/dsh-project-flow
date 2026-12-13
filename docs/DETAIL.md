@@ -49,7 +49,7 @@
 
 ### 2. 某一段卡住不结束 → 超时切断
 
-每段有自己的截止时间 `stageTimeoutMs`（默认 15 分钟）。超时即取消该子会话，按失败处理（同样走重试），不会让整条流水挂死在那里。
+每段可选配按墙钟的硬止损 `stageTimeoutMs`（0.17.0 起默认 `0` 不限，且仅在无工具运行且 agent 非 `running` 时扣减；判活由心跳看门狗唯一负责）。
 
 用户主动中断（Esc、取消会话）**不会**重试——那是你叫停的，不是故障。
 
@@ -247,7 +247,7 @@ snap.git/             项目自己的快照仓库（裸仓库，不含工作区�
 | `maxConcurrentProjects` | `2` | 同时能跑几个项目 |
 | `maxStageRetries` | `2` | 单段异常后额外重试几次（总尝试 = 1 + 这个值） |
 | `stageRetryDelayMs` | `3000` | 重试基础间隔，第 n 次等 n 倍 |
-| `stageTimeoutMs` | `900000` | 单段截止时间（毫秒），0 表示不限 |
+| `stageTimeoutMs` | `0` | 按墙钟的单段硬止损（毫秒），默认 0 表示不限 |
 | `staleLockMs` | `1800000` | 锁心跳超过这个时长没更新，就当作崩溃遗留（毫秒） |
 | `snapshotEnabled` | `true` | 是否在每次实施前后打快照；关掉就没有回滚 |
 | `snapshotExcludes` | 空 | 额外的排除规则，逗号或换行分隔，叠加在内置清单上 |
@@ -266,7 +266,7 @@ buildModel: hy4flash              # 实施
 checkModel: deepseek-v4.1-flash   # 自检
 intentModel: kimi-k3.1-pro        # 期望值，需手动在主对话切换
 maxStageRetries: 2                # 单段失败重试 2 次
-stageTimeoutMs: 900000            # 单段 15 分钟截止
+stageTimeoutMs: 0                 # 默认 0 = 不限（按心跳判活）
 staleLockMs: 1800000              # 锁 30 分钟无心跳算遗留
 snapshotEnabled: true             # 每次实施前后打快照
 ```

@@ -1,7 +1,7 @@
 /**
  * 斜杠命令：从输入框出发最快的一条路，不用面板、不用同步客户端。
  */
-import { readdir, readFile, unlink, writeFile } from 'node:fs/promises'
+import { readdir, readFile, unlink, writeFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { gitAvailable } from '../snapshot/repo.mjs'
 import { parseOverrideTable, priceCatalog, CONFIDENCE_LABEL } from '../prices.mjs'
@@ -163,8 +163,19 @@ export function createSlash(ctx, rt) {
           // 配置写 flowRoot 的意思是「工作流固定在这儿」，不是「我会自觉切过去」。
           let created = false
           if (flowRootConfigured(gateSettings) && !insideFlow(gateCwd, gateSettings)) {
-            gateCwd = flowRootTargetOf(gateCwd, gateSettings)
-            created = true
+            const target = flowRootTargetOf(gateCwd, gateSettings)
+            // 光挪不建：配置指向的目录不存在时，模型拿到的是一个不存在的 cwd，
+            // 后面每一步写入都报 ENOENT，而且看不出来是目录没建。
+            try {
+              await mkdir(target, { recursive: true })
+              gateCwd = target
+              created = true
+            } catch (error) {
+              return {
+                kind: 'error',
+                text: `工作流目录建不出来：${target}\n${error?.message ?? String(error)}\n换个能写的盘，或者把 flowRoot 配成你确定有权限的绝对路径。`,
+              }
+            }
           }
           if (
             !flowRootConfigured(gateSettings) &&
@@ -173,7 +184,10 @@ export function createSlash(ctx, rt) {
             !insideFlow(gateCwd, gateSettings)
           ) {
             const ensured = await ensureFlowRoot(gateCwd, gateSettings)
-            if (ensured.created === true) {
+            // 判 moved 而不是 created：目录已经存在时 created 是 false，那样
+            // 这次就不会把 cwd 告诉模型，project_run 退回会话默认目录，接着
+            // 被门控拒掉——目录明明已经建好了。
+            if (ensured.moved === true) {
               gateCwd = ensured.root
               created = true
             }
@@ -247,7 +261,7 @@ export function createSlash(ctx, rt) {
               `3 实施：${route(settings.buildProvider === '' ? '默认路由' : settings.buildProvider, settings.buildModel)}（照任务书干活）`,
               `4 质检：${route(settings.checkProvider === '' ? '默认路由' : settings.checkProvider, settings.checkModel)}（挑毛病，不合格打回）`,
               `返工上限 ${settings.maxRework} 次，并发 ${settings.maxConcurrentProjects} 个项目`,
-              `自愈：单段失败重试 ${settings.maxStageRetries} 次，单段超时 ${Math.round(settings.stageTimeoutMs / 1000)} 秒，锁超过 ${Math.round(settings.staleLockMs / 60000)} 分钟无心跳算遗留`,
+              `自愈：单段失败重试 ${settings.maxStageRetries} 次，单段超时 ${settings.stageTimeoutMs > 0 ? `${Math.round(settings.stageTimeoutMs / 1000)} 秒` : '不限'}，锁超过 ${Math.round(settings.staleLockMs / 60000)} 分钟无心跳算遗留`,
               `快照：${settings.snapshotEnabled === true ? '每次实施前自动打一张，可回滚' : '已关闭（snapshotEnabled=false）'}`,
               `审美：${
                 settings.aesthetic === 'off'

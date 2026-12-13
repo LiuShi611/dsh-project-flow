@@ -31,7 +31,7 @@ icon: https://raw.githubusercontent.com/LiuShi611/dsh-project-flow/main/assets/i
 | 四阶、按原始要求验收 | `PLANNER_PROMPT` / `CHECKER_PROMPT` 都带上 `requirements` 列表；`05-report.md` 交接验收 |
 | 中间三段独立子会话、只传任务书 | `runStage` 里 `ctx.subagents.startActivation`，`delivery: 'caller'`，跑完 `dispose()` |
 | 单段异常自动重试 | `runStage` 的 `retries` 循环，`maxStageRetries` 默认 2 |
-| 带截止时间 | `stageDeadline` + `stageTimeoutMs` 默认 900000 |
+| 可选墙钟硬止损 | `stageDeadline` + `stageTimeoutMs` 默认 0（不限），按心跳判活 |
 | 中断后续跑 | `project_resume` 读 `02-plan.md` / `03-build-*.md` / `03-correction-*.md` |
 | 每次实施前后打快照 | `snap('实施前 R…')` 和 `snap('实施后 R…')` |
 | 整棵回滚或只还原那轮动过的 | `project_rollback` 的 `mode: "full"` / `"precise"` |
