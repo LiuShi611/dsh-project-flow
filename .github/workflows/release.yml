@@ -108,7 +108,11 @@ jobs:
             npm publish "$TGZ" --provenance --access public
           fi
 
+      # 只有 tag 触发的运行才能建 Release：workflow_dispatch 没有 tag，
+      # softprops 会直接报「GitHub Releases requires a tag」。手动试跑
+      # 只是为了验凭据和打包，不该因为这一步整条变红。
       - name: 上传 Release 资产与校验和
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
