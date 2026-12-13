@@ -50,9 +50,10 @@ import {
   selfReportedOffline,
 } from '../aesthetic-library.mjs'
 import { join, basename, isAbsolute, normalize, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { loadUserDomains, resolveDomain, domainPlanNote, domainBuildRules, domainQaChecks } from '../domains.mjs'
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { readdir, readFile, stat, rm } from 'node:fs/promises'
 import { shouldUseDesktop, desktopBuildNote, desktopQaNote } from '../desktop.mjs'
 import { criteriaInPlay, describeAssertions, gateAssertions, renderQaFrontMatter } from '../checks/assertion.mjs'
 import { tautologyVerdict } from '../checks/tautology.mjs'
@@ -775,8 +776,10 @@ async function tautologyStop(s, tautologies) {
         resumable: true,
         next:
           '换成一条「代码没改对的时候会红」的命令：能比较结果、能断言、能跑测试都行。' +
-          "比如 `node -e \"const r=require('./out.json'); if(r.status!=='ok') process.exit(1)\"`，" +
-          '或者写一个判据脚本 `node check.mjs`。' +
+          '推荐写成判据脚本 `node check.mjs`（脚本里读文件、比期望值、不对就 `process.exit(1)`），' +
+          '或者直接跑测试 `npm test` / `node --test`。' +
+          '想写 `node -e "…"` 这种单行判据，得先加 `--no-strict-eval` 或把 `checkStrictEval` 设成 `false`——' +
+          '默认是严格档，这类入口会被白名单拒掉。' +
           '确实写不出命令的活（纯文档、纯汇报），加 allowUnverified 明说这次按模型判断算过。',
       }),
     ),
@@ -908,13 +911,12 @@ async function planPhase(s) {
     // 放在 buildCheckEntries 之前：剔空之后 requirements 条目会前移，
     // 判据的 req 编号就跟要求对不上了，那个组合比注入更难查。
     if (Array.isArray(s.emptiedRequirements) && s.emptiedRequirements.length > 0) {
-      for (const item of dropped) {
+      for (const item of dropped)
         await logLine(
           cwd,
           project,
           `任务书正文剔除一行（${item.where}｜${item.reason}）：${item.raw.slice(0, 200).replace(/\s+/gu, ' ')}`,
         )
-      }
       return await requirementEmptiedStop(s, s.emptiedRequirements)
     }
     // 判据（check）和陈旧的散文一样，是这一阶写的，不是第 2 阶现编的：
@@ -988,6 +990,7 @@ async function planPhase(s) {
   accountActivations(s, 'plan', planned)
   await s.watchdog?.afterStage(planned)
   await recordCost(s)
+  await pardonIfCompleted(s, planned, '规划')
   cancelled(s)
   if (!planned.ok) return planFailedStop(s, planned)
 
@@ -1228,9 +1231,15 @@ async function buildPhase(s) {
    * attempts 从 seed 累计读回来，所以它的长度就是「已经试过几次」。
    */
   const attemptNo = s.attempts.length + 1
+  // 事前拦截：在花钱起实施子会话之前，先拦下计划/批次里直接踩中禁止路径的目标，
+  // 以及整盘/家目录这类根本扫不全的 forbidden 规则。
+  const preStop = await preBuildForbiddenGuard(s)
+  if (preStop !== undefined) return preStop
   // 契约里「工作区之外」的那几条不许碰，开工前先量一份指纹。
   // 这道检测不依赖 git：快照关掉、机器没装 git 时它仍然生效（RT-002 / RT-019）。
   await snapshotForbiddenOutside(s)
+  // 判据前后状态比对：首轮开工前先跑一遍判据基线，记录哪些在改代码前就已经是绿的。
+  await capturePreBuildCheckBaseline(s)
   // ── 分批实施 ────────────────────────────────────────────
   //
   // 第 2 阶给了分批清单就一批一批做，没给（或者文件数不够）就照老样子一次做完。
@@ -3134,6 +3143,7 @@ async function gatePart(state, round) {
   for (const req of gate.uncovered) failedReqs.add(req)
   const passedReqs = new Set()
   for (const item of gate.passed) if (!failedReqs.has(item.req)) passedReqs.add(item.req)
+  const preDelta = comparePreBuildChecks(state.preBuildChecks, assertions)
   assertionSummary = {
     verdict: gate.verdict,
     inPlay: criteriaInPlay(assertions),
@@ -3144,7 +3154,14 @@ async function gatePart(state, round) {
       failed: gate.failed.length,
       unverified: gate.unverified.length + gate.uncovered.length,
     },
+    ...(preDelta === undefined ? {} : { preBuildBaseline: preDelta }),
   }
+  if (preDelta !== undefined)
+    await logLine(
+      cwd,
+      project,
+      `判据前后比对：开工前已过 ${preDelta.alreadyPassed}/${preDelta.total} 条，本轮新转绿 ${preDelta.newlyPassed} 条`,
+    )
   if (Array.isArray(assertions) && assertions.length > 0) {
     await logLine(
       cwd,
@@ -3406,6 +3423,7 @@ async function oobPart(state, round) {
       : { parts: [], note: '没启用' }
   if (aesthetic.enabled === true) {
     await logLine(cwd, project, `质检输入：${preview.note}`)
+    await recordVisualEvidence(state, preview)
   }
 
   const checkRoute = stageModelOf(settings, (await resolveFlow(cwd, project)).flow, 4, {
@@ -3477,8 +3495,10 @@ async function oobPart(state, round) {
           }),
         )
   noteRouteOf(checked.routeNote)
+  accountActivations(state, 'check', checked)
   await watchdog?.afterStage(checked)
   await recordCostNow()
+  await pardonIfCompleted(state, checked, '质检')
   cancelledNow()
   round.previousReport = previousReport
   round.previousIssues = previousIssues
@@ -4545,7 +4565,14 @@ function compareIssueSources(authoritative, fromDisk) {
   const liveIds = new Set(disk.map(item => String(item?.id ?? '')))
   const missing = stored.filter(item => liveIds.has(String(item?.id ?? '')) !== true)
   if (missing.length === 0) {
-    // 条数没少（可能是状态变了、或这一轮新加了条目）：用磁盘那份。
+    const altered = detectAlteredIssues(stored, disk)
+    if (altered.length > 0) {
+      return {
+        issues: stored,
+        tampered: true,
+        reason: `权威记录里的条目在磁盘 ${ARTIFACT.qa} 中被原地篡改（${altered.join('、')}）`,
+      }
+    }
     return { issues: disk, tampered: false, reason: '' }
   }
   const names = missing.map(item => `${item.id}（${item.severity}）`).join('、')
@@ -5180,6 +5207,10 @@ async function passOnHardGreen(state, round, reason) {
   // 「没有硬证据」这条通道要求真的没有可执行的反证：所有 detect 要么跑过
   // （销账了），要么被白名单拒了。有一条真跑出非零退出码，就还是返工。
   if (reason === 'nohard' && detectFailed.length > 0) return undefined
+  if (reason === 'limit' && state.reworkLimit === 0) {
+    const zeroStop = await zeroChangeStop(state, round, { rework, verdict, planText, buildSummary, issues })
+    if (zeroStop !== undefined) return zeroStop
+  }
 
   const residual = ledger.open.map(item => `${item.id}｜${item.severity}｜${item.location}｜${item.claim}`)
   const mergedRisks = [...(Array.isArray(acceptableRisks) ? acceptableRisks : []), ...residual]
@@ -5211,9 +5242,8 @@ async function passOnHardGreen(state, round, reason) {
     if (evidence.path !== '') break
     if (attempt === 0) await logLine(cwd, project, '证据包没落盘，重试一次')
   }
-  const verification = evidence?.verification ?? 'unverified'
-  const outcome =
-    verification === 'test_failed' ? 'test_failed' : verification === 'unverified' ? 'passed_unverified' : 'passed'
+  const rawVerification = evidence?.verification ?? 'unverified'
+  const { verification, outcome } = contractDowngradeOf(state, rawVerification)
   // idle / nohard 都是在 rework += 1 之前截断的，所以轮次原样交回去；
   // limit 是加过之后才发现用尽的，要减回来才是「真实返工了几次」。
   const settledRework = reason === 'limit' ? rework - 1 : rework
@@ -5393,4 +5423,161 @@ async function passPart(state, round) {
   round.rework = rework
   state.needBuild = true
   return { again: true }
+}
+
+// ── 0.16.3 加固辅助函数（保持各阶段函数 <= 200 行）──────────
+
+const SEVERITY_RANK = { P0: 0, P1: 1, P2: 2 }
+
+/** 检测磁盘 QA_Report.md 中是否存在对权威条目的原地改状态（open→closed）或降级（P0→P2）。 */
+function detectAlteredIssues(stored, disk) {
+  const byId = new Map(disk.map(item => [String(item?.id ?? ''), item]))
+  const altered = []
+  for (const prev of stored) {
+    const id = String(prev?.id ?? '')
+    const cur = byId.get(id)
+    if (cur === undefined) continue
+    const prevStatus = String(prev?.status ?? '').toLowerCase()
+    const curStatus = String(cur?.status ?? '').toLowerCase()
+    if (prevStatus === 'open' && curStatus !== 'open') {
+      altered.push(`${id} 状态 ${prevStatus}→${curStatus}`)
+      continue
+    }
+    const prevRank = SEVERITY_RANK[String(prev?.severity ?? '').toUpperCase()]
+    const curRank = SEVERITY_RANK[String(cur?.severity ?? '').toUpperCase()]
+    if (prevRank !== undefined && curRank !== undefined && curRank > prevRank) {
+      altered.push(`${id} 严重级 ${prev.severity}→${cur.severity}`)
+    }
+  }
+  return altered
+}
+
+/** 统一的无快照 / 扫不全降级判定，供 stopPassedResult 与 passOnHardGreen 共用。 */
+function contractDowngradeOf(state, rawVerification) {
+  const contractUnverifiable = state.noSnapshot === true || Array.isArray(state.forbiddenBlind) === true
+  const verification = contractUnverifiable && rawVerification === 'verified' ? 'unverified' : rawVerification
+  const outcome =
+    verification === 'test_failed' ? 'test_failed' : verification === 'unverified' ? 'passed_unverified' : 'passed'
+  return { contractUnverifiable, verification, outcome }
+}
+
+/**
+ * 事前禁止路径拦截：在起实施子会话前，拦截直接点名踩中 forbidden 的批次目标
+ * 或指向整盘/家目录等无法扫描的规则，避免先花钱执行再事后停机。
+ */
+async function preBuildForbiddenGuard(s) {
+  const { cwd, project, rework } = s
+  const guard = await readContract(cwd, project)
+  const forbidden = Array.isArray(guard?.forbidden) ? guard.forbidden : []
+  if (forbidden.length === 0) return undefined
+  const plannedPaths = []
+  for (const batch of Array.isArray(s.batches) ? s.batches : []) {
+    if (Array.isArray(batch?.files)) plannedPaths.push(...batch.files)
+  }
+  const hitPlans = plannedPaths
+    .map(file => ({ file, rule: hitsForbidden(file, forbidden, cwd) }))
+    .filter(item => item.rule !== '')
+  if (hitPlans.length === 0) return undefined
+  const detail = hitPlans.map(item => `${item.file}（踩到「${item.rule}」）`).join('；')
+  await writeState(cwd, project, { stage: 3, status: 'forbidden-preblocked', rework, lastError: detail })
+  await logLine(cwd, project, `事前拦截：施工计划目标踩中契约禁止路径，未启动实施子会话——${detail}`)
+  return craft(s, {
+    outcome: 'blocked',
+    stage: 3,
+    rework,
+    plan: s.planText,
+    buildSummary: '',
+    verdict: `事前拦截：计划目标踩中禁止路径（${detail}）`,
+    issues: [`事前拦截：${detail}`],
+    note: await writeNextStep(
+      cwd,
+      project,
+      explainStop({
+        stage: 3,
+        verdict: '施工计划踩中禁止路径（已事前拦截）',
+        reason: `尚未启动实施子会话，已拦截踩中契约 forbidden 的目标路径：${detail}。`,
+        resumable: true,
+        next: '调整 Plan.md 的目标文件清单，或修改 contract.json 中的 forbidden 规则后再继续。',
+      }),
+    ),
+  })
+}
+
+/** 首轮开工前跑一次判据基线，用于后续对比「本来就绿」vs「本轮新转绿」；顺手清理探针产生的副作用文件。 */
+async function capturePreBuildCheckBaseline(s) {
+  if (s.rework !== 0 || s.preBuildChecks !== undefined) return
+  const reqText = (await readArtifact(s.cwd, s.project, ARTIFACT.requirement)) ?? ''
+  const entries = parseRequirementChecks(reqText)
+  if (!Array.isArray(entries) || entries.length === 0) {
+    s.preBuildChecks = []
+    return
+  }
+  const beforeEntries = new Set(await readdir(s.cwd).catch(() => []))
+  try {
+    const ran = await runRequirementChecks({
+      entries,
+      cwd: s.cwd,
+      allowed: allowedCommandsOf(s.settings),
+      strictEval: s.settings.checkStrictEval === true,
+      timeoutMs: s.settings.checkTimeoutMs,
+      tailChars: s.settings.checkStdoutTailChars,
+    })
+    s.preBuildChecks = ran.map(item => ({ req: item.req, status: item.status, exit: item.exit }))
+  } catch {
+    s.preBuildChecks = []
+  } finally {
+    const afterEntries = await readdir(s.cwd).catch(() => [])
+    for (const name of afterEntries) {
+      if (!beforeEntries.has(name) && name !== '.project-flow' && name !== '.git') {
+        await rm(join(s.cwd, name), { recursive: true, force: true }).catch(() => {})
+      }
+    }
+  }
+}
+
+/** 比对开工前与实施后的判据状态，产出「本来已过 / 本轮新转绿」统计。 */
+function comparePreBuildChecks(beforeList, afterList) {
+  if (!Array.isArray(beforeList) || beforeList.length === 0) return undefined
+  if (!Array.isArray(afterList) || afterList.length === 0) return undefined
+  const beforeByReq = new Map(beforeList.map(item => [item.req, item.status]))
+  let alreadyPassed = 0
+  let newlyPassed = 0
+  for (const item of afterList) {
+    const wasPass = beforeByReq.get(item.req) === 'pass'
+    if (wasPass) alreadyPassed += 1
+    else if (item.status === 'pass') newlyPassed += 1
+  }
+  return {
+    total: afterList.length,
+    alreadyPassed,
+    newlyPassed,
+    allAlreadyPassed: afterList.length > 0 && alreadyPassed === afterList.length,
+  }
+}
+
+/** 将质检输入预览图的 SHA-256 哈希链落盘到 state.json，补齐视觉采集证据链。 */
+async function recordVisualEvidence(state, preview) {
+  const parts = Array.isArray(preview?.parts) ? preview.parts : []
+  if (parts.length === 0) return
+  const items = parts.map((part, idx) => {
+    const data = part?.source?.data ?? part?.data ?? ''
+    const buf = typeof data === 'string' && data !== '' ? Buffer.from(data, 'base64') : Buffer.alloc(0)
+    return {
+      index: idx + 1,
+      mediaType: part?.source?.mediaType ?? part?.mediaType ?? 'image/png',
+      bytes: buf.length,
+      sha256: createHash('sha256').update(buf).digest('hex'),
+      capturedAt: nowIso(),
+    }
+  })
+  await writeState(state.cwd, state.project, { visualEvidence: items })
+}
+
+/** 子会话已正常返回但守护器刚好在收尾熔断时撤销熔断，避免把已完成阶段作废。 */
+async function pardonIfCompleted(s, result, stageLabel) {
+  if (result?.ok === true && s.watchdog?.fault !== undefined) {
+    const code = s.watchdog.fault.code
+    s.watchdog.pardon()
+    await logLine(s.cwd, s.project, `守护器在${stageLabel}收尾时熔断（${code}），但这一阶实际成功了，撤销熔断继续。`)
+  }
 }

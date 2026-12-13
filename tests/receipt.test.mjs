@@ -19,9 +19,10 @@ const { badgeOf, exitCodeOf, filesLine, nextStepOf, report, verificationLine } =
 
 // ── 退出码 ────────────────────────────────────────────────
 
-test('passed / passed_unverified 退出码是 0', () => {
+test('passed 退出码是 0，passed_unverified 默认收紧为 1（显式 strict:false 才为 0）', () => {
   assert.equal(exitCodeOf({ outcome: 'passed' }), 0)
-  assert.equal(exitCodeOf({ outcome: 'passed_unverified' }), 0)
+  assert.equal(exitCodeOf({ outcome: 'passed_unverified' }), 1)
+  assert.equal(exitCodeOf({ outcome: 'passed_unverified' }, { strict: false }), 0)
 })
 
 test('test_failed 退出码是 1 —— 这是本套最要紧的一条', () => {
@@ -43,9 +44,10 @@ test('什么都没有也算失败，不能默认成功', () => {
 // CI 和评审看的是退出码：一个 exit 0 在他们眼里就是「验证通过」。
 // passed_unverified 默认给 0 是为了不误伤纯文档项目，但门禁场合需要另一套。
 
-test('严格模式：没有外部测试就算失败', () => {
-  assert.equal(exitCodeOf({ outcome: 'passed_unverified' }), 0)
+test('严格模式默认开启：没有外部测试就算失败，显式关闭才放行 0', () => {
+  assert.equal(exitCodeOf({ outcome: 'passed_unverified' }), 1)
   assert.equal(exitCodeOf({ outcome: 'passed_unverified' }, { strict: true }), 1)
+  assert.equal(exitCodeOf({ outcome: 'passed_unverified' }, { strict: false }), 0)
 })
 
 test('严格模式不影响另外两种结论', () => {
@@ -54,8 +56,8 @@ test('严格模式不影响另外两种结论', () => {
 })
 
 test('严格模式的抬头也换成失败，不能 exit 1 配一个 PASS 开头', () => {
-  const normal = badgeOf('passed_unverified')
-  const strict = badgeOf('passed_unverified', { strict: true })
+  const normal = badgeOf('passed_unverified', { strict: false })
+  const strict = badgeOf('passed_unverified')
   assert.match(normal, /^PASS/u)
   assert.match(strict, /^FAIL/u)
   assert.match(strict, /严格模式/u)
@@ -66,7 +68,7 @@ test('严格模式的抬头也换成失败，不能 exit 1 配一个 PASS 开头
 
 test('三种结论的抬头互不相同，且 test_failed 里没有 PASS 字样', () => {
   const passed = badgeOf('passed')
-  const unverified = badgeOf('passed_unverified')
+  const unverified = badgeOf('passed_unverified', { strict: false })
   const failed = badgeOf('test_failed')
   assert.equal(passed, 'PASS')
   assert.match(unverified, /没验|未验/u)
@@ -135,12 +137,15 @@ test('通过时抬头是 PASS，且带出要求数和判据数', () => {
 })
 
 test('没跑外部测试时抬头写明「没验」，不混成普通 PASS', () => {
-  const text = report({
-    outcome: 'passed_unverified',
-    stage: 4,
-    assertions: summary,
-    test: { ran: false, exitCode: null, reason: '没配 testCommand' },
-  })
+  const text = report(
+    {
+      outcome: 'passed_unverified',
+      stage: 4,
+      assertions: summary,
+      test: { ran: false, exitCode: null, reason: '没配 testCommand' },
+    },
+    { strict: false },
+  )
   const head = text.split('\n').find(line => line.includes('停在第'))
   assert.match(head, /没验|未验/u)
 })

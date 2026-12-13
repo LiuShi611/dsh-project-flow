@@ -145,6 +145,7 @@ const SUITES = [
   // 恒真判据在**流水入口**也被拦：project_run 才是主入口，CLI 那道闸
   // 不在那条路上。这一套验「一个子会话都不起就停」。
   ['恒真判据在流水入口被拦', 'tautology-flow.test.mjs'],
+  ['0.16.3 全量缺陷与增强回归', 'v0163-fixes.test.mjs'],
   // 放在最后：它读 README / CONTRIBUTING / KNOWN_ISSUES 里的套数，
   // 必须拿上面这一整份清单算出来的数字去比，所以自己也得在清单里
   // ——读自己的时候顺手把「我加进来了」也算上。

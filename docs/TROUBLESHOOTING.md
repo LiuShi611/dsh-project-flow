@@ -155,7 +155,7 @@ CODEX_CLI_PATH="C:\Users\you\AppData\Local\OpenAI\Codex\bin\...\codex.exe" flow 
 
 能减的话，把默认那九条删光就等于把判据又交回模型嘴里了，所以这条限制是刻意的。
 
-`node -e "<代码>"` 默认放行（写轻量判据常用）。想更紧就开 `checkStrictEval`。
+`node -e "<代码>"` 0.16.3 起默认拒（`checkStrictEval: true`）。要写这种单行判据，把 `checkStrictEval` 设成 `false` 显式放宽，或者改成 `node check.mjs` 这种判据脚本。
 
 ### 判据超时
 

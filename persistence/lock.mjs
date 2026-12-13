@@ -3,7 +3,7 @@
  */
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { mkdir, rename, rm, open } from 'node:fs/promises'
+import { mkdir, rename, rm, open, stat } from 'node:fs/promises'
 import { isAlive, messageOf, nowIso, stateDir, writeFileAtomic } from '../shared/util.mjs'
 import { createLogger } from '../shared/logger.mjs'
 import { readJsonIfExists } from '../shared/fs.mjs'
@@ -60,9 +60,24 @@ export async function acquireLock(cwd, project, settings) {
       if ((heldByOtherProcess || heldBySameProcess) && age < staleMs) {
         return { ok: false, holder: existing }
       }
+    } else {
+      // 建锁竞态防护：另一进程刚 open('wx') 还没 writeFile 完时，文件是 0 字节。
+      // 新建不足 5 秒的空/半写锁不能直接当陈旧锁删掉，短暂退避后重试。
+      try {
+        const info = await stat(file)
+        if (Date.now() - info.mtimeMs < 5000) {
+          await new Promise(r => setTimeout(r, 50))
+          continue
+        }
+      } catch {
+        // 文件已经消失，直接进入下一轮抢锁
+        continue
+      }
     }
+    const stalePath = `${file}.stale-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
     try {
-      await rename(file, `${file}.stale-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`)
+      await rename(file, stalePath)
+      await rm(stalePath, { force: true }).catch(() => {})
     } catch {
       await rm(file, { force: true }).catch(() => {})
     }

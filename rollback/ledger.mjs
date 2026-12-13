@@ -358,7 +358,12 @@ export async function rollbackByLedger(cwd, project, { dryRun = true, batchId = 
     }
 
     if (currentSha === null) {
-      plans.push({ entry, action: 'restore', note: `文件已删，从 ${entry.beforeCommit.slice(0, 8)} 重建` })
+      plans.push({
+        entry,
+        action: 'restore',
+        expectedGitSha: inTree.stdout.trim(),
+        note: `文件已删，从 ${entry.beforeCommit.slice(0, 8)} 重建`,
+      })
       continue
     }
 
@@ -368,7 +373,12 @@ export async function rollbackByLedger(cwd, project, { dryRun = true, batchId = 
       plans.push({ entry, action: 'unchanged', note: '已与写入前一致' })
       continue
     }
-    plans.push({ entry, action: 'restore', note: `还原到 ${entry.beforeCommit.slice(0, 8)}` })
+    plans.push({
+      entry,
+      action: 'restore',
+      expectedGitSha: inTree.stdout.trim(),
+      note: `还原到 ${entry.beforeCommit.slice(0, 8)}`,
+    })
   }
 
   // ── 干跑：到此为止 ──
@@ -417,7 +427,14 @@ export async function rollbackByLedger(cwd, project, { dryRun = true, batchId = 
           )
           continue
         }
-        restored.push(`${entry.path}（还原到 ${entry.beforeCommit.slice(0, 8)}）`)
+        if (typeof item.expectedGitSha === 'string' && item.expectedGitSha !== '') {
+          const checkSha = await snapshotCommand(cwd, project, ['hash-object', entry.path])
+          if (!checkSha.ok || checkSha.stdout.trim() !== item.expectedGitSha) {
+            failed.push(`${entry.path}（还原后快照哈希校验不一致）`)
+            continue
+          }
+        }
+        restored.push(`${entry.path}（还原到 ${entry.beforeCommit.slice(0, 8)}，哈希已核）`)
       }
       // 只有真动过文件的才记 reverted
       appendLedgerEntry(cwd, project, {

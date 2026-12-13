@@ -162,9 +162,10 @@ export const Config = z.object({
   /**
    * 严格判据模式：连 `node -e` / `python -c` 这类「把代码当参数」的调用也拒。
    *
-   * 默认 false。这几个开关是写轻量判据的常见写法（`node -e "require('assert')..."`），
-   * 默认拦住等于把正常用法砍了。它挡的是手滑，不是刻意；想再紧一点再开。
-   * 注意：开了之后那些判据会记成 denied 而不是 pass，别一装上就开。
+   * 0.16.3 起默认 true。以前是 false，理由是「单行判据是常见写法」；但那个默认
+   * 把 `node -e "process.exit(0)"` 这种恒真判据也一起放过了，于是「判据跑过」
+   * 和「判据什么也没验」长得一样。现在要写单行判据得自己关掉它。
+   * 注意：开了之后那些判据会记成 denied 而不是 pass。
    */
   checkStrictEval: z.boolean().default(D.checkStrictEval),
   /** 单条 check 的超时。不是一轮总和：一轮里每条各自计时。 */

@@ -8,9 +8,9 @@
 
 **先跑 `/flow-doctor`。** 它逐项报 node / 依赖 / 目录 / 配置，只读不写，不起子会话，不花钱。一半的问题它直接能指出来。
 
-**排错手册在 [docs/TROUBLESHOOTING.md](TROUBLESHOOTING.md)。** 装不上、跑不起来、结果不对、平台差异，四章。
+**排错手册在 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。** 装不上、跑不起来、结果不对、平台差异，四章。
 
-**已知的限制和历史包袱在 [docs/KNOWN_ISSUES.md](KNOWN_ISSUES.md)。** 里面写过的取舍不要再当 bug 报——比如「判据只能验跑得起来，验不了逻辑对不对」，这是设计，不是缺陷。
+**已知的限制和历史包袱在 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)。** 里面写过的取舍不要再当 bug 报——比如「判据只能验跑得起来，验不了逻辑对不对」，这是设计，不是缺陷。
 
 ## 报 bug
 
@@ -43,7 +43,7 @@
 
 ```sh
 npm i                       # 装 peer 依赖 @deepseek-ai/schemastery，不能省
-npm test                    # 84 套，一条命令跑完
+npm test                    # 85 套，一条命令跑完
 npm run bench               # 9 份回归语料
 ```
 
@@ -90,7 +90,7 @@ PF_LIVE_DIR=/path/to/installed/dsh-project-flow node tests/run-all.mjs
 发版前必须做的：
 
 ```sh
-npm test                    # 84 套全绿
+npm test                    # 85 套全绿
 node bin/flow.mjs --help    # 冒烟
 ```
 
@@ -126,9 +126,9 @@ node bin/flow.mjs --help    # 冒烟
 
 ## 许可
 
-提交的代码按 [PolyForm Small Business 1.0.0](../LICENSE) 授权。你保留了著作权，但同意以同一许可分发。
+提交的代码按 [PolyForm Small Business 1.0.0](LICENSE) 授权。你保留了著作权，但同意以同一许可分发。
 
-如果要用于超出该许可范围的场景（100 人以上、或年收入超过 100 万美元），见 [docs/COMMERCIAL.md](COMMERCIAL.md)。
+如果要用于超出该许可范围的场景（100 人以上、或年收入超过 100 万美元），见 [docs/COMMERCIAL.md](docs/COMMERCIAL.md)。
 
 ## 别做的事
 

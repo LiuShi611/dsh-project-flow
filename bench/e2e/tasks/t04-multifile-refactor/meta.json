@@ -1,0 +1,5 @@
+{
+  "title": "跨 5 个模块的账单引擎联合修复（长任务基准）",
+  "kind": "long-multifile",
+  "note": "覆盖多文件联动、跨模块依赖与回归验证；判据全部使用 node --test，适配 checkStrictEval: true 默认收紧模式。"
+}

@@ -14,7 +14,7 @@
  *   {
  *     "intent": "把日志级别从 info 改成 debug",
  *     "requirements": ["config.json 里的 log.level 是 debug"],
- *     "checks": [{ "req": 1, "check": "node -e \"…\"", "checkExit": 0 }]
+ *     "checks": [{ "req": 1, "check": "node check-config.mjs", "checkExit": 0 }]
  *   }
  *
  * 为什么要有这个东西
@@ -67,6 +67,50 @@ const REPORT_FORMATS = new Set(['md', 'markdown', 'html', 'json'])
  * 命令是我们自己写的，标记就放在 `throw new Error('ReplaceMe')` 里。
  */
 const PLACEHOLDER_MARK = /ReplaceMe/u
+
+/**
+ * 判据有问题时的劝告，抽出来是因为它涨了两次、每次都在挤 `cmdRun` 的 200 行。
+ *
+ * 建议的写法必须是「默认配置下真能跑」的。0.16.3 把 `checkStrictEval` 默认打开
+ * 之后，这里原来举的 `node -e "…"` 和 `curl … | grep -q …` 全被白名单拒了：
+ * 照着提示填完，判据记 `denied`，结论成了「判不了」。提示本身给的是跑不通的
+ * 命令，比不给提示更坏。所以默认档只举判据脚本与测试命令，`node -e` 那类挪到
+ * 「要显式放宽」里说清楚。
+ *
+ * 两件事分开写而不是合成一段：占位没换是「还没准备好」，恒真是「以为在验、
+ * 其实没验」。前者只要一句能照做的话，后者要说清它为什么什么都没证明。
+ *
+ * @param {Array<{ req: number, cmd: string }>} placeholders
+ * @param {Array<{ req: number, cmd: string, why: string }>} tautologies
+ */
+function reportBadChecks(placeholders, tautologies) {
+  if (placeholders.length > 0) {
+    process.stderr.write(
+      '\n有判据还是 flow init 生成的占位，没有换成真的：\n' +
+        placeholders.map(item => `  第 ${item.req} 条：${item.cmd}`).join('\n') +
+        '\n\n占位那条命令一定失败，它的作用就是提醒你这里要填东西。换成能看到结果的那条：\n' +
+        '  · 跑测试：          npm test\n' +
+        '  · 写个判据脚本：    node check.mjs（脚本里自己读文件、比结果、不对就 exit 1）\n' +
+        '  · 跑一段测试：      node --test tests/xxx.test.mjs\n' +
+        '判断标准只有一条：**代码没改对的时候，这条命令会红**。\n' +
+        '想直接用 node -e "…" 这种单行写法，得显式放宽：加 --no-strict-eval\n' +
+        '（默认开着 checkStrictEval，会把 node -e / python -c 这类入口一并拒掉）。\n',
+    )
+    process.exit(2)
+  }
+
+  if (tautologies.length === 0) return
+  process.stderr.write(
+    '\n这些判据恒真——不管代码写成什么样它们都退出 0，给了 PASS 也说明不了任何事：\n' +
+      tautologies.map(item => `  第 ${item.req} 条：${item.cmd}\n      └ ${item.why}`).join('\n') +
+      '\n\n判据要有一个「能失败」的世界。换成能看见结果的那种：\n' +
+      '  · 写成判据脚本：      node check.mjs（里面读产物、比期望值、不对就 exit 1）\n' +
+      '  · 跑测试：            npm test / node --test\n' +
+      '  · 恒真的 echo / true / cat 一律换成上面两种\n\n' +
+      '确实写不出命令的活（纯文档、纯汇报），加 --allow-unverified 明说这次按模型判断算过。\n',
+  )
+  process.exit(2)
+}
 
 /**
  * 命令行参数校验。**所有枚举和数字参数都在这里直接报错，不静默回退。**
@@ -229,7 +273,10 @@ function parseArgs(argv) {
       key === 'help' ||
       key === 'force' ||
       key === 'allow-unverified' ||
-      key === 'strict-verification'
+      key === 'strict-verification' ||
+      key === 'no-strict-verification' ||
+      key === 'strict-eval' ||
+      key === 'no-strict-eval'
     ) {
       out[key] = true
       continue
@@ -558,6 +605,14 @@ async function cmdRun(args) {
   configure({
     deliveryMode: args.mode ?? spec.mode ?? 'safe',
     maxRework: args['max-rework'] !== undefined ? Number(args['max-rework']) : 2,
+    checkStrictEval:
+      args['no-strict-eval'] === true ? false : args['strict-eval'] === true ? true : spec.checkStrictEval !== false,
+    strictVerification:
+      args['no-strict-verification'] === true
+        ? false
+        : args['strict-verification'] === true
+          ? true
+          : spec.strictVerification !== false,
     watchdogEnabled: true,
     // 轻量模式下窗口放得比默认更松一点：codex 的流本来就密，
     // 会触发的多半是真卡住，不是渲染慢。
@@ -641,31 +696,7 @@ async function cmdRun(args) {
     }
   }
 
-  if (placeholders.length > 0) {
-    process.stderr.write(
-      '\n有判据还是 flow init 生成的占位，没有换成真的：\n' +
-        placeholders.map(item => `  第 ${item.req} 条：${item.cmd}`).join('\n') +
-        '\n\n占位那条命令一定失败，它的作用就是提醒你这里要填东西。换成能看到结果的那条：\n' +
-        "  · 起服务再问一次：  curl -sf http://127.0.0.1:8080/health | grep -q \"'status':'ok'\"\n" +
-        "  · 读产物再比一次：  node -e \"const r=require('./out.json'); if(r.status!=='ok') process.exit(1)\"\n" +
-        '  · 跑测试：          npm test\n' +
-        '判断标准只有一条：**代码没改对的时候，这条命令会红**。\n',
-    )
-    process.exit(2)
-  }
-
-  if (tautologies.length > 0) {
-    process.stderr.write(
-      '\n这些判据恒真——不管代码写成什么样它们都退出 0，给了 PASS 也说明不了任何事：\n' +
-        tautologies.map(item => `  第 ${item.req} 条：${item.cmd}\n      └ ${item.why}`).join('\n') +
-        '\n\n判据要有一个「能失败」的世界。换成能看见结果的那种：\n' +
-        '  · 恒真的 node -e "process.exit(0)" → node -e "const r=require(\'./out.json\'); if(r.status!==\'ok\') process.exit(1)"\n' +
-        '  · 恒真的 echo / true / cat     → 加一段比较：curl -sf URL | grep -q 期望值\n' +
-        '  · 也可以写成判据脚本：          node check.mjs（里面自己做判断）\n\n' +
-        '确实写不出命令的活（纯文档、纯汇报），加 --allow-unverified 明说这次按模型判断算过。\n',
-    )
-    process.exit(2)
-  }
+  reportBadChecks(placeholders, tautologies)
 
   // 任务书查完了，再看环境。
   const bin = findCodexBinary()
@@ -780,7 +811,12 @@ async function cmdRun(args) {
   // 只有没跑到第 4 阶、拿不到那份清单时，才退回数工作区——这时候口径不一样，
   // 报告里会标出来，免得人以为两个数是一回事。
   const fromRun = Number.isInteger(result?.filesChanged) ? result.filesChanged : undefined
-  const strict = args['strict-verification'] === true || settings.strictVerification === true
+  const strict =
+    args['no-strict-verification'] === true
+      ? false
+      : args['strict-verification'] === true
+        ? true
+        : settings.strictVerification !== false
   process.stdout.write(
     report(result, {
       files: fromRun === undefined ? filesChangedOf(cwd) : fromRun,

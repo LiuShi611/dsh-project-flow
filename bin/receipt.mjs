@@ -64,7 +64,7 @@ export function badgeOf(outcome, options = {}) {
   if (text === 'passed_unverified') {
     return t(
       locale,
-      options.strict === true ? 'receipt.badge.passedUnverifiedStrict' : 'receipt.badge.passedUnverified',
+      options.strict !== false ? 'receipt.badge.passedUnverifiedStrict' : 'receipt.badge.passedUnverified',
     )
   }
   if (text === 'test_failed') return t(locale, 'receipt.badge.testFailed')
@@ -85,7 +85,7 @@ export function badgeOf(outcome, options = {}) {
 export function exitCodeOf(result, options = {}) {
   const outcome = result?.outcome
   if (outcome === 'passed') return 0
-  if (outcome === 'passed_unverified') return options.strict === true ? 1 : 0
+  if (outcome === 'passed_unverified') return options.strict === false ? 0 : 1
   return 1
 }
 
@@ -114,7 +114,7 @@ export function report(result, extras = {}) {
   const locale = normalizeLocale(extras.locale)
   const lines = []
   const outcome = String(result.outcome ?? '?')
-  const badge = badgeOf(outcome, { strict: extras.strict === true, locale })
+  const badge = badgeOf(outcome, { strict: extras.strict !== false, locale })
   lines.push('')
   lines.push(t(locale, 'receipt.badge.stage', { badge, stage: result.stage ?? '?' }))
 

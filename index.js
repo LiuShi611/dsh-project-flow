@@ -45,6 +45,7 @@ import { createActions } from './http/actions.mjs'
 import { createSlash } from './commands/slash.mjs'
 import { createPrompt } from './ui/prompt.mjs'
 import { bindHostLogger, createLogger } from './shared/logger.mjs'
+import { resetHostHandles } from './state/registry.mjs'
 
 const pluginLog = createLogger('plugin')
 
@@ -116,6 +117,7 @@ export function apply(ctx, config) {
 
   ctx.effect(() => () => {
     cleanupTools()
+    resetHostHandles()
   })
 
   // 插件一装好就把本机模型探一遍：第一次估价时就有数，不用等用户点开面板。

@@ -13,7 +13,27 @@ import { isMissingError } from '../shared/fs.mjs'
 import { normalizeLocale } from '../shared/i18n/index.mjs'
 
 const log = createLogger('config')
-const STRICT_TRUE_DEFAULTS = new Set(['checkStrictEval', 'allowUnverified', 'strictVerification'])
+const STRICT_TRUE_DEFAULTS = new Set(['allowUnverified'])
+
+/** 枚举类配置项的合法值表。非法值一律安全退回默认值并记告警，不静默透传。 */
+export const CONFIG_ENUMS = Object.freeze({
+  flowGate: ['off', 'auto', 'strict'],
+  intentGate: ['off', 'auto', 'strict'],
+  desktopTools: ['auto', 'on', 'off'],
+  aesthetic: ['auto', 'on', 'off'],
+  aestheticSearch: ['auto', 'always', 'off'],
+})
+
+export function normalizeEnumSetting(key, raw, fallback) {
+  const allowed = CONFIG_ENUMS[key]
+  if (!Array.isArray(allowed)) return raw
+  const text = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (allowed.includes(text)) return text
+  if (raw !== undefined && raw !== '') {
+    log.warn(`配置项 ${key} 的值「${String(raw)}」不在合法枚举（${allowed.join(' / ')}）内，已退回默认值 ${fallback}`)
+  }
+  return fallback
+}
 
 const pick = (value, fallback) => (value === undefined || value === '' ? fallback : value)
 
@@ -53,8 +73,12 @@ export function configure(config = {}) {
       next.locale = normalizeLocale(input.locale ?? CONFIG_DEFAULTS.locale)
     } else if (key === 'snapshotKeep') {
       next.snapshotKeep = Number.isInteger(input.snapshotKeep) ? input.snapshotKeep : CONFIG_DEFAULTS.snapshotKeep
+    } else if (key in CONFIG_ENUMS) {
+      next[key] = normalizeEnumSetting(key, input[key], CONFIG_DEFAULTS[key])
     } else if (STRICT_TRUE_DEFAULTS.has(key)) {
       next[key] = input[key] === true
+    } else if (typeof CONFIG_DEFAULTS[key] === 'boolean') {
+      next[key] = typeof input[key] === 'boolean' ? input[key] : CONFIG_DEFAULTS[key]
     } else if (input[key] !== undefined) {
       next[key] = input[key]
     }
@@ -136,7 +160,17 @@ export const settingsOf = () => {
       if (typeof value === 'boolean') merged[key] = value
       continue
     }
-    if (typeof value === 'string') merged[key] = value
+    if (typeof value === 'string') {
+      if (key === 'deliveryMode') {
+        merged[key] = normalizeDeliveryMode(value)
+      } else if (key === 'locale') {
+        merged[key] = normalizeLocale(value)
+      } else if (key in CONFIG_ENUMS) {
+        merged[key] = normalizeEnumSetting(key, value, merged[key])
+      } else {
+        merged[key] = value
+      }
+    }
   }
   // 模型字段允许写成 "provider model" 或 "provider/model"：界面的下拉给的就是
   // 这种带前缀的串。直接把它当模型名传给子会话会失败得很难看——

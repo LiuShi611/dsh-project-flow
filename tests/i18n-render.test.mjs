@@ -128,8 +128,8 @@ test('退出码的计算完全不受 locale 影响', () => {
   // 这条是护栏：翻译改动最怕顺手把「哪个状态算成功」也动了。
   for (const locale of ['zh-CN', 'en']) {
     assert.equal(exitCodeOf({ outcome: 'passed' }, { locale }), 0)
-    assert.equal(exitCodeOf({ outcome: 'passed_unverified' }, { locale }), 0)
-    assert.equal(exitCodeOf({ outcome: 'passed_unverified' }, { locale, strict: true }), 1)
+    assert.equal(exitCodeOf({ outcome: 'passed_unverified' }, { locale }), 1)
+    assert.equal(exitCodeOf({ outcome: 'passed_unverified' }, { locale, strict: false }), 0)
     assert.equal(exitCodeOf({ outcome: 'test_failed' }, { locale }), 1)
   }
 })
@@ -158,7 +158,7 @@ test('三种结论的中英标签互不相同', () => {
 
 test('★ 英文里「过但没验」也不许写成干净的 PASS', () => {
   // 这是整套三态验收的承诺，换语言不能打折。
-  const badge = badgeOf('passed_unverified', { locale: 'en' })
+  const badge = badgeOf('passed_unverified', { locale: 'en', strict: false })
   assert.match(badge, /not verified/u, `英文抬头没说清没验：${badge}`)
   assert.doesNotMatch(badge, /^PASS$/u)
 })

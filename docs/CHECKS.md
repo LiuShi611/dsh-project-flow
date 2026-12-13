@@ -10,7 +10,7 @@
 ---
 checks:
   - req: 1
-    cmd: "node -e \"process.exit(0)\""
+    cmd: "node check-health.mjs"
     exit: 0
   - req: 2
     cmd: "npm run test:ci"
@@ -71,7 +71,7 @@ requirements: ["改完要能跑测试\ncheck: npm run test:ci"]
 
 这一条必须单独说，因为它不是一个「稍微宽一点」的默认值，而是一个明确的取舍：
 
-**默认（`checkStrictEval: false`）下，`node -e` / `node --eval` / `node -p` /
+**0.16.3 起默认收紧（`checkStrictEval: true`）；若显式设为非 strict（`checkStrictEval: false`），`node -e` / `node --eval` / `node -p` /
 `python -c` / `npm exec` / `pnpm dlx` 这些「直接执行一段代码」的入口，
 `node -e` 和 `python -c` 这两种是放行的。**
 
@@ -80,15 +80,17 @@ requirements: ["改完要能跑测试\ncheck: npm run test:ci"]
 `node -e "require('fs').rmSync(…)"` 和写 `node build.mjs` 在这条路上没有区别，
 插件不替你做这个判断。
 
-默认放行的原因很实际：写轻量判据时 `node -e "process.exit(0)"` 是最省事的写法，
-一刀切会把插件自己的基本用法搞掉。
+0.16.3 之前的默认是放行，理由很实际：写轻量判据时 `node -e "process.exit(0)"` 是最省事的写法，
+一刀切会把插件自己的基本用法搞掉。**但那个默认放过了头**——`process.exit(0)` 这种恒真判据
+也跟着过，于是「判据跑过了」和「判据什么也没验」长得一模一样。所以默认改成了收紧：
+现在要写单行 `node -e`，得自己把它设回 `false`，而那时你已经知道自己在放宽什么。
 
 **`checkStrictEval` 是唯一的一个收紧开关。** 打开之后上面这些入口一律拒，
 记 `denied`。除此之外没有第二档，也没有「只拦某种写法」的中间状态——要么
 接受判据能跑任意代码，要么关掉这一整类写法。
 
 ```yml
-checkStrictEval: true    # 默认 false。开了之后 node -e / python -c / npm exec 全拒
+checkStrictEval: true    # 0.16.3 起默认 true。拒掉 node -e / python -c / npm exec 等任意代码执行入口
 ```
 
 以下几类**不受这个开关影响**，任何模式下都拒（它们连脚本入口都不经过，
@@ -124,8 +126,8 @@ git difftool --extcmd=node              用 node 当对比工具
 一条拦一条放，这个不一致本身就说明黑名单走不到头。改成白名单之后这四条和以后
 再冒出来的同类子命令一起关掉。
 
-非严格档（默认）不套这道白名单：那一档 `node -e` 都是放行的，单独卡 git 只是
-让人写不成判据。要收紧就把 `checkStrictEval` 打开。
+非严格档（`checkStrictEval: false`，0.16.3 之前是默认）不套这道白名单：那一档 `node -e`
+都是放行的，单独卡 git 只是让人写不成判据。0.16.3 起默认是严格档，这道白名单跟着生效。
 
 Windows 上判据命令如果落到 `.cmd` / `.bat`（`npm`、`pnpm` 在 Windows 上就是），
 插件会生成一个临时批处理来跑它。参数在写进那个批处理之前会按批处理语义逐条封好：
@@ -148,7 +150,7 @@ Windows 上判据命令如果落到 `.cmd` / `.bat`（`npm`、`pnpm` 在 Windows
 
 ```yml
 checkAllowedCommands: ''        # 额外放行的命令，逗号或空格分隔
-checkStrictEval: false          # true = 拒掉 node -e / python -c / npm exec 这类代码执行入口
+checkStrictEval: true           # 默认 true = 拒掉 node -e / python -c / npm exec 这类代码执行入口
 checkTimeoutMs: 120000          # 单条超时，不是一轮总和；超时记 timeout: true 并判 FAIL
 checkStdoutTailChars: 8000      # stdout+stderr 只留尾部这么多字符
 ```

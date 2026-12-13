@@ -132,7 +132,7 @@ async function runOnce({ requirements, checks, onBuild }) {
   })
 
   const { ctx, tools, effects } = fakeCtx(subagents)
-  mod.apply(ctx, { testCommand: '', testTimeoutMs: 60000 })
+  mod.apply(ctx, { testCommand: '', testTimeoutMs: 60000, checkStrictEval: false })
   for (const fn of effects) fn()
 
   const runTool = tools.get('project_run')

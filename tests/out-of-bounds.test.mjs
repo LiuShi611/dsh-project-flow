@@ -84,7 +84,13 @@ async function run({
     },
   }
 
-  configure({ deliveryMode: 'quick', maxRework: 0, watchdogEnabled: false, snapshotEnabled: true })
+  configure({
+    deliveryMode: 'quick',
+    maxRework: 0,
+    watchdogEnabled: false,
+    checkStrictEval: false,
+    snapshotEnabled: true,
+  })
   // 契约由第 1 阶写进 contract.json；直接调 runPipeline 时没人写，得自己落一份。
   await writeContract(dir, 'oob', { requirements: ['文件要在'], forbidden, doneWhen: [] })
   try {

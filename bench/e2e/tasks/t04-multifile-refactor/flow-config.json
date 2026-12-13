@@ -1,0 +1,5 @@
+{
+  "testCommand": "node --test",
+  "checkStrictEval": true,
+  "strictVerification": true
+}

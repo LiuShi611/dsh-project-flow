@@ -2,7 +2,94 @@
 
 dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
-这里放当前主版本线（0.16.x）的完整记录。上一代往下的 28 个版本在 [docs/CHANGELOG_ARCHIVE.md](docs/CHANGELOG_ARCHIVE.md)，按版本号搜。
+这里放当前主版本线（0.16.x）的完整记录。上一代往下的 28 个版本在 源码仓库的 `docs/CHANGELOG_ARCHIVE.md`（不打进 npm 包），按版本号搜。
+
+## [0.16.3] - 2026-12-12
+
+这一版把 0.16.2 之后剩余的全部源码缺陷、第二批默认收紧项，以及第三批离线可落地的能力一次收口：默认开启严格判据（`checkStrictEval: true`）和严格验收退出码（`strictVerification: true`，`passed_unverified` 退出码 `1`），补齐 7 处安全与状态机漏洞，并新增多文件长任务基准与跨平台矩阵手册。
+
+### 一、七处源码安全与状态机修复
+
+**为什么**：代码审计发现 7 处未覆盖边界：`git -cx=1 config` 贴写参数跳过子命令检查；`QA_Report.md` 原地篡改 `status`/`severity` 绕过防删号检测；`/act` 写接口复用只读守卫导致忽略宿主 `401` 且未拦截非回环 `Host`；`passOnHardGreen` 绕过无快照降级与 `reworkLimit === 0` 零改动检查；`acquireLock` 在 0 字节写入窗口误判陈旧锁且残留 `.stale-*`；`planPhase`/`oobPart` 漏掉 watchdog 豁免与计账；插件卸载未重置 `pfState` 宿主句柄。
+
+**实锤**：
+```
+$ node -e "import('./checks/command.mjs').then(m => console.log(m.checkDenial('git -cx=1 config core.pager evil', m.allowedCommandsOf({}), { strictEval: true })))"
+null  （0.16.2 放行）-> 0.16.3 返回拒绝原因
+
+$ POST /act Host: attacker.com -> 0.16.2 未验回环 Host；0.16.3 返回 403
+```
+
+**改了什么**：
+- `checks/command.mjs`：修复 `gitConfigSubcommandVerdict` 贴写 `-c<kv>` / `--config-env=` 不再误跳过后续子命令。
+- `http/routes.mjs` 与 `http/actions.mjs`：新增 `isLoopbackHost()` 与 `{ mutating: true }` 写接口守卫，拦截非回环 `Host`、跨站来源与宿主 `401`，并将超长体与坏 JSON 分别映射为 `413` / `400`。
+- `persistence/lock.mjs`：对 `mtime < 5000ms` 的 0 字节新建锁增加保护等待，回收陈旧锁后立即删除 `.stale-*`。
+- `runner/pipeline.mjs`：`compareIssueSources` 增加原地篡改 `status`/`severity` 检出；`passOnHardGreen` 统一走 `contractDowngradeOf` 并在 `reworkLimit === 0` 时接入 `zeroChangeStop`；`planPhase`/`oobPart` 补齐 `pardonIfCompleted` 与 `accountActivations`。
+- `state/registry.mjs` 与 `index.js`：新增 `resetHostHandles()` 并在插件卸载清理钩子中调用。
+
+**测试**：`tests/v0163-fixes.test.mjs`、`tests/panel-actions.test.mjs`、`tests/out-of-bounds.test.mjs`。
+
+### 二、第二批收紧：默认严格模式、事前拦截、前后状态比对与配置枚举校验
+
+**为什么**：`checkStrictEval: false` 和 `passed_unverified` 退出 `0` 在默认情况下过宽；缺少开工前判据基线比对、事前禁止路径拦截与配置枚举兜底，容易把「本来就绿」或拼错的配置值静默放行。
+
+**实锤**：
+```
+$ node -e "import('./bin/receipt.mjs').then(m => console.log(m.exitCodeOf({ outcome: 'passed_unverified' })))"
+0  （0.16.2）-> 1（0.16.3 默认严格，传 { strict: false } 才为 0）
+```
+
+**改了什么**：
+- `config/defaults.mjs` 与 `config/settings.mjs`：`checkStrictEval` 与 `strictVerification` 默认改为 `true`；新增 `CONFIG_ENUMS` 与 `normalizeEnumSetting()`，对非法枚举值打印告警并回落默认值。
+- `bin/receipt.mjs` 与 `bin/flow.mjs`：`exitCodeOf` / `badgeOf` 默认严格（`passed_unverified` 退出 `1`），支持 `--no-strict-eval` / `--no-strict-verification` 显式放宽。
+- `runner/pipeline.mjs`：新增 `preBuildForbiddenGuard()` 事前拦截踩中禁止路径的计划/批次；新增 `capturePreBuildCheckBaseline()`（自动清理探针副作用文件）与 `comparePreBuildChecks()` 比对开工前后判据状态。
+
+**测试**：`tests/v0163-fixes.test.mjs`、`tests/receipt.test.mjs`、`tests/deny-eval.test.mjs`。
+
+### 三、第三批增强与文档收口：精确哈希校验、视觉证据链、多文件长任务基准与死链修复
+
+**为什么**：回滚缺少 post-restore blob SHA 校验；视觉采集与预览图缺少 SHA-256 证据链；现有 benchmark 仅覆盖单文件任务；文档存在 9 处失效相对路径与版本号滞后。
+
+**实锤**：
+```
+$ node -e "import('./aesthetic-library.mjs').then(m => console.log(m.buildPatternEvidenceChain('web','https://example.com','grid')))"
+{ sourceUrl: 'https://example.com', capturedAt: '...', sourceSha256: '<64-hex>' }
+```
+
+**改了什么**：
+- `snapshot/repo.mjs` 与 `rollback/ledger.mjs`：新增 `verifySnapshotHashes()` 并在 `restorePrecise()` / `rollbackByLedger()` 后校验 git blob SHA。
+- `aesthetic-library.mjs` 与 `runner/pipeline.mjs`：新增 `buildPatternEvidenceChain()` 与 `recordVisualEvidence()`，为视觉模式与质检预览图落盘 SHA-256 证据链。
+- 新增 5 模块联合修复长任务基准 `bench/e2e/tasks/t04-multifile-refactor/` 与跨平台矩阵/真模型并发压测手册 `docs/PLATFORM_MATRIX.md`。
+- 修复 9 处失效 Markdown 相对链接并同步版本号与测试套数（`README.md`、`CONTRIBUTING.md`、`docs/CHECKS.md`、`docs/KNOWN_ISSUES.md`、`docs/MAINTAINERS.md`、`docs/LAUNCH.md`、`docs/RELEASE-0.3.0.md`、`CHANGELOG.md`）。
+
+**测试**：`tests/v0163-fixes.test.mjs`、`tests/doc-numbers.test.mjs`、`tests/doc-claims.test.mjs`、`tests/changelog-format.test.mjs`。
+
+### 四、验收这一版时又修的三处
+
+**为什么**：这三条不是原计划里的，是把 0.16.3 装进真实环境、把 85 套跑一遍之后才现形的。
+
+**实锤**：
+```
+$ node tests/v0163-fixes.test.mjs          # 本机 ~/.dsh/project-flow.json 里 flowGate: "strict"
+✖ 非法枚举配置值自动回落到默认值，合法值保留
+  strict !== off        ← 断言被用户自己的配置顶掉了
+
+$ flow run --dry-run                        # 占位没换时给出的建议
+  读产物再比一次： node -e "…"              ← 默认严格档下这条会被白名单拒
+$ node -e "import('./checks/command.mjs')..."  → denied
+
+$ node scripts/typecheck.mjs
+http/routes.mjs(18,17): error TS8024: JSDoc '@param' tag has name 'webCtx',
+                         but there is no parameter with that name
+```
+
+**改了什么**：
+- `tests/v0163-fixes.test.mjs`：枚举回落那条临时把 `DSH_HOME` 指到空目录，跑完还原。这一条原来会**随机器的配置文件变红或变绿**——测试不该让用户自己的设置决定它通不通过。
+- `bin/flow.mjs`：占位/恒真两段劝告抽成 `reportBadChecks()`（`cmdRun` 从 302 落回 270），并且**把里面的示例命令换成默认档真能跑的**：原来举的 `node -e "…"` 和 `curl … | grep -q …` 在 `checkStrictEval` 默认收紧之后全被白名单拒，照着提示填完只会得到 `denied`。提示给的是跑不通的命令，比不给提示更坏。`runner/pipeline.mjs` 里 `tautologyStop` 的同类示例一并改。
+- `http/routes.mjs`：`isLoopbackHost` 的 JSDoc 挂错了函数（`@param webCtx` 写在新函数头上），`tsc` 因此报 TS8024 和两个 TS2322。补上 `createGuard` 自己的 `@param`，并把 DNS Rebinding 的来由写进新函数的注释。
+- 文档对齐默认值：`docs/CHECKS.md`（示例块、默认档白名单、`node -e` 那段的取舍理由）、`SECURITY.md`、`docs/TROUBLESHOOTING.md`、`config/schema.mjs` 的字段注释、`README.md` 的 `task.json` 示例——都还停留在「`node -e` 默认放行」，与新默认相反。
+
+**测试**：`tests/v0163-fixes.test.mjs`、`tests/arch-scan.test.mjs`、`tests/doc-claims.test.mjs`、`tests/deny-eval.test.mjs`。
 
 ## [0.16.2] - 2026-12-12
 

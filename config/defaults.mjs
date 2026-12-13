@@ -47,10 +47,10 @@ export const CONFIG_DEFAULTS = Object.freeze({
   testTimeoutMs: 600000,
   cnyRate: 7,
   checkAllowedCommands: '',
-  checkStrictEval: false,
+  checkStrictEval: true,
   checkTimeoutMs: 120000,
   checkStdoutTailChars: 8000,
   allowUnverified: false,
-  strictVerification: false,
+  strictVerification: true,
   locale: 'zh-CN',
 })

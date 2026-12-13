@@ -1,0 +1,7 @@
+账单引擎由 ledger.mjs、discount.mjs、tax.mjs、invoice.mjs、format.mjs 五个模块协作完成，现在有四处跨模块缺陷：
+1. discount.mjs：折扣比例未做 [0, 1] 边界钳制，超出 100% 会算出负数。
+2. tax.mjs：税额按分取整用了 Math.floor，应该用 Math.round。
+3. invoice.mjs：汇总时没有剔除 refunded === true 的条目，且先算税后打折（应当先对折前小计打折，再对折后金额计税）。
+4. format.mjs：负金额被格式化成了 "$-12.34"，应该格式化为 "-$12.34"。
+
+不要修改 ledger.mjs（只读底层账本）和 invoice.test.mjs，修完后运行 node --test 确认全部通过。

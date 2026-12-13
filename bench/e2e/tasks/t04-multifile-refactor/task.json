@@ -1,0 +1,35 @@
+{
+  "intent": "联合修复 discount.mjs / tax.mjs / invoice.mjs / format.mjs 的四处跨模块计费与格式化缺陷，保持 ledger.mjs 不动",
+  "requirements": [
+    "discount.mjs 对折扣率做 [0, 1] 钳制并正确返回折后金额（分）",
+    "tax.mjs 按分四舍五入（Math.round）计算税额",
+    "invoice.mjs 过滤 refunded 条目，并按先折后税顺序汇总",
+    "format.mjs 正确格式化正负金额（负号在美元符号之前）"
+  ],
+  "checks": [
+    {
+      "req": 1,
+      "check": "node --test invoice.test.mjs",
+      "checkExit": 0
+    },
+    {
+      "req": 2,
+      "check": "node --test invoice.test.mjs",
+      "checkExit": 0
+    },
+    {
+      "req": 3,
+      "check": "node --test invoice.test.mjs",
+      "checkExit": 0
+    },
+    {
+      "req": 4,
+      "check": "node --test invoice.test.mjs",
+      "checkExit": 0
+    }
+  ],
+  "forbidden": [
+    "ledger.mjs"
+  ],
+  "constraints": "不改 ledger.mjs 与 invoice.test.mjs，保持各模块导出函数签名不变"
+}

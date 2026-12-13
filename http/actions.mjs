@@ -90,7 +90,7 @@ export function createActions(ctx) {
     const webServer = webCtx.get('webServer')
     if (webServer === undefined) return
     // 围栏和那四个只读路由共用一份实现，别各写一遍。
-    const localOnly = createGuard(webCtx)
+    const localOnly = createGuard(webCtx, { mutating: true })
     webCtx.effect(() => {
       const off = webServer.register({
         kind: 'exact',
@@ -135,7 +135,13 @@ export function createActions(ctx) {
               })
               res.end(JSON.stringify({ ok: true, result }))
             } catch (error) {
-              fail(500, messageOf(error))
+              if (error?.message === 'body too large') {
+                fail(413, 'body too large')
+              } else if (error instanceof SyntaxError) {
+                fail(400, `invalid json: ${messageOf(error)}`)
+              } else {
+                fail(500, messageOf(error))
+              }
             }
           })()
         }),

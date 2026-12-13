@@ -125,7 +125,7 @@ checkAsync('★ /act 与只读路由共用同一份同源围栏', async () => {
     ok:
       routes.includes('export function createGuard(') &&
       actions.includes("import { createGuard } from './routes.mjs'") &&
-      actions.includes('createGuard(webCtx)'),
+      actions.includes('createGuard(webCtx'),
     detail: 'routes 导出 createGuard / actions 引它',
   }
 })

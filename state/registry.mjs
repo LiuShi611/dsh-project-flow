@@ -96,3 +96,17 @@ export function acquireSlot(project, limit) {
     },
   }
 }
+
+/**
+ * 卸载或重载插件时清理宿主服务句柄与瞬时缓存，避免多实例/热重载串台。
+ */
+export function resetHostHandles() {
+  pfState.llm = undefined
+  pfState.agents = undefined
+  pfState.clientModules = undefined
+  pfState.commands = undefined
+  pfState.lastPanelReport = null
+  pfState.lastPanelFull = null
+  pfState.lastPanelByRoot.clear()
+  pfState.clientHits.length = 0
+}

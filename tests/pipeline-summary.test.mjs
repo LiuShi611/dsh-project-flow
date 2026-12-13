@@ -149,7 +149,7 @@ async function run({
     },
   }
 
-  configure({ deliveryMode, maxRework, watchdogEnabled: false, snapshotEnabled: snapshot })
+  configure({ deliveryMode, maxRework, watchdogEnabled: false, checkStrictEval: false, snapshotEnabled: snapshot })
   const options = {
     cwd: dir,
     project: 'summary',

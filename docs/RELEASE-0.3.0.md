@@ -41,7 +41,7 @@ dsh plugin --profile <你的 profile> add ./dsh-project-flow-0.3.0.tgz
 
 **小公司和个人直接用，不用找作者。** 员工加外包合计少于 100 人、上一财年收入低于 100 万美元的公司，包括商业用途在内，都算允许用途——拿去接单、交付客户项目都行。
 
-超过这个规模需要一份商业授权，价位和流程见 [docs/COMMERCIAL.md](docs/COMMERCIAL.md)。
+超过这个规模需要一份商业授权，价位和流程见 [docs/COMMERCIAL.md](COMMERCIAL.md)。
 
 ## 已知限制
 

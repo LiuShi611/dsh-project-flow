@@ -2,7 +2,7 @@
 
 一页看全。分三类：**明确的限制**（设计如此，不会改）、**已知的洞**（知道，还没修）、**没验过的**（不知道会不会出问题）。
 
-版本 0.15.0，2026-12-11。
+版本 0.16.3，2026-12-12。
 
 ---
 
@@ -21,7 +21,7 @@
 沙箱层面确实拦不住第一次写——插件没有「工具调用前」那个钩子。但**「查到了却放行」不是限制，是缺陷**，2026-12-09 改掉了：越界改动现在判 FAIL 并停机，判词列出越界的那几个文件。两个来源都看——实施段各轮之间的 diff，以及最后一轮 `after` 快照 vs 当前工作区（后者管「实施段收工之后才冒出来的改动」，比如跑测试生成的快照文件）。
 
 **判据白名单挡不住刻意的代码执行。** 只放行九类命令名，`rm`/`curl`/`ssh` 一律拒；
-但**默认（`checkStrictEval: false`）下 `node -e "<代码>"`、`python -c "<代码>"` 是放行的
+0.16.3 起**默认收紧（`checkStrictEval: true`）**，已拦截 `node -e "<代码>"`、`python -c "<代码>"` 等任意代码执行入口；仅当显式关闭 `checkStrictEval: false` 时放行
 ——那等于「判据命令可以执行任意代码」，不是「挡手滑」那么轻。这是故意留的默认值
 （写轻量判据最省事的写法就是它），不是洞。要收紧就把 `checkStrictEval` 打开，
 那是唯一一个开关，开了之后 `node -e` / `python -c` / `npm exec` / `pnpm dlx` 全拒，
@@ -99,13 +99,15 @@ git 也只放行九个只读子命令。细节见 [CHECKS.md](CHECKS.md#非-stri
 | `runner/stage.mjs: runStage` | 365 |
 | `runner/tools/run.mjs: create` | 335 |
 | `runner/tools/rollback.mjs: create` | 320 |
-| `bin/flow.mjs: cmdRun` | 281 |
 | `host/codex.mjs: createCodexCtx` | 273 |
+| `bin/flow.mjs: cmdRun` | 270 |
 | `runner/tools/execute-run.mjs: createExecuteRun` | 268 |
 | `flow.schema.mjs: validateFlow` | 258 |
 | `issues/issue.mjs: mergeIssueRounds` | 255 |
 
 **0.16.2 换了两个名字**：`bin/flow.mjs: cmdRun` 从 268 涨到 281（新增了参数校验和恒真判据两道闸），把 `runner/stage.mjs: attemptOnce`（235）挤出了前十。这次涨的是真加进去的检查，不是顺手堆的代码——`validateArgs` 和恒真预检都抽成了独立函数，`cmdRun` 里只剩调用。
+
+**0.16.3 又动了两回**：先因为 `--strict-eval` / `--no-strict-eval` 要落到 `configure()` 上，涨到 283；接着把占位/恒真那两段劝告抽成 `reportBadChecks()`（它们前后涨了两次，每次都在挤 `cmdRun` 的余量），落回 270。那两段文案不是普通字符串——`checkStrictEval` 默认收紧之后，原来的示例 `node -e "…"` 和 `curl … | grep -q` 全被白名单拒了，照提示填完只会得到 `denied`，所以示例本身也换了。
 
 **为什么这次没顺手拆**：那一批的每一行改动都配了回归测试，拆大函数是纯重构、不改变行为。两件事混在一批里，返工时说不清红的是重构引入的还是修复引入的。`node scripts/check-arch.mjs --list` 会把它们按体量列出来，下次动手前先看这张表。
 

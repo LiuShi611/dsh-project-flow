@@ -114,7 +114,7 @@ async function run({
     },
   }
 
-  configure({ deliveryMode, maxRework: 0, watchdogEnabled: false, snapshotEnabled: true })
+  configure({ deliveryMode, maxRework: 0, watchdogEnabled: false, checkStrictEval: false, snapshotEnabled: true })
   const settings = settingsOf()
   if (testCommand !== undefined) settings.testCommand = testCommand
   if (typeof testCommandOf === 'function') settings.testCommand = testCommandOf(dir)

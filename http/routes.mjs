@@ -9,6 +9,25 @@ import { cwdFromSessionStore, cwdOf } from '../workspace/paths.mjs'
 import { pfState } from '../state/registry.mjs'
 
 /**
+ * Host 头是不是环回地址。
+ *
+ * DNS Rebinding 的防线：攻击者的域名先解析到 127.0.0.1，浏览器就把它当同源，
+ * 于是 Host 头是 attacker.com 而连接落在本机。只认字面量的环回名。
+ *
+ * 没带 Host（HTTP/1.0 的老客户端、本地 socket 直连）按放行处理——那种请求
+ * 不经过浏览器，DNS Rebinding 这条攻击路径就用不上。
+ *
+ * @param {unknown} hostHeader `req.headers.host`
+ * @returns {boolean}
+ */
+function isLoopbackHost(hostHeader) {
+  if (typeof hostHeader !== 'string' || hostHeader.trim() === '') return true
+  const raw = hostHeader.trim().toLowerCase()
+  const host = raw.startsWith('[') ? raw.slice(0, raw.indexOf(']') + 1) : raw.replace(/:\d+$/u, '')
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
+}
+
+/**
  * 同源围栏。四个只读路由和 `/act` 共用这一份。
  *
  * 原先它长在 `createRoutes` 里面。`/act` 也要用，而它是个 POST、能改配置，
@@ -16,9 +35,10 @@ import { pfState } from '../state/registry.mjs'
  * 于是抽成模块级函数，谁用谁传 `webCtx` 进来。
  *
  * @param {any} webCtx 注入了 webServer 的上下文
+ * @param {{ mutating?: boolean }} [options] `mutating: true` 表示这是写接口，围栏更严
  * @returns {(handler: (req: any, res: any) => any) => any}
  */
-export function createGuard(webCtx) {
+export function createGuard(webCtx, { mutating = false } = {}) {
   // 下面四个路由都是只读的，但原先没有任何来源检查：浏览器里随便哪个网页
   // 都能对 127.0.0.1 发一条简单请求。跨域拿不到响应体，可 ?cwd= 是请求方
   // 可控的，靠响应大小和耗时就能一位一位地问出某个路径下有没有项目。
@@ -39,14 +59,20 @@ export function createGuard(webCtx) {
   }
 
   return handler => (req, res) => {
+    // DNS Rebinding 防护：只要带了 Host 头，就必须是环回地址。
+    if (!isLoopbackHost(req.headers?.host)) {
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('non-loopback host blocked')
+      return
+    }
     const site = req.headers['sec-fetch-site']
     if (typeof site === 'string' && site !== 'same-origin' && site !== 'none') {
       res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
       res.end('cross-site blocked')
       return
     }
-    // 不认 sec-fetch-site 的老客户端退回比对 Origin；Origin 也没有的
-    // 是命令行（curl 之类），本地诊断还要用，照常放行。
+    // 不认 sec-fetch-site 的老客户端退回比对 Origin；只读路由允许无头命令行本地诊断，
+    // 写路由（mutating）必须来自同源浏览器页面（sec-fetch-site=same-origin 或同源 Origin）。
     const origin = req.headers.origin
     if (typeof site !== 'string' && typeof origin === 'string' && origin !== '') {
       let same = false
@@ -60,11 +86,21 @@ export function createGuard(webCtx) {
         res.end('cross-site blocked')
         return
       }
+    } else if (mutating === true && site !== 'same-origin') {
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('same-origin browser required')
+      return
     }
-    // 宿主说是跨站，就按跨站拒；401 不算拒绝，见上面 hostRejection 的说明。
-    if (hostRejection(req) === 403) {
+    // 宿主说是跨站，一律拒；写路由上 401（缺少浏览器会话）同样拒。
+    const rejection = hostRejection(req)
+    if (rejection === 403) {
       res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
       res.end('cross-site blocked')
+      return
+    }
+    if (mutating === true && rejection === 401) {
+      res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('session required')
       return
     }
     return handler(req, res)

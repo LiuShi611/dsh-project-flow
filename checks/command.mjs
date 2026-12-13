@@ -52,9 +52,13 @@ export function gitConfigSubcommandVerdict(args) {
   let subIndex = -1
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]
-    if (arg === '-c' || arg.startsWith('-c=') || arg.startsWith('-c') || arg === '--config-env') {
-      // -c 的取值已经在上面那条规则里查过，这里跳过它的值
+    if (arg === '-c' || arg === '--config-env') {
+      // -c / --config-env 后跟独立参数作为取值，跳过下一个参数
       i += 1
+      continue
+    }
+    if (arg.startsWith('-c=') || (arg.startsWith('-c') && arg.length > 2) || arg.startsWith('--config-env=')) {
+      // 紧贴取值（如 -cx=1 / -c=x=1 / --config-env=k=v）已包含在当前参数内，绝不能跳过下一个参数
       continue
     }
     if (arg.startsWith('-')) continue
@@ -110,8 +114,9 @@ export function gitConfigSubcommandVerdict(args) {
 /**
  * 严格模式下，git 的子命令必须落在只读白名单里。
  *
- * 只在 `checkStrictEval: true` 时执行。非严格档不动——那里 `node -e` 都是
- * 放行的，单独卡 git 只是让人写不成判据（docs/CHECKS.md 里说清了这个分层）。
+ * 只在 `checkStrictEval: true` 时执行（0.16.3 起这是默认）。非严格档不动——
+ * 那一档 `node -e` 都是放行的，单独卡 git 只是让人写不成判据
+ * （docs/CHECKS.md 里说清了这个分层）。
  *
  * 三战 S1-A 补的三处，都是「子命令名合法，但跑的地方/写的东西不合法」：
  *

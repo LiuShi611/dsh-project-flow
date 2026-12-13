@@ -662,6 +662,31 @@ export async function pruneEmptyParents(cwd, paths) {
 }
 
 /**
+ * 校验还原后的磁盘文件与目标快照 commit 里的 git blob 哈希逐一匹配。
+ *
+ * 为什么还原完还要再核一遍：`git checkout <commit> -- <path>` 的退出码只说明
+ * 「这条命令没报错」。磁盘满、文件被别的进程占着、行尾被 .gitattributes 改写，
+ * 都会让它「成功但内容不对」。哈希是唯一能证明「落盘的字节就是快照里那份」的东西。
+ *
+ * @returns {Promise<{hashes: Array<{path: string, expected: string, actual: string, verified: boolean}>, mismatched: string[]}>}
+ */
+export async function verifySnapshotHashes(cwd, project, commit, paths) {
+  const hashes = []
+  const mismatched = []
+  for (const path of normalizePaths(paths)) {
+    const expectedRes = await snapshotCommand(cwd, project, ['rev-parse', '--verify', '--quiet', `${commit}:${path}`])
+    const expected = expectedRes.ok ? expectedRes.stdout.trim() : ''
+    if (expected === '') continue
+    const actualRes = await snapshotCommand(cwd, project, ['hash-object', path])
+    const actual = actualRes.ok ? actualRes.stdout.trim() : ''
+    const verified = actual !== '' && actual === expected
+    hashes.push({ path, expected, actual, verified })
+    if (!verified) mismatched.push(path)
+  }
+  return { hashes, mismatched }
+}
+
+/**
  * 只回滚指定的这些路径（precise 模式）。
  *
  * 快照里不存在的（新增）删掉，其余 checkout 回来。和 restoreAll 的区别是
@@ -675,6 +700,11 @@ export async function restorePrecise(cwd, project, commit, paths, changes) {
   const existing = wanted.filter(path => !added.includes(path))
   const restored = await restorePaths(cwd, project, commit, existing)
   const failed = [...restored.missing]
+  const verifiedExisting = existing.filter(path => !restored.missing.includes(path))
+  const hashCheck = await verifySnapshotHashes(cwd, project, commit, verifiedExisting)
+  for (const path of hashCheck.mismatched) {
+    if (!failed.includes(path)) failed.push(path)
+  }
   let removed = 0
   for (const path of added) {
     try {
@@ -691,6 +721,7 @@ export async function restorePrecise(cwd, project, commit, paths, changes) {
     removed,
     failed,
     prunedDirs,
-    reason: failed.length === 0 ? undefined : `这些文件没能还原：${failed.join('、')}`,
+    hashes: hashCheck.hashes,
+    reason: failed.length === 0 ? undefined : `这些文件没能还原或哈希校验不一致：${failed.join('、')}`,
   }
 }

@@ -238,7 +238,10 @@ export function mergePatterns(library, incoming, now = new Date().toISOString())
       existing.structure = structure
       if (name !== '') existing.name = name
       if (typeof raw.why === 'string' && raw.why !== '') existing.why = raw.why
-      if (typeof raw.source === 'string' && raw.source !== '') existing.source = raw.source
+      if (typeof raw.source === 'string' && raw.source !== '') {
+        existing.source = raw.source
+        existing.evidenceChain = buildPatternEvidenceChain(carrier, raw.source, structure, now)
+      }
       if (cues !== undefined) existing.visualCues = cues
       existing.updatedAt = now
       merged += 1
@@ -251,7 +254,9 @@ export function mergePatterns(library, incoming, now = new Date().toISOString())
       name: name === '' ? structure.slice(0, 16) : name,
       structure,
       ...(typeof raw.why === 'string' && raw.why !== '' ? { why: raw.why } : {}),
-      ...(typeof raw.source === 'string' && raw.source !== '' ? { source: raw.source } : {}),
+      ...(typeof raw.source === 'string' && raw.source !== ''
+        ? { source: raw.source, evidenceChain: buildPatternEvidenceChain(carrier, raw.source, structure, now) }
+        : {}),
       ...(cues === undefined ? {} : { visualCues: cues }),
       tags: Array.isArray(raw.tags) ? raw.tags.filter(tag => typeof tag === 'string').slice(0, 6) : [],
       score: 0,
@@ -663,4 +668,18 @@ export function describePatterns(patterns) {
     '带「留白」「对比」「破格」的条目，那几个数字要照做——它们是这次不落入平均分布的依据。',
   )
   return lines.join('\n')
+}
+
+/**
+ * 为采集到的审美骨架生成可核验的证据链摘要（来源 URL、采集时间与内容哈希）。
+ */
+export function buildPatternEvidenceChain(carrier, sourceUrl, structure, capturedAt = new Date().toISOString()) {
+  const sourceSha256 = createHash('sha256')
+    .update(`${String(carrier ?? '')}\0${String(sourceUrl ?? '').trim()}\0${String(structure ?? '').trim()}`, 'utf8')
+    .digest('hex')
+  return {
+    sourceUrl: String(sourceUrl ?? '').trim(),
+    capturedAt,
+    sourceSha256,
+  }
 }

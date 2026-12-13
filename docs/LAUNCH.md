@@ -62,7 +62,7 @@ icon: https://raw.githubusercontent.com/LiuShi611/dsh-project-flow/main/assets/i
 
 **3.5 许可与免责（已配好，说明一下为什么这样写）**
 
-- [LICENSE](LICENSE) 是 PolyForm Small Business License 1.0.0 原文，没有改动一个字，只在文件头加了一行 `Required Notice: Copyright © 2026 刘适 (Liu Shi)` 和一句指向 `docs/COMMERCIAL.md` 的中文说明。原文不能改，这是这份许可的规矩。
+- [LICENSE](../LICENSE) 是 PolyForm Small Business License 1.0.0 原文，没有改动一个字，只在文件头加了一行 `Required Notice: Copyright © 2026 刘适 (Liu Shi)` 和一句指向 `docs/COMMERCIAL.md` 的中文说明。原文不能改，这是这份许可的规矩。
 - `package.json` 的 `license` 字段是 SPDX 标识 `PolyForm-Small-Business-1.0.0`。GitHub、npm、各种 SCA 工具都认得，公司采购看到这个标识不用请律师重审。
 - 门槛是这份许可自带的：员工加外包合计少于 100 人、上一财年收入低于 100 万美元（按 CPI 调整）的公司，商业用途也算允许。超过这个规模才需要商业授权。
 - 商业授权的价位、流程、联系方式在 [COMMERCIAL.md](COMMERCIAL.md)。这份文档的作用是让过门槛的公司知道「去哪、多少钱、多久回」，不然条款写了等于没写。
