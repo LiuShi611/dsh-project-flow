@@ -26,7 +26,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, sep } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { sibling } from './paths.mjs'
 
@@ -36,7 +36,9 @@ const { QA_PROMPT } = await import(pathToFileURL(sibling('prompts/rules.mjs')).h
 const { qaTmpDir, stateDir, insideQaTmp } = await import(pathToFileURL(sibling('shared/util.mjs')).href)
 const { DEFAULT_SNAPSHOT_EXCLUDES } = await import(pathToFileURL(sibling('shared/constants.mjs')).href)
 
-const CWD = 'D:\\工作流\\demo'
+// 跨平台：不能写死 Windows 绝对路径——CI 在 Linux 上跑时，`D:\...` 不是绝对路径，
+// `resolve(cwd, ...)` 会把它拼成奇怪的 Unix 路径，与 `join(CWD, ...)` 对不上。
+const CWD = resolve('demo-workflow-root')
 const PROBE = qaTmpDir(CWD, 'demo')
 
 // ── 一、探测区的位置与它为什么安全 ──────────────────────────
@@ -135,7 +137,15 @@ test('空值、非字符串不炸，一律判在外面', () => {
 
 test('Windows 路径大小写不敏感：同一路径换大小写仍认得出', () => {
   if (process.platform !== 'win32') return
-  assert.equal(insideQaTmp('D:\\工作流\\Demo', 'Demo', 'D:\\工作流\\demo\\.project-flow\\demo\\QA-TMP\\x.py'), true)
+  const root = resolve('CaseRoot')
+  const variant = process.platform === 'win32' ? root.toUpperCase() : root
+  const literal = join(root, '.project-flow', 'demo', 'QA-TMP', 'x.py')
+  // Linux 上目录名大小写是敏感的，搜不到就不强求——这条主要是验 Windows 那边的小写折叠。
+  if (process.platform !== 'win32') {
+    assert.equal(insideQaTmp(variant, 'demo', literal), true)
+    return
+  }
+  assert.equal(insideQaTmp(variant, 'demo', literal), true)
 })
 
 // ── 四、真跑一轮：探测区的写法不误伤 ────────────────────────
