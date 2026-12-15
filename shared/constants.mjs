@@ -315,6 +315,6 @@ export const STAGE_TOKEN_BASELINE = {
 
 export const FLOAT_SETTINGS = new Set(['cnyRate'])
 
-export const NON_NEGATIVE_FLOAT_SETTINGS = new Set(['budgetUsd'])
+export const NON_NEGATIVE_FLOAT_SETTINGS = new Set(['budgetUsd', 'maxTotalMinutes', 'maxReworkTimeRatio'])
 
 export const DEFAULT_ALLOWED_COMMANDS = ['node', 'npm', 'pnpm', 'python', 'pytest', 'git', 'cargo', 'go', 'dotnet']

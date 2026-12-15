@@ -182,6 +182,7 @@ export async function runStage(ctx, options) {
     retries = 0,
     retryDelayMs = 0,
     timeoutMs = 0,
+    hardTimeoutMs = 0,
     onAttempt,
     onFail,
     onHeartbeat,
@@ -235,7 +236,7 @@ export async function runStage(ctx, options) {
   }
 
   const attemptOnce = async () => {
-    const deadline = stageDeadline(signal, timeoutMs, { isBusy })
+    const deadline = stageDeadline(signal, timeoutMs, { isBusy, hardTimeoutMs })
 
     /**
      * 这一阶到底接到了多少事件、多少次工具调用。
@@ -315,7 +316,22 @@ export async function runStage(ctx, options) {
         )
         offs.push(
           child.ctx.on('agent/assistant-stream', payload => {
-            if (payload?.agent !== child) return
+            // 这里不能判 `payload.agent === child`。
+            //
+            // 宿主发这个事件时 payload 只有 `{ frame }`——见 dsh-agent-loop 的
+            // `this.dispatch.emit("agent/assistant-stream", { frame })`。
+            // 归属是被**注入**进去的：agentEvents 的 fused() 把 `agent` 拼在
+            // spread 之后，落到监听器的第三个参数上，不在 payload 里。
+            //
+            // 所以旧写法 `if (payload?.agent !== child) return` 永远为真，
+            // 每一次帧都被自己的过滤吃掉。实测十小时的活，每一阶都是
+            // 「0 帧模型输出」，长任务里这条信号等于完全没接。
+            //
+            // 现在的判法：payload 上带了 agent 就按它判（兼容别的宿主 / 老版本），
+            // 没带就认——监听器是挂在**这个子会话自己的 ctx** 上的，
+            // 它本来就不会收到别人的事件。
+            const owner = payload?.agent
+            if (owner !== undefined && owner !== child) return
             beat.events += 1
             beat.frames += 1
             onHeartbeat?.(payload?.frame)
@@ -339,12 +355,6 @@ export async function runStage(ctx, options) {
         } catch {
           // 同上，收尾不能让这里抛
         }
-        // 子会话松手。统计不在这里清——调用方还要读它来判断这条路通没通。
-        try {
-          onAgentReset?.()
-        } catch {
-          // 同上
-        }
       }
     }
 
@@ -359,6 +369,13 @@ export async function runStage(ctx, options) {
         result = await activation.result
       } finally {
         detach()
+        // 无论事件监听器是否挂载成功，只要 settle 收尾就必须松手 agent 句柄，
+        // 保证 onAgent 与 onAgentReset 严格配对。
+        try {
+          onAgentReset?.()
+        } catch {
+          // 同上
+        }
         try {
           await activation.dispose()
         } catch {
@@ -366,6 +383,7 @@ export async function runStage(ctx, options) {
         }
       }
       const timedOut = deadline.timedOut()
+      const timedOutLimitMs = deadline.timedOutHard?.() === true ? hardTimeoutMs : timeoutMs
       // diagnostic 有时候是空的：不同 stopReason 下 DSH 把原因放在
       // result.error / result.reason 里。只读 diagnostic 会得到一句
       // 「直接报错退出，没给原因」，等于什么都没说。
@@ -375,7 +393,7 @@ export async function runStage(ctx, options) {
         (typeof result.reason === 'string' ? result.reason : undefined)
       return {
         stopReason: timedOut ? 'timeout' : result.stopReason,
-        diagnostic: timedOut ? `${label}：超过 ${Math.round(timeoutMs / 1000)} 秒仍未结束，已取消` : reason,
+        diagnostic: timedOut ? `${label}：超过 ${Math.round(timedOutLimitMs / 1000)} 秒仍未结束，已取消` : reason,
         text: textOf(result.output),
       }
     }
@@ -446,7 +464,15 @@ export async function runStage(ctx, options) {
       // error 猜半天强。只有确实没产出文本才回退，真跑崩的那种不回退。
       if (outcome.stopReason === 'error' && used.model !== '' && outcome.text.trim() === '') {
         try {
-          const fallback = await settle(await start({ provider: used.provider, llmProvider: '', model: '' }))
+          const fallbackActivation = await start({ provider: used.provider, llmProvider: '', model: '' })
+          // 回退子会话也要接上 agent 探针：前一次 settle 收尾已经调了 onAgentReset，
+          // 不重新接上会导致整个回退子会话失去心跳与 session.seq 保活。
+          try {
+            onAgent?.(fallbackActivation?.kind === 'local' ? fallbackActivation.handle?.agent : undefined)
+          } catch {
+            // 交不出去不影响这一阶本身
+          }
+          const fallback = await settle(fallbackActivation)
           activations += 1
           if (fallback.stopReason === 'completed') {
             routeNote = `${label}：模型 ${used.model} 一起来就报错，已改走主对话模型`
@@ -494,8 +520,8 @@ export async function runStage(ctx, options) {
     // 完全不知道在等什么——实测过：跑了一小时，日志里三行「第 2/3 次尝试」，
     // 每个字都对，就是没有一个是原因。
     onFail?.(attempt, outcome)
-    // A caller-side abort is the user stopping the run: never retry it.
-    if (signal?.aborted === true) {
+    // A caller-side abort or explicit aborted stopReason is a cancellation: never retry it.
+    if (signal?.aborted === true || outcome.stopReason === 'aborted') {
       return { ...outcome, routeNote: notes.join('；'), diagnostic: outcome.diagnostic ?? '已被取消' }
     }
     /**
@@ -574,21 +600,36 @@ export function diagnoseEmptyError(stopReason, diagnostic) {
 export function stageDeadline(parent, timeoutMs, options = {}) {
   const controller = new AbortController()
   let timedOut = false
+  let timedOutHard = false
   const forward = () => controller.abort(new Error('aborted by caller'))
   if (parent?.aborted === true) forward()
   else parent?.addEventListener('abort', forward, { once: true })
 
   const isBusy = typeof options?.isBusy === 'function' ? options.isBusy : () => false
+  const hardTimeoutMs =
+    typeof options?.hardTimeoutMs === 'number' && options.hardTimeoutMs > 0 ? options.hardTimeoutMs : 0
   let remaining = timeoutMs
+  let hardRemaining = hardTimeoutMs
   let lastTick = Date.now()
   const timer =
-    timeoutMs > 0
+    timeoutMs > 0 || hardTimeoutMs > 0
       ? setInterval(() => {
           const now = Date.now()
           const delta = now - lastTick
           lastTick = now
-          // 有工具在跑就不记账。这一行就是长命令能活下来的原因。
-          if (isBusy()) return
+          // 硬墙钟兜底：无论工具是否在跑都扣时间，防止子会话循环写脚本磨洋工无限空转。
+          if (hardTimeoutMs > 0) {
+            hardRemaining -= delta
+            if (hardRemaining <= 0) {
+              clearInterval(timer)
+              timedOut = true
+              timedOutHard = true
+              controller.abort(new Error('stage hard deadline exceeded'))
+              return
+            }
+          }
+          // 空闲超时：有工具在跑就不记账。这一行就是长命令能活下来的原因。
+          if (timeoutMs <= 0 || isBusy()) return
           remaining -= delta
           if (remaining > 0) return
           clearInterval(timer)
@@ -601,6 +642,7 @@ export function stageDeadline(parent, timeoutMs, options = {}) {
   return {
     signal: controller.signal,
     timedOut: () => timedOut,
+    timedOutHard: () => timedOutHard,
     dispose: () => {
       if (timer !== undefined) clearInterval(timer)
       parent?.removeEventListener('abort', forward)

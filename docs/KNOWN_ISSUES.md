@@ -2,7 +2,7 @@
 
 一页看全。分三类：**明确的限制**（设计如此，不会改）、**已知的洞**（知道，还没修）、**没验过的**（不知道会不会出问题）。
 
-版本 0.17.0，2026-12-13。
+版本 0.18.0，2026-12-15。
 
 ---
 
@@ -95,15 +95,15 @@ git 也只放行九个只读子命令。细节见 [CHECKS.md](CHECKS.md#非-stri
 | 位置 | 行数 |
 |---|---|
 | `client.js: FlowChip` | 985 |
-| `commands/slash.mjs: createSlash` | 903 |
-| `runner/stage.mjs: runStage` | 377 |
-| `runner/tools/run.mjs: create` | 349 |
+| `commands/slash.mjs: createSlash` | 915 |
+| `runner/stage.mjs: runStage` | 403 |
+| `runner/tools/run.mjs: create` | 360 |
 | `runner/tools/rollback.mjs: create` | 320 |
+| `issues/issue.mjs: mergeIssueRounds` | 318 |
 | `host/codex.mjs: createCodexCtx` | 273 |
+| `runner/stage.mjs: attemptOnce` | 272 |
 | `bin/flow.mjs: cmdRun` | 270 |
-| `runner/tools/execute-run.mjs: createExecuteRun` | 268 |
-| `flow.schema.mjs: validateFlow` | 258 |
-| `issues/issue.mjs: mergeIssueRounds` | 255 |
+| `runner/tools/execute-run.mjs: createExecuteRun` | 261 |
 
 **0.16.2 换了两个名字**：`bin/flow.mjs: cmdRun` 从 268 涨到 281（新增了参数校验和恒真判据两道闸），把 `runner/stage.mjs: attemptOnce`（235）挤出了前十。这次涨的是真加进去的检查，不是顺手堆的代码——`validateArgs` 和恒真预检都抽成了独立函数，`cmdRun` 里只剩调用。
 
@@ -114,6 +114,8 @@ git 也只放行九个只读子命令。细节见 [CHECKS.md](CHECKS.md#非-stri
 2026-12-10 红队加固那一批往 `pipeline.mjs` 里加了不少判据，几处逼近 200 行门禁，顺手拆出了 `zeroChangeStop` / `rejudgeAfterLedger` / `recordDetectOutcomes` / `pickDetectCandidates` / `stopPassedResult` / `checkHintOf` / `ledgerUnreadableStop` / `outOfBoundsStop` / `writeStopRecord` / `exclusivePairsStop` / `forbiddenBlindStop` 这一组小函数。**它们不是重构，是拆门禁**——加逻辑时超了行就必须分家，所以那批里有几处拆分本身没有行为含义。
 
 上表也因此动了几行：`runStage` 349→365、`runner/tools/run.mjs: create` 311→335（并发名额那段）、`runner/tools/rollback.mjs: create` 298→320（batchId 参数与校验）。`issues/issue.mjs: mergeIssueRounds` 是新进榜的（255 行，互斥检测与编号收敛），`evidence.mjs: buildEvidence` 掉出前十。都不是新增大函数，是这一批改动落到了本来就大的函数里。
+
+2026-12-13 0.17.3 那一批对上表的动作：这一版的改动大多落在本来就大的函数里，没有新增大函数，但四行数字跟着涨了：`runner/stage.mjs: runStage` 377→392（`attachHeartbeat` 里 `agent/assistant-stream` 那段归属判断的根因注释）、`runner/tools/run.mjs: create` 349→360（`assertions` 的 `oneOf` 两态写法与它的长注释）、`issues/issue.mjs: mergeIssueRounds` 255→296（孤儿销账：自称已修复却对不上旧编号的那一支）。`runner/stage.mjs: attemptOnce`（262）新进榜，`flow.schema.mjs: validateFlow` 掉出前十。 `mergeIssueRounds` 涨的那 41 行里有一半是注释——“：一边是代码，一边是说清楚它为什么不能自动往老号上销账（那会掩盖真没修的情况）。
 
 2026-12-11 三战那一批（S1 安全收口）又动了两处：`runner/tools/execute-run.mjs: createExecuteRun` 242→245（守护器那段提成模块级函数 `makeWatchdog`，把「非法预算会让整个项目起不来」这个输入接住，外加 biome 重排后多两行）。这是净增行——拆出去的那段还不够抵消调用处那一行，如实记在这里。
 

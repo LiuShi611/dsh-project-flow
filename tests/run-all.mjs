@@ -11,7 +11,7 @@
 import { spawn } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { checkDependencies } from './paths.mjs'
+import { checkDependencies, sweepTmpDirs, tmpDirNames } from './paths.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
@@ -149,6 +149,27 @@ const SUITES = [
   ['0.17.0 心跳权威状态机', 'heartbeat-authority.test.mjs'],
   ['0.17.1 对比度与工艺护栏', 'contrast-and-craft.test.mjs'],
   ['0.17.2 留白像素分析', 'whitespace.test.mjs'],
+  // ── 2026-12-15 账单：跨断点累计 + 按阶段分账 ──────────────
+  // 用户报的现象：跑完再问花了多少，只报最后一段。根因是每次续跑都 new 一个
+  // 从 0 起步的 watchdog，`recordCost` 一覆盖就把旧账冲掉了。另一处缺口是
+  // 从来没有「每段流水」的账——按模型分账说明谁贵，按阶段分账说明哪段该砍。
+  ['账单：跨断点累计与按阶段分账', 'cost-accumulate.test.mjs'],
+  ['账单：续跑后 state 里的 cost 是累计值', 'cost-resume-e2e.test.mjs'],
+  // ── 0.18.0：效率与质检闭环 ───────────────────────────────
+  // 这一版全部来自 ancient-lamps-deck 的真实长任务（总跨度 10.63 小时，
+  // 有效初版产出只有 126 分钟，其余都烧在质检内耗上）。四套各对一处：
+  //   · assertions 的 schema 接不住 null —— 在第 4 阶之前停下时整份结果被丢掉
+  //   · 质检写临时脚本被判越界 —— 连停四次，每轮成果作废
+  //   · 修得越多挂账越多 —— 19 条老问题一条没销，新开 14 条说已修
+  //   · 喂图必失败 —— 0.4 秒 error，盲目重试三次，整阶崩溃
+  ['0.18.0 assertions 允许 null', 'assertions-schema.test.mjs'],
+  ['0.18.0 质检受控探测区', 'qa-tmp.test.mjs'],
+  ['0.18.0 视觉质检与审美锚点', 'vision-qa.test.mjs'],
+  ['1.0.0 运行修复与效率止损', 'v100-efficiency-and-guards.test.mjs'],
+  // 测试自己不能留垃圾。这套盯的是「跑完 %TEMP% 里还剩不剩 pf-*」——
+  // 2026-12-14 查到堆了 2651 个（约 5.7 MB，最早到 12-11），而它没有任何症状：
+  // 测试全绿、退出码 0，只是临时目录一直涨。
+  ['临时目录不留垃圾', 'tmp-cleanup.test.mjs'],
   ['配置默认值与 cordis.patch.yml 一致', 'config-defaults.test.mjs'],
   // 放在最后：它读 README / CONTRIBUTING / KNOWN_ISSUES 里的套数，
   // 必须拿上面这一整份清单算出来的数字去比，所以自己也得在清单里
@@ -157,8 +178,20 @@ const SUITES = [
   ['CHANGELOG 四段式', 'changelog-format.test.mjs'],
 ]
 
+/**
+ * 跑一套，顺手把它在系统临时目录里留下的东西清掉。
+ *
+ * 清理放这一层而不是逐个 `finally`：53 个测试文件、163 处 `mkdtemp`、
+ * `rm(` 只有 140 处，差额是实测漏出来的（2026-12-14 查过一次，`%TEMP%`
+ * 下堆了 2651 个 `pf-*` 目录，最早到 12-11）。逐个补靠人盯，加新测试照样漏；
+ * 兜底加一次就永久生效。
+ *
+ * 按快照做差集，只删这一套新冒出来的那批——不碰并发跑的另一套、
+ * 也不碰用户自己放在 `%TEMP%` 里的同名目录。
+ */
 function run(file) {
   return new Promise(resolve => {
+    const before = tmpDirNames()
     const child = spawn(process.execPath, [join(here, file)], {
       cwd: here,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -170,7 +203,10 @@ function run(file) {
     child.stderr.on('data', chunk => {
       text += chunk
     })
-    child.on('close', code => resolve({ code, text }))
+    child.on('close', code => {
+      // 给子进程的文件句柄一点时间释放，Windows 上紧接着删容易 EBUSY
+      setTimeout(() => resolve({ code, text, swept: sweepTmpDirs(before) }), 60)
+    })
   })
 }
 

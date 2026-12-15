@@ -31,6 +31,14 @@
         # 长任务（渲染、跑测试、模型长时间思考）会被按墙钟算的时间冤枉杀掉，
         # 所以默认不设。真要给极端死循环留一道硬止损，才自己填个数字。
         stageTimeoutMs: 0
+        # 单阶硬墙钟上限（毫秒），0 = 不限；与 stageTimeoutMs 不同，工具运行期间也会计时。
+        stageHardTimeoutMs: 0
+        # 返工策略：balanced（默认：复核冻结 + 视觉微瑕降级 P2 不打回）/ strict（P0+P1 严格打回）
+        reworkPolicy: balanced
+        # 单任务总时长预算（分钟），0 = 不限；到点且硬判据通过、无未闭环 P0 时体面收口交付。
+        maxTotalMinutes: 60
+        # 返工耗时占初版实施耗时的上限比例，0 = 不限；默认 0.5，防止返工空转反超初版产出。
+        maxReworkTimeRatio: 0.5
         staleLockMs: 1800000
         snapshotEnabled: true
         snapshotExcludes: ""

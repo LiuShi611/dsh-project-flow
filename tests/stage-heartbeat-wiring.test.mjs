@@ -26,6 +26,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
  *
  * @param script 事件剧本：每条是 [type, data]，按顺序在会话结束前发出去
  * @param opts.foreignEvents 事件带着别人的 subject 发进来（验归属过滤）
+ * @param opts.frames 模型输出帧：按顺序作为 agent/assistant-stream 的 payload 发出去
  */
 function fakeCtx(script, opts = {}) {
   const seen = { registered: 0, unsubscribed: 0 }
@@ -33,6 +34,7 @@ function fakeCtx(script, opts = {}) {
     subagents: {
       async startActivation() {
         const handlers = []
+        const frameHandlers = []
         // 这个 activation 自己的 session
         const session = { id: 'mine' }
         // 事件回调里当 subject 传的东西：默认就是它自己，也就是正常情况
@@ -41,6 +43,7 @@ function fakeCtx(script, opts = {}) {
           on(name, fn) {
             assert.ok(name === 'session/event' || name === 'agent/assistant-stream', `未知监听事件：${name}`)
             if (name === 'session/event') handlers.push(fn)
+            else frameHandlers.push(fn)
             seen.registered += 1
             return () => {
               seen.unsubscribed += 1
@@ -52,6 +55,9 @@ function fakeCtx(script, opts = {}) {
           await sleep(30)
           for (const [type, data] of script) {
             for (const fn of handlers) fn(subject, data === undefined ? { type } : { type, data })
+          }
+          for (const payload of opts.frames ?? []) {
+            for (const fn of frameHandlers) fn(payload)
           }
           await sleep(10)
           return { stopReason: 'completed', output: '干完了' }
@@ -65,7 +71,7 @@ function fakeCtx(script, opts = {}) {
       },
     },
   }
-  return { ctx, seen }
+  return { ctx, frameHandlersSeen: seen }
 }
 
 function options(ctx, extra = {}) {
@@ -172,4 +178,49 @@ test('外部后端的 activation 没有 session 可接，不能因此报错', as
   )
   assert.equal(result.ok, true, '没有 session 的 activation 要照常跑完，不能因为没有事件通道就失败')
   assert.deepEqual(result.heartbeat, { events: 0, tools: 0, frames: 0 })
+})
+
+// ── 帧信号：payload 里没有 agent 字段，这条曾经被自己的过滤全吃掉 ──
+//
+// 实测现场（ancient-lamps-deck，十小时）：每一阶都报「0 帧模型输出」。
+// 根因是宿主发这个事件时 payload 只有 `{ frame }`——见 dsh-agent-loop 的
+// `this.dispatch.emit("agent/assistant-stream", { frame })`，agent 是被注入到
+// 监听器的第三个参数上的，不在 payload 里。
+// 旧写法 `if (payload?.agent !== child) return` 因此永远为真。
+
+test('★ 宿主的真形状（payload 只有 frame、没有 agent）也能被接住', async () => {
+  const { ctx } = fakeCtx([], { frames: [{ frame: { delta: '你' } }, { frame: { delta: '好' } }] })
+  const beats = []
+  const result = await runStage(
+    ctx,
+    options(ctx, {
+      onHeartbeat: frame => beats.push(frame),
+    }),
+  )
+  assert.equal(result.ok, true)
+  assert.equal(result.heartbeat.frames, 2, '两帧必须都算上：这一条挂了，长任务里就等于完全没接心跳')
+  assert.equal(beats.length, 2, '每帧都要顶一次心跳')
+  assert.deepEqual(beats[0], { delta: '你' })
+})
+
+test('payload 自带 agent 且指向别人时仍然要过滤（兼容别的宿主）', async () => {
+  // 现在的判法是「带了才判，没带就认」。带了别人就该丢——不能因为放宽
+  // 真机上那个形状，把归属判断整个废掉。
+  const { ctx } = fakeCtx([], { frames: [{ agent: { id: 'somebody-else' }, frame: { delta: 'x' } }] })
+  const result = await runStage(ctx, options(ctx, { onHeartbeat: () => {} }))
+  assert.equal(result.heartbeat.frames, 0, '别人的帧不该算进来')
+})
+
+test('帧与工具事件分开计数：混在一起就看不出是哪条通道坏了', async () => {
+  const { ctx } = fakeCtx(
+    [
+      ['tool/call', { name: 'bash' }],
+      ['tool/result', { name: 'bash' }],
+    ],
+    {
+      frames: [{ frame: {} }],
+    },
+  )
+  const result = await runStage(ctx, options(ctx, { onToolStart: () => {}, onToolEnd: () => {} }))
+  assert.deepEqual(result.heartbeat, { events: 3, tools: 1, frames: 1 })
 })

@@ -195,7 +195,18 @@ export function create(ctx, rt) {
           note: { type: 'string' },
           evidence: { type: 'string' },
           evidenceDigest: { type: 'string' },
-          assertions: { type: 'object', additionalProperties: true },
+          // assertions 必须是「对象或 null」两态，不能只写 object。
+          //
+          // pipeline 的 assertionSummary 初值是 null（见 runner/pipeline.mjs 的
+          // createRunState），只在第 4 阶跑完之后才有对象。那个 null 是有语义的：
+          // 「还没验」和「验了零条」在报告里必须长得不一样，所以不能事先填成 {}。
+          //
+          // 但宿主按 output.schema 逐字段校验返回值，`type: 'object'` 接不住 null，
+          // 于是**只要在第 4 阶之前停下**（用户点停止、质检之前就 block、越界停机），
+          // 整次调用就被判「value.assertions must be an object」把结果丢掉——
+          // 事情其实做对了、state.json 也写对了，只有交回给模型的那份结果没了。
+          // 宿主这套校验器只认单 type 字符串，不接受 type 数组，所以用 oneOf 写两态。
+          assertions: { oneOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }] },
           // 验收三态和改动计数也是流水自己产出的，不声明就会被宿主判成
           // 「返回了未声明的字段」，一次调用白跑：事情做完了，结果被丢掉。
           verification: { type: 'string' },

@@ -1134,6 +1134,28 @@ export function issueLines(issue) {
   return lines
 }
 
+/** 真硬伤词表：一旦命中，绝不当成样式微瑕降级，必须按原严重级拦截。 */
+const HARD_VISUAL_DEFECT_RE =
+  /(遮挡|盖住|压掉|压住|重叠|相交|截断|溢出|看不见|不可读|无法打开|损坏|缺页|缺失|空白页|事实错误|史实|不符|冒充|伪造|崩溃|报错|失败|exit\s*[1-9]|timeout|corrupt|overlap|truncat|overflow|missing|broken|crash|error)/iu
+
+/** 纯排版/口味微瑕特征：行高差 0.1、字重档数、留白/纸色百分比、装饰色偏好、安全边距差几像素等。 */
+const COSMETIC_STYLE_ISSUE_RE =
+  /(行高|line-height|字重|font-weight|纯纸色|纯背景|空白占比|空洞上限|留白占比|赤陶|装饰色|装饰横线|安全区|安全边距|同构|破格|点缀|字距|letter-spacing|居中堆叠|圆角|药丸|基调|配色偏好)/iu
+
+/**
+ * 判断一条 P1 问题是否属于「纯样式/排版微瑕」而非功能或可读性硬伤。
+ *
+ * 只有命中样式微瑕特征、且不命中任何真硬伤（遮挡/截断/重叠/溢出/缺失/事实错误）时返回 true。
+ * 用于 balanced 模式下防止质检因行高差 0.1 或封底留白占比高而触发数小时返工。
+ */
+export function isCosmeticStyleIssue(item) {
+  if (normalizeIssueText(item?.severity).toUpperCase() !== 'P1') return false
+  const text = `${normalizeIssueText(item?.claim)} ${normalizeIssueText(item?.evidence)} ${normalizeIssueText(item?.pass)}`
+  if (text.trim() === '') return false
+  if (HARD_VISUAL_DEFECT_RE.test(text)) return false
+  return COSMETIC_STYLE_ISSUE_RE.test(text)
+}
+
 export function mergeIssueRounds(previous, incoming, diffText, options = {}) {
   const prev = Array.isArray(previous) ? previous : []
   const next = Array.isArray(incoming) ? incoming : []
@@ -1141,6 +1163,10 @@ export function mergeIssueRounds(previous, incoming, diffText, options = {}) {
   // AB-150 轮2 就是「测试 100/100 全过，质检还挂一条三轮」，这里把它关掉。
   const gatePassed = options?.gatePassed === true
   const passedCommands = Array.isArray(options?.passedCommands) ? options.passedCommands : []
+  // 复核范围冻结：返工复核轮新冒出来的非 P0 问题自动降级为 P2（deferred），不再触发新一轮返工。
+  const freezeNewNonP0 = options?.freezeNewNonP0 === true
+  // 视觉微瑕降级：balanced 模式下的纯排版/口味 P1 自动降级为 P2（deferred），不阻塞交付。
+  const demoteCosmeticP1 = options?.demoteCosmeticP1 === true
   let maxIndex = 0
   for (const item of prev) {
     const match = /^Q-(\d+)$/u.exec(String(item?.id ?? ''))
@@ -1178,6 +1204,12 @@ export function mergeIssueRounds(previous, incoming, diffText, options = {}) {
   // 被「判据跑过 + 路径命中」推断销账的，要单独留一份：报告里得能复核，
   // 不能让一条 P2 悄悄变成绿灯。
   const autoClosed = []
+  // 模型说「修好了」却认不出是上一轮哪一条的那些。不自动销账（那是放水），
+  // 但必须留痕：它是「修得越多、挂账越多」那个死锁的直接证据。
+  const orphanClosed = []
+  // 复核冻结与视觉微瑕降级的条目：仍完整留在报告与风险建议里，但不触发返工。
+  const frozenToP2 = []
+  const demotedCosmetic = []
   // 靠 alias / 锚点认回老号的有多少条：报告里要能看出「去重到底靠猜还是靠证」。
   const mergedBy = { key: 0, anchor: 0, alias: 0 }
 
@@ -1285,6 +1317,20 @@ export function mergeIssueRounds(previous, incoming, diffText, options = {}) {
     }
     // 新问题：发新号。同一轮里重复描述的，认第一个。
     if ([...issues, ...prev].some(candidate => issueKeyOf(candidate) === key)) continue
+    /**
+     * 孤儿销账：模型说「这条修好了」，却认不出它对应上一轮的哪一条。
+     *
+     * 实测现场：上一轮 Q-002～Q-020 共 19 条开着，这一轮新开 Q-026～Q-039 全标
+     * resolved，老号一条没提。按规矩老号原样留着 ⇒ 台账 19 条 P1 还开 ⇒ FAIL ⇒
+     * 返工。于是「修得越多、挂账越多」，直到 maxRework 烧完。
+     *
+     * 不能因为它不守规矩就自动往老号上销——那是放水，会掩盖真没修的情况。
+     * 但也不能一声不响地发个新号：那样日志里看起来一切正常，谁都不知道
+     * 模型没按协议回话。所以：照旧发新号（事实就是它认不出归属），
+     * 同时把它记进 orphanClosed，让上层写一条能对照的告警。
+     */
+    const claimsClosed = item?.resolved === true || normalizeIssueText(item?.status).toLowerCase() === 'closed'
+    const orphan = claimsClosed && prev.length > 0 ? { item, candidates: orphanCandidatesOf(item, prev) } : undefined
     maxIndex += 1
     const id = `Q-${String(maxIndex).padStart(3, '0')}`
     const status = missing ? 'invalid' : item.resolved === true ? 'closed' : 'open'
@@ -1294,14 +1340,42 @@ export function mergeIssueRounds(previous, incoming, diffText, options = {}) {
       canAutoCloseByGate(item) === true &&
       coveredByCommands(item.location, passedCommands, item) === true
     const finalStatus = resolvedByGate ? 'closed' : status
+    const isFrozen =
+      finalStatus === 'open' && freezeNewNonP0 === true && normalizeIssueText(item?.severity).toUpperCase() !== 'P0'
+    const isCosmetic = !isFrozen && finalStatus === 'open' && demoteCosmeticP1 === true && isCosmeticStyleIssue(item)
+    const downgraded = isFrozen || isCosmetic
+    const downgradeNote = isFrozen
+      ? '复核冻结：返工复核轮新发现的非 P0 问题自动降级为 P2 建议，不再触发新一轮返工。'
+      : isCosmetic
+        ? '样式微瑕降级（balanced）：属于排版/口味细节而非可读性硬伤，记入建议不打回返工。'
+        : ''
     const created = {
       ...item,
       id,
-      status: finalStatus,
+      ...(downgraded ? { severity: 'P2', status: 'deferred', blocksRework: false } : { status: finalStatus }),
       ...(missing ? { note: '缺少 detect 或 pass，验不了' } : {}),
       ...(resolvedByGate ? { note: autoCloseNote(item) } : {}),
+      ...(downgraded ? { note: downgradeNote } : {}),
+      ...(orphan === undefined
+        ? {}
+        : {
+            note: [
+              missing ? '缺少 detect 或 pass，验不了' : '',
+              `这条自称已修复，但没有对上上一轮任何编号或锚点，于是另发了 ${id}` +
+                `（上一轮还有 ${prev.filter(prevItem => prevItem.status !== 'closed').length} 条没关）` +
+                (orphan.candidates.length === 0
+                  ? '。没找到近似的旧条目，请自己核一下它到底修的是哪一条'
+                  : `。按位置与措辞看，它可能对应：${orphan.candidates.map(candidate => candidate.id).join('、')}`) +
+                '。复验旧问题要沿用原 id 或写 alias_of（见质检提示词的「复验旧问题时，不许另开新编号」）。',
+            ]
+              .filter(part => part !== '')
+              .join(' '),
+          }),
     }
     issues.push(created)
+    if (isFrozen) frozenToP2.push(created)
+    if (isCosmetic) demotedCosmetic.push(created)
+    if (orphan !== undefined) orphanClosed.push({ ...orphan, createdId: id })
     if (resolvedByGate) autoClosed.push(created)
     if (finalStatus === 'invalid') invalid.push(created)
   }
@@ -1375,11 +1449,14 @@ export function mergeIssueRounds(previous, incoming, diffText, options = {}) {
     issues: finalList,
     open,
     openCount: open.length,
+    openP0: open.filter(item => item.severity === 'P0').length,
     openP0P1: open.filter(item => item.severity === 'P0' || item.severity === 'P1').length,
     reopened,
     invalid,
     autoClosed,
     deferred,
+    frozenToP2,
+    demotedCosmetic,
     stuck,
     conflicts,
     needsHuman,
@@ -1387,7 +1464,55 @@ export function mergeIssueRounds(previous, incoming, diffText, options = {}) {
     // 只说「要人看」等于让人自己去配。
     exclusivePairs: pairs.map(pair => pair.map(item => item.id ?? '?')),
     mergedBy,
+    // 孤儿销账：模型自称修好了、却没对上任何旧编号的条目。
+    // 上层要拿它写一条告警——否则「号码一直往后长」这件事在日志里看不见。
+    orphanClosed: orphanClosed.map(entry => ({
+      createdId: entry.createdId,
+      claim: entry.item?.claim ?? '',
+      location: entry.item?.location ?? '',
+      candidates: entry.candidates.map(candidate => candidate.id),
+    })),
   }
+}
+
+/**
+ * 给一条「认不出归属」的已修复声明找几个候选，**只做提示，不自动销账**。
+ *
+ * 判据刻意保守：同 location 算强证据；同严重级 + 措辞有共同的长词算弱证据。
+ * 都不命中就返回空数组——宁可让人自己看，也不要猜错把真没修的问题销掉。
+ *
+ * @param {Record<string, any>} item 本轮那条自称已修复的
+ * @param {Array<Record<string, any>>} prev 上一轮全部条目
+ * @returns {Array<Record<string, any>>} 最多三条
+ */
+function orphanCandidatesOf(item, prev) {
+  const wanted = prev.filter(candidate => candidate?.status !== 'closed' && typeof candidate?.id === 'string')
+  if (wanted.length === 0) return []
+  const location = normalizeIssueText(item?.location).toLowerCase().replace(/^\.\//u, '')
+  const samePlace =
+    location === ''
+      ? []
+      : wanted.filter(candidate => {
+          const other = normalizeIssueText(candidate?.location).toLowerCase().replace(/^\.\//u, '')
+          return other !== '' && (other === location || other.startsWith(location) || location.startsWith(other))
+        })
+  if (samePlace.length > 0) return samePlace.slice(0, 3)
+  // 措辞上的弱证据：claim 里共有一段 6 字以上的连续中文/西文片段。
+  const claim = normalizeIssueText(item?.claim)
+  const level = normalizeIssueText(item?.severity).toUpperCase()
+  const words = new Set(
+    claim
+      .split(/[\s，。、；：（）()「」『』,.;:!?]+/u)
+      .filter(part => part.length >= 6)
+      .map(part => part.toLowerCase()),
+  )
+  if (words.size === 0) return []
+  const near = wanted.filter(candidate => {
+    if (level !== '' && normalizeIssueText(candidate?.severity).toUpperCase() !== level) return false
+    const other = normalizeIssueText(candidate?.claim).toLowerCase()
+    return [...words].some(word => other.includes(word))
+  })
+  return near.slice(0, 3)
 }
 
 /**

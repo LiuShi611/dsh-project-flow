@@ -21,6 +21,14 @@ export const CONFIG_DEFAULTS = Object.freeze({
   // 心跳才是判活的唯一依据；这一项只在「子会话连 abort 都不响应」这种
   // 心跳完全失效的场景下才有意义，默认关掉。
   stageTimeoutMs: 0,
+  // 单阶硬墙钟止损（毫秒）。0 = 不限（默认）；与 stageTimeoutMs 不同，无论工具是否在跑都会扣减，防死循环磨洋工。
+  stageHardTimeoutMs: 0,
+  // 返工策略：balanced（默认，复核冻结 + 视觉微瑕降级 P2 不打回）/ strict（P0+P1 严格逐轮拦截）
+  reworkPolicy: 'balanced',
+  // 整轮流水的总时长预算（分钟）。0 = 不限；默认 60 分钟，到点且硬判据过、无 P0 时体面收口交付。
+  maxTotalMinutes: 60,
+  // 返工累计耗时相对初版实施耗时的上限比例。0 = 不限；默认 0.5（返工不超过初版 50%），防止质检内耗倒挂。
+  maxReworkTimeRatio: 0.5,
   staleLockMs: 1800000,
   snapshotEnabled: true,
   snapshotExcludes: '',

@@ -171,7 +171,12 @@ for (const want of REQUIRED) {
 }
 
 // 3. 体积与数量兜底——数字突然翻倍通常意味着混进了不该进的东西
-if (names.length > 260) problems.push(`条目数异常：${names.length} 个（正常在 200 上下）`)
+//
+// 2026-12-15：上限从 260 提到 300。测试套数从 92 涨到 96（新增了成本累计、
+// 成本续跑、qa-tmp、assertions-schema、vision-qa 五套），包里的条目数跟着
+// 到了 264——没混进 node_modules 或运行产物，是正常增长。这个数字只管
+// 「有没有突然翻倍」，不是配额，跟实际套数对齐即可。
+if (names.length > 300) problems.push(`条目数异常：${names.length} 个（正常在 260 上下）`)
 const totalBytes = list.reduce((s, e) => s + e.size, 0)
 if (totalBytes > 4 * 1024 * 1024) problems.push(`解压后 ${Math.round(totalBytes / 1024)} KB，偏大（正常 1.5 MB 上下）`)
 

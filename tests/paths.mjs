@@ -7,7 +7,7 @@
  * 所以默认值不是硬编码的安装路径，而是「上一级目录」——即包根。
  * 想验别的副本仍然可以用 PF_LIVE_DIR 点名。
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, dirname } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
@@ -111,6 +111,64 @@ export function orderHolds(files, before, after) {
  * 跑一次测试就在包目录里留下 _trial/。改成系统临时目录。
  */
 export const TRIAL = join(tmpdir(), 'pf-trial')
+
+/**
+ * 测试自己在系统临时目录里建的目录，跑完要清干净。
+ *
+ * 为什么要有这一层：53 个测试文件里用了 163 处 `mkdtemp`，而 `rm(` 只有 140 处。
+ * 差额不是抽象的「可能漏」——2026-12-14 查过一次，`%TEMP%` 下堆了 2651 个
+ * `pf-*` 目录（约 5.7 MB），最早的可追溯到 12-11。跑一次全量就多几十个，
+ * 谁也不会天天去翻临时目录，于是它只会一直涨。
+ *
+ * 为什么放在这里而不是逐个补 `finally`：补 `finally` 靠人盯着，今天补完
+ * 明天加一套新测试照样漏；而且有些断言是「中途 return」的写法（`checkAsync`
+ * 里直接 return 结果），`finally` 根本挂不上去。兜底层加一次就永久生效。
+ *
+ * 认这些目录的办法是前缀：本项目所有测试建的临时目录都以 `pf-` 开头
+ * （`pf-aesflow-home-xxx`、`pf-domains-xxx` …），并且带一个随机后缀。
+ * 只删**这一套新冒出来的**那批，不删别人（并发跑的另一套、上一套没来得及清的）
+ * ——按快照做差集，不做「一把扫掉 `%TEMP%` 下所有 `pf-*`」这种会误伤的清理。
+ *
+ * 有个例外要尊重：少数测试是**故意留脏现场**验自愈的（工作区里的残留锁、
+ * 半截 state.json）。那种残留不在系统临时目录里，而在它自己的 mkdtemp 目录
+ * 里，属于这一层该清的东西——验完自愈结论已经拿到了，留着没有意义。
+ */
+export function tmpDirNames() {
+  try {
+    return new Set(readdirSync(tmpdir()))
+  } catch {
+    return new Set()
+  }
+}
+
+/**
+ * 删掉 `before` 之后新冒出来的临时目录，返回删了几个。
+ *
+ * 失败一律吞掉：清理是收尾动作，不能因为它把一套本来通过的测试弄红。
+ * （Windows 上偶发 EBUSY——测试进程刚退出、文件句柄还没释放。）
+ */
+export function sweepTmpDirs(before) {
+  const seen = before ?? new Set()
+  let removed = 0
+  let names
+  try {
+    names = readdirSync(tmpdir())
+  } catch {
+    return 0
+  }
+  for (const name of names) {
+    if (seen.has(name)) continue
+    if (!name.startsWith('pf-')) continue
+    const full = join(tmpdir(), name)
+    try {
+      rmSync(full, { recursive: true, force: true })
+      removed += 1
+    } catch {
+      // 见上：清不掉不是测试失败
+    }
+  }
+  return removed
+}
 
 /** 被验的 index.js 绝对路径。 */
 export function targetIndex() {

@@ -58,6 +58,10 @@ export interface PluginSettings {
   maxStageRetries: number
   stageRetryDelayMs: number
   stageTimeoutMs: number
+  stageHardTimeoutMs: number
+  reworkPolicy: 'balanced' | 'strict' | string
+  maxTotalMinutes: number
+  maxReworkTimeRatio: number
   staleLockMs: number
   snapshotEnabled: boolean
   snapshotExcludes: string

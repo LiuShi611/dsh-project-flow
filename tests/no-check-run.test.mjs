@@ -14,6 +14,11 @@
  * 所以这里同时盯着「该放的放了」和「不该放的没放」。
  */
 import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises'
+import { sweepTmpDirs, tmpDirNames } from './paths.mjs'
+
+// 这一套建了 pf-nocheck-home-*：DSH_HOME 必须在 import 之前就位，
+// 所以清理只能放在收尾，不能靠 finally。以前一个没删。
+const tmpBefore = tmpDirNames()
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -229,4 +234,6 @@ for (const item of results) {
 
 const failed = results.filter(r => r.ok !== true).length
 console.log(`\n${results.length - failed}/${results.length} 通过`)
+// 单跑这个文件时 run-all 的兜底不在，自己把这一套建的临时目录清掉。
+sweepTmpDirs(tmpBefore)
 process.exit(failed === 0 ? 0 : 1)

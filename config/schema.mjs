@@ -38,6 +38,14 @@ export const Config = z.object({
   stageRetryDelayMs: z.natural().default(D.stageRetryDelayMs),
   /** 按墙钟的硬止损（毫秒）。默认 0 = 不限；心跳才是判活的唯一依据，只在子会话连 abort 都不响应时才需开启。 */
   stageTimeoutMs: z.natural().default(D.stageTimeoutMs),
+  /** 单阶硬墙钟止损（毫秒）。默认 0 = 不限；无论工具是否在跑都计时，用于拦截持续跑脚本磨洋工。 */
+  stageHardTimeoutMs: z.natural().default(D.stageHardTimeoutMs),
+  /** 返工策略：balanced（默认，复核冻结 + 视觉微瑕降级 P2 不打回）/ strict（P0+P1 严格打回）。 */
+  reworkPolicy: z.string().default(D.reworkPolicy),
+  /** 单任务总时长预算（分钟），0 = 不限。到点且硬判据过、无未闭环 P0 时自动体面收口交付。 */
+  maxTotalMinutes: z.number().min(0).default(D.maxTotalMinutes),
+  /** 返工总耗时占初版实施耗时的比例上限（0 = 不限）。默认 0.5，防止质检返工耗时反超初版产出。 */
+  maxReworkTimeRatio: z.number().min(0).default(D.maxReworkTimeRatio),
   staleLockMs: z.natural().default(D.staleLockMs),
   // Snapshot / rollback knobs. Snapshots need git; without it the pipeline still
   // runs and simply reports that rollback is unavailable.

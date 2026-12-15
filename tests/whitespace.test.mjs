@@ -350,10 +350,13 @@ test('toHex 输出大写六位', () => {
 })
 
 test('留白约束进了任务书、实施规矩与质检项', () => {
-  assert.ok(WHITESPACE_RULES.length >= 3, '至少三条：聚在哪个象限、不许写死过高容器、安全内边距')
+  assert.ok(WHITESPACE_RULES.length >= 3, '至少三条：挤爆/头重脚轻两条安全网 + 容器高度 + 安全边距')
 
   const plan = planNote(['ppt'])
-  assert.match(plan, /留白聚在哪/u, '任务书必须写明留白聚在哪个象限')
+  // 「写明留白聚在哪个象限」这一条已经删了：留白偏向哪一侧是审美判断，不是
+  // 可以判死的规则（实测它逼着实施把内容硬挤到某个角，反而更难看）。
+  // 现在任务书要写的是「留白职责」——留白为哪个视觉中心让位。
+  assert.match(plan, /留白职责/u, '任务书要说明留白托住哪个视觉中心')
   assert.match(plan, /容器高度/u, '任务书必须写明容器高度怎么来的')
   assert.match(plan, /安全边距/u)
 
@@ -366,7 +369,7 @@ test('留白约束进了任务书、实施规矩与质检项', () => {
   assert.match(check, /4%/u, '安全边距的数字要写进质检项')
 
   // 写文章没有渲染图，不该被塞留白约束
-  assert.equal(planNote(['writing']).includes('留白聚在哪'), false)
+  assert.equal(planNote(['writing']).includes('留白职责'), false)
   assert.equal(checkRules(['writing']).includes('头重脚轻'), false)
 })
 

@@ -83,27 +83,47 @@ export function normalizeCarrier(raw) {
   return hit ?? text
 }
 
-/** 视觉张力锚点的四个键。顺序即渲染顺序。 */
-export const CUE_KEYS = ['contrast', 'whitespace', 'paletteMood', 'breakRule']
+/**
+ * 视觉锚点的键。顺序即渲染顺序。
+ *
+ * 换过一版（0.17.3）：原来的四个是 contrast / whitespace / paletteMood /
+ * breakRule，其中 `breakRule`（「这个作品最反套路的那一笔」）把采集的注意力
+ * 引到「找破格」上，而破格根本不该是判据——上一版质检就因此照着它开 FAIL，
+ * 一句「找不出一处刻意的破格」能让 21 页的课件返工十小时。
+ *
+ * 现在问的是三件能照着做、也能对着渲染图核的事：视觉中心是哪种、色彩是什么
+ * 情绪、靠什么压住画面。`whitespace` 保留（留白职责仍然要写），
+ * `breakRule` 留成可选兼容键——老库里攒的那些条目还得能读出来，不能因为
+ * 改了一版就让用户的历史记录变成垃圾。
+ */
+export const CUE_KEYS = ['focus', 'paletteMood', 'weight', 'whitespace']
+
+/** 老库里的键。只读不写：新采集不再产 `breakRule` / `contrast`，但读到要能显示。 */
+export const LEGACY_CUE_KEYS = ['contrast', 'breakRule']
 
 /** 渲染时用的中文名。 */
 export const CUE_LABELS = {
+  focus: '视觉中心',
+  paletteMood: '色彩情绪',
+  weight: '压重方式',
+  whitespace: '留白职责',
+  // 老条目
   contrast: '对比',
-  whitespace: '留白',
-  paletteMood: '配色情绪',
   breakRule: '破格',
 }
 
 /**
- * 收一下视觉张力锚点。
+ * 收一下视觉锚点。
  *
- * 只认那四个键、只认非空字符串，多出来的交互字段一概不进库——
+ * 只认那几个键、只认非空字符串，多出来的交互字段一概不进库——
  * 这东西会被渲染进提示词，放任意字段进去等于让采集结果直接改写提示词。
+ *
+ * 老键也收：读到旧条目时不该把它们当脏数据扔掉，那是用户攒下来的。
  */
 export function normalizeCues(raw) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const out = {}
-  for (const key of CUE_KEYS) {
+  for (const key of [...CUE_KEYS, ...LEGACY_CUE_KEYS]) {
     const value = raw[key]
     if (typeof value !== 'string') continue
     const text = value.trim()
@@ -655,7 +675,8 @@ export function describePatterns(patterns) {
     else if ((pattern.used ?? 0) > 0) marks.push(`用过 ${pattern.used ?? 0} 次`)
     lines.push(`- **${pattern.name}**：${pattern.structure}`)
     if (typeof pattern.why === 'string' && pattern.why !== '') lines.push(`  - 适合：${pattern.why}`)
-    for (const key of CUE_KEYS) {
+    // 新键在前、老键在后：老条目里的「破格」照旧显示，但它不再是这次要照做的判据。
+    for (const key of [...CUE_KEYS, ...LEGACY_CUE_KEYS]) {
       const cue = pattern.visualCues?.[key]
       if (typeof cue !== 'string' || cue.trim() === '') continue
       lines.push(`  - ${CUE_LABELS[key] ?? key}：${cue}`)
@@ -665,7 +686,7 @@ export function describePatterns(patterns) {
   lines.push(
     '',
     '选一到两条作为这次的主骨架。骨架定了再谈细节，别一开始就抠颜色。',
-    '带「留白」「对比」「破格」的条目，那几个数字要照做——它们是这次不落入平均分布的依据。',
+    '带「视觉中心」「压重方式」「色彩情绪」的条目，那几个说的是这个版式为什么站得住——照它的做法来，但色彩该是这个项目的色彩，不要照搬。',
   )
   return lines.join('\n')
 }

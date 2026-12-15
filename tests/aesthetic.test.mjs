@@ -11,10 +11,14 @@ import { sibling } from './paths.mjs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
-import { LIVE_DIR, sourceText, sourceFiles, orderHolds } from './paths.mjs'
+import { LIVE_DIR, sourceText, sourceFiles, orderHolds, sweepTmpDirs, tmpDirNames } from './paths.mjs'
+// 这一套自己建了 5 个临时目录（空库、存库、库迁移、预览图、张数上限）。
+// 以前一个都没删，跑一次就在 %TEMP% 下留 5 个。收尾统一清掉，单跑这个文件也干净。
+const tmpBefore = tmpDirNames()
 const {
   CARRIERS,
   UNIVERSAL_RULES,
+  WHITESPACE_RULES,
   AESTHETIC_MODES,
   PREVIEW_DIR,
   CEILING_QUESTIONS,
@@ -142,17 +146,26 @@ check('没有预览图是 FAIL 的理由，不是放行的理由', () => {
 
 // ── 抬高上限的部分 ──────────────────────────────────────
 
-check('规划阶逼出定调三句：参照物、第一眼、破格点', () => {
+check('规划阶逼出导演定调三问：色彩配比、视觉中心、留白职责', () => {
   const text = ceilingPlanNote(['ppt'])
-  const needs = ['参照物是什么', '第一眼要看到什么', '哪一处是刻意的破格']
+  // 不再要求「参照物 / 第一眼 / 破格点」这套口味答案，改成三个自己回答的判断。
+  const needs = ['色相', '明度', '纯度', '百分比', '视觉中心', '压重', '留白职责']
   return { ok: needs.every(item => text.includes(item)), detail: needs.filter(item => !text.includes(item)).join(', ') }
 })
 
-check('反清单：必须写出放弃的三个安全选项', () => {
+check('定调那三条明说「自己判断、不选选项」', () => {
+  const text = ceilingPlanNote(['ppt'])
+  return {
+    ok: text.includes('自主判断') && text.includes('没有标准答案') && text.includes('不用从选项里挑'),
+    detail: text.slice(0, 160),
+  }
+})
+
+check('反清单降级为可选自查，不再拿「凑不出三条」判死', () => {
   const text = ceilingPlanNote(['doc'])
   return {
-    ok: text.includes('放弃') && text.includes('三个安全选项') && text.includes('凑不出三条'),
-    detail: text.slice(0, 160),
+    ok: !text.includes('凑不出三条') && !text.includes('必须写出你'),
+    detail: text.includes('凑不出三条') ? '还留着「凑不出三条」那句' : 'ok',
   }
 })
 
@@ -703,18 +716,21 @@ check('内置 40 条一个锚点都不带——只写骨不写皮这条约束没
   return { ok: withCue.length === 0, detail: withCue.map(seed => seed.name).join(',') }
 })
 
-// ── 破格门禁：合规不是通过理由 ──────────────────────────
+// ── 口味放开：质检不再拿「未破格」判死 ──────────────────
 
-check('★ 质检被要求「均分堆叠又找不出破格点就判 FAIL」', () => {
+check('★ 质检不再要求破格（旧判死条款已删）', () => {
   const text = checkRules(['ppt'])
   return {
-    ok: text.includes('未破格') && text.includes('直接按「未破格」判 FAIL') && text.includes('均分网格'),
-    detail: text.includes('未破格') ? 'ok' : text.slice(0, 200),
+    ok: !text.includes('未破格') && !text.includes('判 FAIL，不要因为') && !text.includes('是下限，不是通过理由'),
+    detail: text.includes('未破格') ? '「未破格」还在' : 'ok',
   }
 })
 
-check('这条判死条件在四类视觉载体上都在场', () => {
-  const miss = ['ppt', 'page', 'card', 'doc'].filter(id => !checkRules([id]).includes('未破格'))
+check('「均分网格 / 四边等距堆叠」这类口味判死句在四类载体上都不出现', () => {
+  const miss = ['ppt', 'page', 'card', 'doc'].filter(id => {
+    const text = checkRules([id])
+    return text.includes('未破格') || text.includes('均分网格') || text.includes('四边等距')
+  })
   return { ok: miss.length === 0, detail: miss.join(',') }
 })
 
@@ -723,15 +739,60 @@ check('它不跑到写文章那一维里去——写文章没有版面可破', (
   return { ok: !text.includes('未破格') && !text.includes('均分网格'), detail: text.slice(0, 120) }
 })
 
-check('★ 规划阶要求先出两套构图再拍板', () => {
+check('★ 规划阶要求三条导演定调（色彩 / 视觉中心 / 留白）', () => {
   const text = ceilingPlanNote(['ppt'])
-  const needs = ['两套构图', '保守平衡型', '强对比不对称型', '拍板']
-  return { ok: needs.every(item => text.includes(item)), detail: needs.filter(item => !text.includes(item)).join(',') }
+  return {
+    ok: text.includes('色彩') && text.includes('视觉中心') && text.includes('留白'),
+    detail: ['色彩', '视觉中心', '留白'].filter(item => !text.includes(item)).join(',') || 'ok',
+  }
 })
 
-check('两套方案这一节不该出现在只有文字的活里', () => {
-  const text = ceilingPlanNote(['writing'])
-  return { ok: text !== '' && !text.includes('两套构图'), detail: text.slice(0, 120) }
+check('两套方案降级为可选做法，写在文字活里也不出现', () => {
+  const PPT = ceilingPlanNote(['ppt'])
+  const writing = ceilingPlanNote(['writing'])
+  return {
+    ok: PPT.includes('想不清楚时可以拿两套来比') && writing !== '' && !writing.includes('拿两套来比'),
+    detail: writing.includes('拿两套来比') ? '文字活里也塞了构图对比' : 'ok',
+  }
+})
+
+// ── 新体系：物理底线 + 导演定调 ──────────────────────────
+
+check('留白规矩与质检里不再有「象限 / 四边等距 / 四边均匀」', () => {
+  const joined = [WHITESPACE_RULES.join('\n'), checkRules(['ppt']), buildRules(['ppt']), planNote(['ppt'])].join('\n')
+  const bad = ['象限', '四边等距', '四边均匀'].filter(word => joined.includes(word))
+  return { ok: bad.length === 0, detail: bad.join(',') }
+})
+
+check('导演定调恰好三问，且分别问到色彩 / 视觉中心 / 留白', () => {
+  const text = CEILING_QUESTIONS.join('\n')
+  const colorHit =
+    /色相/u.test(CEILING_QUESTIONS[0]) || /明度/u.test(CEILING_QUESTIONS[0]) || /纯度/u.test(CEILING_QUESTIONS[0])
+  const ok =
+    CEILING_QUESTIONS.length === 3 &&
+    colorHit &&
+    CEILING_QUESTIONS[1].includes('视觉中心') &&
+    CEILING_QUESTIONS[2].includes('留白')
+  return { ok, detail: `共 ${CEILING_QUESTIONS.length} 问` }
+})
+
+check('质检第一步是缩到 30% 与眯眼看本质（不是先挑破格）', () => {
+  const text = checkRules(['ppt'])
+  const ok = text.includes('30%') && text.includes('眯眼') && text.indexOf('眯眼') < text.indexOf('物理底线')
+  return { ok, detail: `30%=${text.includes('30%')} 眯眼=${text.includes('眯眼')}` }
+})
+
+check('质检的留白段是安全网：阈值 25% / 92% 与 whitespace.mjs 对齐，无主观判词', () => {
+  const text = checkRules(['ppt'])
+  const span = text.slice(text.indexOf('留白安全网'))
+  // 两条红线在 WHITESPACE_RULES 与 checkRules 里必须同时出现同一组数字，
+  // 否则实施和质检各说各的（这条曾经就是抄了两份、改一处不同步）。
+  const rulesText = WHITESPACE_RULES.join('\n')
+  const both = needle => rulesText.includes(needle) && span.includes(needle)
+  return {
+    ok: both('25%') && both('92%') && span.includes('35%') && !span.includes('没设计'),
+    detail: `25%=${both('25%')} 92%=${both('92%')} 35%=${span.includes('35%')} 没设计=${span.includes('没设计')}`,
+  }
 })
 
 check('★ 采集提示词要求 carrier 从枚举里选，并给出枚举值', () => {
@@ -843,7 +904,27 @@ check('目录不存在时不炸，只说没有预览图', async () => {
 })
 
 check('质检那一路把图片接进了 promptParts', () => ({
-  ok: host.includes('promptParts: qaText ===') && host.includes('...preview.parts'),
+  // 0.17.3 把这一段的形状改了：原来是一段内联的三元表达式
+  // （`promptParts: qaText === '' ? undefined : [...]`），现在是 runQaStage()
+  // 里按「有没有图」拼内容块，为的是带图失败能降级成纯文本重跑一次。
+  // 所以断言不能锚那个三元表达式，要锚「图确实被拼进 promptParts」这件事。
+  ok:
+    host.includes('...parts') &&
+    /promptParts:\s*withImages|promptParts[^\n]*parts/u.test(host) &&
+    host.includes('preview.parts'),
+  detail: '质检必须有把图片拼成内容块的那一段',
+}))
+
+check('带图请求被拒时会降级成纯文本，而不是用同一批图重试三次', () => ({
+  // 实测：喂 3 张图，请求 0.4 秒内直接 error（模型不支持图片），插件重试 3 次
+  // 全撞同一堵墙，整阶失败，日志还只说「模型不存在或被禁用」。
+  ok:
+    /async function runQaStage/u.test(host) &&
+    /质检带图请求被拒/u.test(host) &&
+    /质检纯文本也失败/u.test(host) &&
+    // 降级时要明说审美未核，不能装作看过图
+    /审美结论须标注「未核」|审美.*未核/u.test(host),
+  detail: '降级路径与两种归因都要在代码里',
 }))
 
 check('runStage 接受内容块，不再只认纯文本', () => ({
@@ -1080,4 +1161,7 @@ for (const r of results) {
   if (!r.ok) failed += 1
 }
 console.log(`\n${results.length - failed}/${results.length} 通过`)
+// 清掉这一套自己建的临时目录：单跑这个文件时 run-all 的兜底不在，得自己收。
+// 这句话放在 process.exit 之前——exit 之后什么都不执行了。
+sweepTmpDirs(tmpBefore)
 process.exit(failed === 0 ? 0 : 1)

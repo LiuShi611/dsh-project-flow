@@ -445,9 +445,21 @@ export function createSlash(ctx, rt) {
                 : `${name}：约 $${Number(spent).toFixed(4)}（旧版记录，没有分模型明细）`
             }
             const rows = Array.isArray(cost.breakdown) ? cost.breakdown : []
+            const stages = Array.isArray(cost.byStage) ? cost.byStage : []
+            const STAGE_NAME = { plan: '规划', search: '审美采集', build: '实施', check: '质检' }
             return [
               `${name}：${money(cost.spentCny)}（约 $${Number(cost.spentUsd ?? 0).toFixed(4)}，汇率 ${cost.cnyRate ?? 7.2}）`,
               `累计 ${Number(cost.totalTokens ?? 0).toLocaleString()} token（输入 ${Number(cost.tokens?.input ?? 0).toLocaleString()} / 输出 ${Number(cost.tokens?.output ?? 0).toLocaleString()}）`,
+              ...(stages.length === 0
+                ? []
+                : [
+                    '| 阶段 | 输入 | 输出 | 估算 |',
+                    '|---|---|---|---|',
+                    ...stages.map(
+                      row =>
+                        `| ${STAGE_NAME[row.stage] ?? row.stage} | ${Number(row.inputTokens ?? 0).toLocaleString()} | ${Number(row.outputTokens ?? 0).toLocaleString()} | ${money(row.estimatedCny)} |`,
+                    ),
+                  ]),
               ...(rows.length === 0
                 ? ['（没有分模型明细）']
                 : [

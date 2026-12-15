@@ -154,34 +154,10 @@ export function createExecuteRun(ctx, rt) {
     // 状态栏的停止按钮要有东西可停。这一轮自己的开关，和外面传进来的信号合成一份，
     // 任何一个 abort 都算数。
     const stop = new AbortController()
-    // 连 sessionId 一起记：状态栏要回答「这个项目是不是我这个会话开的」。
-    // 两个项目同时跑时，光看 running 的话每个会话都会看到同一个（排在前面的那个），
-    // 于是两条状态栏显示一模一样的内容——用户报的就是这个。
-    pfState.panelStops.set(project, {
-      controller: stop,
-      sessionId: options.parent?.id ?? options.parent?.session?.id,
-    })
-
-    // 记下「这个项目被哪些会话碰过」，落盘。
-    //
-    // 上面那个 panelStops 只在本轮运行期间有效——跑完就清掉，于是 mine 变假，
-    // 状态栏退回「全表第一个项目」，所有对话看到的都是同一个。用户说的
-    // 「所有工作区对话共用一条状态栏」就是这条退路造成的。
-    // 落盘之后，跑完、重启、隔天回来都还认得出来。
-    //
-    // 存数组不是单个值：A 对话开的项目，B 对话可以接着 resume，两边都该看得见。
-    // 只留最近 8 个，防止长年累月越攒越长。
-    const panelSessionId = options.parent?.id ?? options.parent?.session?.id
-    if (typeof panelSessionId === 'string' && panelSessionId !== '') {
-      const before = await readState(cwd, project)
-      const owners = Array.isArray(before?.ownerSessions)
-        ? before.ownerSessions.filter(item => typeof item === 'string' && item !== '')
-        : []
-      if (!owners.includes(panelSessionId)) {
-        await writeState(cwd, project, { ownerSessions: [...owners, panelSessionId].slice(-8) })
-      }
-    }
     const signal = mergeSignals(options.signal, stop.signal)
+
+    // 先抢项目锁再登记 panelStops 与起定时器：如果抢锁失败直接抛出，
+    // 绝不在 pfState.panelStops 里留下幽灵运行态，也不泄漏锁与 heartbeat。
     const claim = await acquireLock(cwd, project, settings)
     if (claim.ok !== true) {
       const holder = claim.holder ?? {}
@@ -190,37 +166,47 @@ export function createExecuteRun(ctx, rt) {
       )
     }
 
-    const healed = await sweep(cwd, settings, project, true)
-    for (const line of healed) await logLine(cwd, project, `自愈：${line}`)
-
-    const heartbeat = setInterval(() => {
-      void touchLock(cwd, project, claim.token)
-    }, 60000)
-    heartbeat.unref?.()
-
-    // 守护器每个项目一个。三个熔断共享同一个 AbortController，
-    // 谁先触发都是 abort 掉这一整轮。
-    //
-    // `sharedBudget: true` 是 T12 的落点：预算**不是**每个项目各一份。
-    //
-    // 以前是 `new Watchdog({...})` 不传共池，于是 `budgetUsd: 1` +
-    // `maxConcurrentProjects: 2` 的实际可花额是 $2——两个项目各拿一份 1 美元
-    // 上限，谁都没超，加起来是两倍（RT-048③）。用户配的是一个数，实际能花的是
-    // 「那个数 × 并发数」，这不是设计选择，是漏。
-    //
-    // 现在同一个进程里、同一个 budgetUsd 的项目加入同一个池；判断时既看自己
-    // 那份（单项目别超），也看池子总量（加起来别超）。收工时 dispose 会退出池子，
-    // 下一个项目不会背着前面已经花掉的钱。
-    const watchdog =
-      settings.watchdogEnabled === false ? undefined : makeWatchdog(cwd, project, settings, priceTableNow)
-    watchdog?.setWindows({
-      plan: settings.silentMsPlan,
-      build: settings.silentMsBuild,
-      check: settings.silentMsCheck,
-    })
-
+    let heartbeat
+    let watchdog
     const task = (async () => {
       try {
+        // 连 sessionId 一起记：状态栏要回答「这个项目是不是我这个会话开的」。
+        // 两个项目同时跑时，光看 running 的话每个会话都会看到同一个（排在前面的那个），
+        // 于是两条状态栏显示一模一样的内容——用户报的就是这个。
+        pfState.panelStops.set(project, {
+          controller: stop,
+          sessionId: options.parent?.id ?? options.parent?.session?.id,
+        })
+
+        // 记下「这个项目被哪些会话碰过」，落盘。
+        const panelSessionId = options.parent?.id ?? options.parent?.session?.id
+        if (typeof panelSessionId === 'string' && panelSessionId !== '') {
+          const before = await readState(cwd, project)
+          const owners = Array.isArray(before?.ownerSessions)
+            ? before.ownerSessions.filter(item => typeof item === 'string' && item !== '')
+            : []
+          if (!owners.includes(panelSessionId)) {
+            await writeState(cwd, project, { ownerSessions: [...owners, panelSessionId].slice(-8) })
+          }
+        }
+
+        const healed = await sweep(cwd, settings, project, true)
+        for (const line of healed) await logLine(cwd, project, `自愈：${line}`)
+
+        heartbeat = setInterval(() => {
+          void touchLock(cwd, project, claim.token)
+        }, 60000)
+        heartbeat.unref?.()
+
+        // 守护器每个项目一个。三个熔断共享同一个 AbortController，
+        // 谁先触发都是 abort 掉这一整轮。
+        watchdog = settings.watchdogEnabled === false ? undefined : makeWatchdog(cwd, project, settings, priceTableNow)
+        watchdog?.setWindows({
+          plan: settings.silentMsPlan,
+          build: settings.silentMsBuild,
+          check: settings.silentMsCheck,
+        })
+
         const outcome = await runPipeline({ ...options, signal, settings, healed, watchdog })
         // runStage 见到 abort 会把这一阶当成「没正常结束」退回来，不走异常，
         // 所以除了 catch，这里也要认一次：用户按了停止，就不该报成阶段失败。
@@ -290,9 +276,11 @@ export function createExecuteRun(ctx, rt) {
         }
         // 熔断不是故障重试能解决的事：存好进度、停机、等人接手。
         if (error instanceof WatchdogFault) {
-          await logLine(cwd, project, `执行守护器熔断：${error.detail}`)
+          const done = await readState(cwd, project)
+          const trippedAt = typeof done?.stage === 'number' ? done.stage : 3
+          await logLine(cwd, project, `执行守护器熔断（第 ${trippedAt} 阶）：${error.detail}`)
           await writeState(cwd, project, {
-            stage: 3,
+            stage: trippedAt,
             status: 'watchdog-tripped',
             interruptedAt: nowIso(),
             lastError: `[${error.code}] ${error.detail}`,
@@ -302,8 +290,13 @@ export function createExecuteRun(ctx, rt) {
             project,
             artifacts: stateDir(cwd, project),
             outcome: 'stopped',
-            stage: 3,
-            rework: typeof options.seed?.rework === 'number' ? options.seed.rework : 0,
+            stage: trippedAt,
+            rework:
+              typeof done?.rework === 'number'
+                ? done.rework
+                : typeof options.seed?.rework === 'number'
+                  ? options.seed.rework
+                  : 0,
             plan: '',
             buildSummary: '',
             verdict: `执行守护器熔断：${error.detail}`,
@@ -312,11 +305,11 @@ export function createExecuteRun(ctx, rt) {
               cwd,
               project,
               explainStop({
-                stage: 3,
+                stage: trippedAt,
                 verdict: `守护器熔断：${error.code}`,
                 reason: `执行守护器把这一轮掐了——${error.detail}。累计约 $${(watchdog?.spentUsd ?? 0).toFixed(4)}。`,
                 resumable: true,
-                next: '「继续」会从第 3 阶接着跑。但先想一件事：触发熔断说明这活要么太散、要么在原地打转，直接把断点接上多半还会再熔一次。',
+                next: `「继续」会从第 ${trippedAt} 阶接着跑。但先想一件事：触发熔断说明这活要么太散、要么在原地打转，直接把断点接上多半还会再熔一次。`,
               }),
             ),
           }
@@ -330,7 +323,7 @@ export function createExecuteRun(ctx, rt) {
         throw error
       } finally {
         watchdog?.dispose()
-        clearInterval(heartbeat)
+        if (heartbeat !== undefined) clearInterval(heartbeat)
         pfState.panelStops.delete(project)
         await releaseLock(cwd, project, claim.token)
       }

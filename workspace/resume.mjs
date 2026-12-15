@@ -48,7 +48,7 @@ export async function buildResumePlan(cwd, project, settings) {
       project,
       intent,
       requirements,
-      constraints: '',
+      constraints: typeof state.constraints === 'string' ? state.constraints : '',
       maxRework: typeof state.maxRework === 'number' ? state.maxRework : settings.maxRework,
       seed: {
         startStage: Math.max(2, Math.min(stage, 4)),
@@ -59,6 +59,8 @@ export async function buildResumePlan(cwd, project, settings) {
         verdict: typeof state.verdict === 'string' ? state.verdict : '',
         issues: [],
         attempts: Array.isArray(state.attempts) ? state.attempts : [],
+        batches: Array.isArray(state.batches) ? state.batches : [],
+        completedBatchIds: Array.isArray(state.completedBatchIds) ? state.completedBatchIds : [],
       },
       mode: `resume-from-stage-${stage}`,
     },

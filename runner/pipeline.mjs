@@ -139,6 +139,8 @@ import {
   sanitizeRequirementText,
   sanitizeRequirements,
   stateDir,
+  qaTmpDir,
+  insideQaTmp,
   writeFileAtomic,
 } from '../shared/util.mjs'
 import {
@@ -252,6 +254,28 @@ function reworkLimitOf(maxRework, settings, flowResolution) {
   return Number.isInteger(fromFlow) && fromFlow >= 0 ? fromFlow : fallback
 }
 
+/**
+ * 读上一次的 state 并把旧账接回这次新开的 watchdog。
+ *
+ * 为什么必须接（用户报：「问流程账单只会给我报最后一段」）：
+ *
+ * `cost` 那张账在每次 `project_run` / 「继续」都会被 new 一个 0 起步的
+ * watchdog 覆盖——`recordCost()` 拿当前 meter 直接写 `state.json`。不把
+ * 旧账接回来，一断点就只剩最后一段的花费。
+ *
+ * 只在这个位置接一次：`recordCost()` 之后写回去的就是累计值，下一轮再读到
+ * 那份，不会越接越多。`watchdog` 关掉时也照样返回 state（开局时间还要用）。
+ *
+ * @returns {Promise<Record<string, any> | undefined>}
+ */
+async function resumeStateOf(cwd, project, watchdog) {
+  const previous = await readState(cwd, project)
+  if (watchdog !== undefined && previous?.cost !== undefined && previous?.cost !== null) {
+    watchdog.absorbCost(previous.cost)
+  }
+  return previous
+}
+
 async function createRunState(ctx, options) {
   // 这些字段本来由 DSH 那边的调用方给。CLI 入口（bin/flow.mjs）不经过那一层，
   // 少传一个就炸在 `healed.length` 上——外部入口不该被这种默认值问题挡住，
@@ -283,6 +307,7 @@ async function createRunState(ctx, options) {
    */
   const reworkLimit = reworkLimitOf(maxRework, settings, await resolveFlow(cwd, project))
   const artifacts = stateDir(cwd, project)
+  const previousState = await resumeStateOf(cwd, project, watchdog)
 
   /**
    * 交付模式。
@@ -371,6 +396,10 @@ async function createRunState(ctx, options) {
     parent,
     artifacts,
     reworkLimit,
+    reworkPolicy: settings.reworkPolicy === 'strict' ? 'strict' : 'balanced',
+    pipelineStartedAt: Date.now(),
+    initialBuildMs: 0,
+    reworkElapsedMs: 0,
     quickMode,
     liteMode,
     deliveryMode,
@@ -397,6 +426,7 @@ async function createRunState(ctx, options) {
     // 续跑时从 state.json 读回来，否则 resume 之后会退回「一次做完」——
     // 那等于把已经分好的批丢了，第 3 阶还会把前几批改过的文件再改一遍。
     batches: Array.isArray(seed?.batches) ? seed.batches : [],
+    completedBatchIds: new Set(Array.isArray(seed?.completedBatchIds) ? seed.completedBatchIds : []),
     // 劈过几次。只允许劈一次：劈完还超限说明劈得不够，再劈是无底洞。
     splitDepth: 0,
     buildSummary: seed?.buildSummary ?? '',
@@ -411,7 +441,7 @@ async function createRunState(ctx, options) {
 
     // 开局时间取 state.json 里的旧值；第一次跑没有旧值，就用现在。
     // 下面写 state 时用同一个值，否则一续跑就把原始开工时间冲掉了。
-    state0StartedAt: (await readState(cwd, project))?.startedAt ?? nowIso(),
+    state0StartedAt: previousState?.startedAt ?? nowIso(),
 
     // 快照是回滚的底座：每次实施前打一张，问「把工作区恢复原样」时答案已经在那儿了。
     // 没有 git 只降级成警告，绝不当成停机理由。
@@ -473,7 +503,7 @@ function noteRoute(s, note) {
 function cancelled(s) {
   // 守护器熔断要抛自己的错，不能被「用户取消」那个分支吞掉。
   if (s.watchdog?.fault !== undefined) throw s.watchdog.fault
-  return s.signal?.aborted === true ? (s.signal.reason ?? new Error('aborted')) : undefined
+  if (s.signal?.aborted === true) throw s.signal.reason ?? new Error('aborted')
 }
 
 function bumpAttempt(s, stageKey, attempt) {
@@ -546,6 +576,7 @@ function stageOptions(s, extra) {
     retries: settings.maxStageRetries,
     retryDelayMs: settings.stageRetryDelayMs,
     timeoutMs: settings.stageTimeoutMs,
+    hardTimeoutMs: settings.stageHardTimeoutMs,
     onAttempt: attempt => {
       // 先把宿主报的真实用量喂进去，再让预算器判断。
       // 顺序不能反：反了的话这次判断用的还是上一次的估算，而 Codex 那边
@@ -566,7 +597,7 @@ function stageOptions(s, extra) {
      *     全部退回构造时的 silentMsBuild。
      * 两个毛病同源：守护器不知道自己在跑哪一阶、用的是谁。
      */
-    onBegin: () => watchdog?.beginStage(stageNoOf(extra.stageKey), extra.model),
+    onBegin: () => watchdog?.beginStage(stageNoOf(extra.stageKey), extra.model, extra.stageKey),
     // 子会话每出一步就顶一下心跳。这一条是修「静默挂死误判」的关键：
     // 没有它，一阶跑过静默窗口（实施/质检 900 秒）就必被判死，哪怕它一直在干活。
     onHeartbeat: frame => (frame === undefined ? watchdog?.touch() : watchdog?.streamFrame(frame)),
@@ -625,6 +656,9 @@ async function recordCost(s) {
         totalTokens: meter.totalTokens,
         tokens: meter.tokens,
         breakdown: meter.breakdown,
+        // 每段流水各花多少。客户要的是「哪一段烧的钱」，只看按模型分账答不上来：
+        // 模型分账说明谁贵，阶段分账说明哪段该砍。两个维度、两份数据。
+        byStage: meter.byStage,
         // 预算的三个数：估的、实报的、最后拿哪个卡的。
         // 只有第一个数的时候，事后没法判断「这轮到底控住没有」。
         budget: watchdog.budget,
@@ -657,6 +691,7 @@ async function runPipelineOf(ctx, options) {
     status: 'running',
     intent: s.intent,
     requirements: s.requirements,
+    constraints: s.constraints,
     maxRework: s.reworkLimit,
     startedAt: s.state0StartedAt,
     interruptedAt: undefined,
@@ -1133,6 +1168,55 @@ async function planFailedStop(s, planned) {
 }
 
 /**
+ * 从任务书里摘一段「这次是做给谁的」，喂给审美采集。
+ *
+ * 为什么要它：采集提示词原来只知道「目标载体：PPT」，于是搜什么全凭模型
+ * 自己的套路——给工程师看的产品手册和给观众看的展板，搜出来的骨架一模一样。
+ * 插件要保持通用（不写死任何行业或风格），但采集环节必须知道这次的任务语境，
+ * 否则「贴合当前任务」这句话是空的。
+ *
+ * 只摘三样，且都从 Requirement.md 的现成文字里抠，不额外造：
+ *   · 目标 —— 第一段非标题、非判据的正文（用户自己的说法）
+ *   · 受众 —— 命中「给…看 / 面向 / 读者 / 观众 / 用户」那几句
+ *   · 气质 —— 命中「气质 / 调性 / 风格 / 感觉 / 氛围 / 严肃 / 轻快」那几句
+ *
+ * 摘不到就不给（返回空串），绝不编一段填进去：编出来的语境比没有更坏，
+ * 它会让采集朝一个假方向搜，而且事后没人看得出那是编的。
+ *
+ * @param {string} requirement Requirement.md 的全文
+ * @returns {string} 可以直接拼进提示词的一段（可能是空串）
+ */
+export function aestheticBriefOf(requirement) {
+  const text = typeof requirement === 'string' ? requirement : ''
+  if (text.trim() === '') return ''
+  const lines = text
+    .split(/\r?\n/u)
+    .map(line => line.trim())
+    // 去掉标题、代码围栏、判据行、表格线：它们不是「语境」，是结构
+    .filter(
+      line =>
+        line !== '' &&
+        !line.startsWith('#') &&
+        !line.startsWith('```') &&
+        !line.startsWith('|') &&
+        !/^check\s*:/iu.test(line) &&
+        !/^[-*]\s*$/.test(line),
+    )
+  const pick = pattern => lines.filter(line => pattern.test(line)).slice(0, 3)
+  const audience = pick(/给[^\n]{1,20}(看|用)|面向|读者|观众|用户|受众/iu)
+  const mood = pick(/气质|调性|风格|感觉|氛围|严肃|轻快|克制|热烈|朴素|高级/iu)
+  // 目标：第一段正文，截断到一句以内。用户自己的原话优先——它比任何摘要都准。
+  const goal = lines.find(line => line.length >= 12 && !/^[-*]/u.test(line)) ?? lines[0] ?? ''
+  const out = []
+  if (goal !== '') out.push(`- 这次要做的是：${goal.slice(0, 200)}`)
+  if (audience.length > 0) out.push(`- 给谁看：${audience.join('；').slice(0, 200)}`)
+  if (mood.length > 0) out.push(`- 要的气质：${mood.join('；').slice(0, 200)}`)
+  // 一条都没有就别给：只有「要做的是」也算有语境，那没关系；
+  // 但完全摘不到的时候宁可整段不出现。
+  return out.length === 0 ? '' : out.join('\n')
+}
+
+/**
  * 审美采集：去网上找骨架、攒进库，再把这一轮要用的挑出来。
  *
  * 放在规划之前，因为它要影响任务书。搜不到不影响后面：库里已有的照用，
@@ -1152,6 +1236,8 @@ async function collectPatterns(s) {
       .join('\n')
     const carrierLabels = AESTHETIC_CARRIER_LABELS(aesthetic.carriers)
     const carrierIds = aesthetic.carriers.filter(id => CARRIER_IDS.includes(id))
+    // 任务语境：采集要贴这次的任务搜，不能只按载体搜。摘不到就空着。
+    const brief = aestheticBriefOf(await readArtifact(cwd, project, ARTIFACT.requirement))
     const collected = await runStage(
       ctx,
       stageOptions(s, {
@@ -1166,6 +1252,7 @@ async function collectPatterns(s) {
           existing,
           carrierIds,
           CUE_KEYS,
+          brief,
         ),
       }),
     )
@@ -1256,8 +1343,15 @@ async function buildPhase(s) {
   // 这条分支的判据只有一处：s.batches.length > 0。别在循环里再判断「要不要分」，
   // 那会让「这一批和那一批为什么行为不同」变得说不清。
   const batches = Array.isArray(s.batches) ? s.batches : []
-  if (batches.length === 0) return buildSingle(s, { attemptNo })
-  return buildBatched(s, { attemptNo })
+  const startedAt = Date.now()
+  try {
+    if (batches.length === 0) return await buildSingle(s, { attemptNo })
+    return await buildBatched(s, { attemptNo })
+  } finally {
+    const elapsed = Math.max(0, Date.now() - startedAt)
+    if (rework === 0) s.initialBuildMs += elapsed
+    else s.reworkElapsedMs += elapsed
+  }
 }
 
 /**
@@ -1434,6 +1528,10 @@ async function buildBatched(s, { attemptNo }) {
   for (let index = 0; index < resume.length; index += 1) {
     const batch = resume[index]
     cancelled(s)
+    if (s.completedBatchIds.has(batch.id)) {
+      await logLine(cwd, project, `第 ${batch.id} / ${resume.length} 批已在上一轮通过，跳过`)
+      continue
+    }
     await logLine(cwd, project, `第 ${batch.id} / ${resume.length} 批开工：${batch.files.join('、')}`)
     await writeState(cwd, project, {
       stage: 3,
@@ -1541,8 +1639,12 @@ async function buildBatched(s, { attemptNo }) {
     // 不这样的话所有批次共用实施前那一个 beforeCommit，回滚第 N 批会
     // 把它还原成「第一批还没做」的样子——那是把前面几批一起废掉。
     before = await snap(s, `实施后 R${attemptNo} 第${batch.id}批`)
+    s.completedBatchIds.add(batch.id)
+    await writeState(cwd, project, { completedBatchIds: [...s.completedBatchIds] })
   }
 
+  s.completedBatchIds.clear()
+  await writeState(cwd, project, { completedBatchIds: [] })
   s.needBuild = false
   await sealBatchedAttempt(s, { attemptNo, firstBefore, agg })
   return undefined
@@ -1627,23 +1729,40 @@ async function logHeartbeat(s, built) {
   const { cwd, project } = s
   const hb = built.heartbeat
   const st = s.watchdog?.agentStats ?? { seen: 0, busy: 0 }
-  // 两道保险各自的成绩单：
-  //   事件 —— 灵敏，但可能整条接不上（真机上出现过 events=0）
-  //   agent 状态 —— 一定能读，但只能区分「闲」和「不闲」
-  // 一行写出两个数，下次哪一道坏了当场看得出来，不用再靠文件时间戳反推。
+  const seq = s.watchdog?.seqStats ?? { last: undefined, moved: 0 }
+  // 每道保险各自的成绩单，一行写全：
+  //   事件   —— 灵敏，但可能整条接不上（真机上出现过 events=0）
+  //   帧     —— 单独算，因为它曾经被自己的归属过滤吃掉（payload 没有 agent 字段）
+  //   agent  —— 一定能读，但只能区分「闲」和「不闲」
+  //   序号   —— 不依赖任何通道，只要子会话在往日志里写东西它就会长
+  // 下次哪一道坏了，看这个数就知道，不用再靠文件时间戳反推。
   const parts = [
     `${hb.events} 个事件`,
     `${hb.frames ?? 0} 帧模型输出`,
     `${hb.tools} 次工具调用`,
     `agent 状态问了 ${st.seen} 次（不闲 ${st.busy} 次）`,
+    `会话日志序号前进 ${seq.moved} 次`,
   ]
-  if (hb.tools === 0 && st.busy === 0 && (hb.frames ?? 0) === 0) {
+  /**
+   * 什么算「所有信号都没工作」。
+   *
+   * 判据要跟「哪几条是真实可靠的」对齐。会话序号是这里最硬的一条：它读的是
+   * `session.seq`（日志长度），不需要注册监听、不猜事件名、不会被归属过滤误杀。
+   * 只要它前进过，就证明子会话确实在动——这时候事件通道是 0 也不该报警，
+   * 因为真正的问题（如果还有）只影响「诊断精度」，不影响保活能力。
+   *
+   * 反过来，序号一次没动 + 事件为零 + agent 从没见过非 idle，那才是真的
+   * 三条都没接通，必须报警。
+   */
+  const dead = hb.tools === 0 && st.busy === 0 && (hb.frames ?? 0) === 0 && (hb.events === 0 || seq.moved === 0)
+  if (dead) {
     await logLine(
       cwd,
       project,
-      `心跳保护三条信号都没工作（${parts.join('，')}）：` +
-        '事件、流式帧一次没接到，agent 状态一次没见到非 idle，这一阶碰上长任务可能被误杀。' +
-        '核对 runner/stage.mjs 的 session/event、agent/assistant-stream 接线和 runner/pipeline.mjs 里的 onAgent 接线。',
+      `心跳保护四条信号都没工作（${parts.join('，')}）：` +
+        '事件、流式帧一次没接到，agent 状态一次没见到非 idle，会话日志序号也一次没前进，这一阶碰上长任务可能被误杀。' +
+        '先核 runner/stage.mjs 的 session/event、agent/assistant-stream 接线、runner/pipeline.mjs 里的 onAgent 接线，' +
+        '再看宿主是不是把子会话跑成了非 local 的 activation（那种接不到 session）。',
     )
   } else {
     await logLine(cwd, project, `心跳：${parts.join('，')}`)
@@ -1666,8 +1785,9 @@ async function settleBuild(s, { built, before, attemptNo }) {
   if (!built.ok) {
     const why = diagnoseEmptyError(built.stopReason, built.diagnostic)
     await logLine(cwd, project, `实施没收尾：${built.stopReason}｜${why}`)
-    // 用户主动叫停的例外：那是人叫的停，自动把它「修好」再跑起来等于不听人话。
-    const userStopped = s.signal?.aborted === true && s.watchdog?.fault === undefined
+    // 用户主动叫停或子会话直接被 aborted 的例外：那是外部/人工叫的停，自动把它「修好」再跑起来等于不听人话。
+    const userStopped =
+      (s.signal?.aborted === true || built.stopReason === 'aborted') && s.watchdog?.fault === undefined
     // 预算超限也不复核。
     //
     // 复核问的是「活干完了没有」，预算超限问的是「还能不能再花」——两件事。
@@ -2867,6 +2987,14 @@ function stopWith(state, patch) {
  * 为什么是差集而不是「重新跑一遍全部」：`checkLedgerCoverage` 对同一份 diff
  * 会给同一个结论，重跑只是重复；真正需要管的是「质检之前没有、质检之后有」。
  */
+/**
+ * 质检之后的增量越界检查：探测区放行，业务文件照拦。
+ *
+ * 路径判断在 shared/util.mjs 的 insideQaTmp 里（那边有单测直接钉住——
+ * 放在这里只能靠「跑一整轮」间接验，而 `.project-flow/` 在快照排除清单上，
+ * 那种间接验永远是绿的、什么都没验到）。
+ */
+
 async function oobAfterQaPart(state, round) {
   const { cwd, project, attempts } = state
   const { diffForQa } = round
@@ -2885,9 +3013,21 @@ async function oobAfterQaPart(state, round) {
   }
   const before = new Set(Array.isArray(round.oobPathsBeforeQa) ? round.oobPathsBeforeQa : [])
   const fresh = diffPaths.filter(path => !before.has(path))
-  if (fresh.length === 0) return undefined
+  // 受控探测区在 `.project-flow/` 下，本来就不进 diff；这一句是兜底：
+  // 万一哪天快照排除清单被改动（用户配了 snapshotExcludes 覆盖掉默认值），
+  // 也不该因为质检自己的临时文件判越界停机。
+  const scan = fresh.filter(path => !insideQaTmp(cwd, project, path))
+  const skipped = fresh.length - scan.length
+  if (skipped > 0) {
+    await logLine(
+      cwd,
+      project,
+      `质检探测区里的 ${skipped} 个临时文件不计入越界检查（在 .project-flow/ 下，不进交付物）`,
+    )
+  }
+  if (scan.length === 0) return undefined
   const stop = await coverageStopOf(state, {
-    diffPaths: fresh,
+    diffPaths: scan,
     rework: round.rework,
     planText: round.planText,
     buildSummary: round.buildSummary,
@@ -2895,7 +3035,7 @@ async function oobAfterQaPart(state, round) {
   if (stop === undefined) {
     // 新冒出来但都在台账里：那是我们自己的写入（比如质检段的报告），放行。
     // 但要记一笔——「质检阶段还有文件变动」本身就是值得复核的信息。
-    await logLine(cwd, project, `质检阶段新冒出来 ${fresh.length} 处改动，都在台账里：${fresh.slice(0, 5).join('、')}`)
+    await logLine(cwd, project, `质检阶段新冒出来 ${scan.length} 处改动，都在台账里：${scan.slice(0, 5).join('、')}`)
     round.oobPathsAfterQa = diffPaths
     return undefined
   }
@@ -2903,7 +3043,7 @@ async function oobAfterQaPart(state, round) {
   await logLine(
     cwd,
     project,
-    `质检阶段新冒出来 ${fresh.length} 处改动，其中有问题：${fresh.slice(0, 5).join('、')}——` +
+    `质检阶段新冒出来 ${scan.length} 处改动，其中有问题：${scan.slice(0, 5).join('、')}——` +
       '这一段不在 oobPart 的视野里，所以只能在质检之后补查',
   )
   return stop
@@ -3376,7 +3516,7 @@ async function whitespaceNoteOf(cwd, project, aesthetic) {
 }
 
 async function oobPart(state, round) {
-  const { ctx, cwd, project, settings, aesthetic, domain, useDesktop, watchdog } = state
+  const { cwd, project, settings, aesthetic, domain, useDesktop, watchdog } = state
   const { quickMode, liteMode, attempts } = state
   // 局部可变状态优先用 round 上那份：它是逐段演进的最新值。
   let { rework, verdict, planText, buildSummary, unmetCheck, assertionSummary } = state
@@ -3390,7 +3530,6 @@ async function oobPart(state, round) {
       else if (key === 'assertionSummary') assertionSummary = round[key]
     }
   }
-  const stageOptionsOf = extra => stageOptions(state, extra)
   const recordCostNow = () => recordCost(state)
   const cancelledNow = () => cancelled(state)
   const noteRouteOf = note => noteRoute(state, note)
@@ -3450,6 +3589,8 @@ async function oobPart(state, round) {
     tailLog((await readArtifact(cwd, project, ARTIFACT.log)) ?? ''),
     diffForQa,
     renderKnownIssues(previousIssues),
+    // 受控探测区：不指给它，它就会把临时脚本写进 _build/ 然后被自己人判越界。
+    qaTmpDir(cwd, project),
   )}${describeAssertions(gate)}${aesthetic.enabled === true ? checkRules(aesthetic.carriers) : ''}${await contrastNoteOf(cwd, project, aesthetic)}${await whitespaceNoteOf(cwd, project, aesthetic)}${domainQaChecks(domain)}${useDesktop ? desktopQaNote() : ''}`
 
   // 有预览图就喂进去。喂不了（模型不支持看图）也有退路：prompt 里已经写了
@@ -3497,6 +3638,16 @@ async function oobPart(state, round) {
       }`,
     )
   }
+  /**
+   * 质检这一段拿到的结果。
+   *
+   * 显式标注是因为它是三路三元表达式（quick / lite / 真派子会话）的产物，
+   * `tsc --noEmit` 会把推断结果收成 `object`，于是读 `.routeNote`、把它交给
+   * `accountActivations` 都会报「属性不存在」。
+   *
+   * @type {{ok: boolean, stopReason: string, diagnostic?: string, routeNote: string, text: string,
+   *   heartbeat?: {events: number, tools: number, frames?: number}, activations?: number}}
+   */
   const checked = quickQa
     ? {
         ok: true,
@@ -3518,22 +3669,14 @@ async function oobPart(state, round) {
           routeNote: '',
           text: JSON.stringify(liteQaVerdictOf(gate, assertions)),
         }
-      : await runStage(
-          ctx,
-          stageOptionsOf({
-            provider: checkRoute.provider,
-            llmProvider: checkRoute.llmProvider,
-            model: checkRoute.model,
-            label: `${project} 质检${rework === 0 ? '' : ` R${rework}`}`,
-            stageKey: 'check',
-            // 质检只读三个文件加一份 diff，不碰内存里的 intent / planText / buildSummary。
-            // 它要判断的是「落盘的东西够不够」，不是「有人在对话里说了什么」。
-            // diff 从快照仓库算，是这一轮真实改了什么——自述可以说假话，diff 不会。
-            // 视觉类任务还要把预览图一并塞进去：看不见就别评。
-            prompt: qaText,
-            promptParts: qaText === '' ? undefined : [{ type: 'text', text: qaText }, ...preview.parts],
-          }),
-        )
+      : await runQaStage(state, {
+          prompt: qaText,
+          parts: preview.parts,
+          route: checkRoute,
+          label: `${project} 质检${rework === 0 ? '' : ` R${rework}`}`,
+          stageKey: 'check',
+        })
+
   noteRouteOf(checked.routeNote)
   accountActivations(state, 'check', checked)
   await watchdog?.afterStage(checked)
@@ -3555,6 +3698,77 @@ async function oobPart(state, round) {
   round.unmetCheck = unmetCheck
   round.assertionSummary = assertionSummary
   return undefined
+}
+
+/**
+ * 派一次质检子会话；带图请求被拒时自动降级成纯文本，并且如实记下是哪一种。
+ *
+ * 踩过的现场（ancient-lamps-deck，实测）：喂 3 张预览图，请求在 0.4 秒内直接
+ * `error`——不是超时，是模型不支持图片输入或 base64 超限。插件当时盲目重试
+ * 3 次，每次撞同一堵墙，整阶失败。日志里只有一句「模型不存在或被禁用」，
+ * 而那条路由明明是对的：把图片关掉就一切正常。
+ *
+ * 代价是双重的：三次请求白花钱，一小时的质检成果被丢掉；而且人拿到的是
+ * 一个错误方向的提示，去查模型路由，查不出问题。
+ *
+ * 现在的做法：**带图失败就不再撞第二次**，立刻用纯文本重跑一次。重跑时
+ * 明确告诉质检「视觉没核」——审美的结论必须标未核，不能装作看过图。
+ * 两种情况在日志里分开记，指向完全不同的排查方向。
+ *
+ * 为什么不干脆永远不发图：看得见和看不见是两回事。能发就一定要发，
+ * 因为「凭代码想象出来的样子，评的不是那个东西」。
+ *
+ * @returns {Promise<{ok: boolean, stopReason: string, diagnostic?: string, routeNote: string, text: string,
+ *   heartbeat?: {events: number, tools: number, frames?: number}, activations?: number}>}
+ */
+async function runQaStage(state, { prompt, parts, route, label, stageKey }) {
+  const { cwd, project } = state
+  const base = {
+    provider: route.provider,
+    llmProvider: route.llmProvider,
+    model: route.model,
+    label,
+    stageKey,
+    // 质检只读三个文件加一份 diff，不碰内存里的 intent / planText / buildSummary。
+    // 它要判断的是「落盘的东西够不够」，不是「有人在对话里说了什么」。
+    // diff 从快照仓库算，是这一轮真实改了什么——自述可以说假话，diff 不会。
+    prompt,
+  }
+  const withImages = parts.length === 0 ? undefined : [{ type: 'text', text: prompt }, ...parts]
+  // 带图请求失败绝不用同一批图反复重试（retries: 0），避免多模态不支持或超限时连续撞墙三次。
+  const checked = await runStage(
+    state.ctx,
+    stageOptions(state, {
+      ...base,
+      ...(withImages === undefined ? {} : { promptParts: withImages, retries: 0 }),
+    }),
+  )
+  if (withImages === undefined || checked.ok === true) return checked
+  // 用户主动停止或取消时，绝不降级再起一次纯文本质检子会话。
+  if (state.signal?.aborted === true || checked.stopReason === 'aborted') return checked
+
+  await logLine(
+    cwd,
+    project,
+    `质检带图请求被拒（${checked.stopReason}${checked.diagnostic === undefined ? '' : `：${checked.diagnostic}`}）——` +
+      `已自动降级纯文本重跑，建议检查质检模型的多模态支持或降低单图体积（不会再用同一批图重试）`,
+  )
+  const notice =
+    '\n\n## 视觉预览图投喂失败，本轮审美结论须标注「未核」\n\n' +
+    `本次带图请求被拒（${checked.stopReason}），以下判断只能凭 diff 里的代码和描述推断，` +
+    '不是看着渲染结果得出的。审美的每一项都要写「未核」，别装作看过图。\n'
+  const plain = await runStage(state.ctx, stageOptions(state, { ...base, prompt: `${prompt}${notice}` }))
+  if (plain.ok !== true) {
+    await logLine(
+      cwd,
+      project,
+      `质检纯文本也失败（${plain.stopReason}${plain.diagnostic === undefined ? '' : `：${plain.diagnostic}`}）——` +
+        '这已经不是多模态的问题了，是模型路由或权限',
+    )
+  } else {
+    await logLine(cwd, project, '质检纯文本降级成功：本轮审美结论必须标「未核」（这不算放行，是如实标注）')
+  }
+  return { ...plain, routeNote: plain.routeNote === '' ? '质检已降级纯文本（带图被拒）' : plain.routeNote }
 }
 
 /**
@@ -3844,6 +4058,9 @@ async function issuePart(state, round) {
       passedCommands: (Array.isArray(gate.passed) ? gate.passed : [])
         .map(item => item?.cmd)
         .filter(cmd => typeof cmd === 'string' && cmd !== ''),
+      // balanced 模式下：复核轮冻结新增非 P0，视觉任务降级纯排版微瑕 P1 为 P2，避免无止境空转。
+      freezeNewNonP0: state.reworkPolicy === 'balanced' && rework >= 1,
+      demoteCosmeticP1: state.reworkPolicy === 'balanced' && aesthetic.enabled === true,
     },
   )
   const rejudged = await rejudgeAfterLedger(state, {
@@ -3926,6 +4143,7 @@ async function issuePart(state, round) {
     ? check.acceptable_risks.filter(item => typeof item === 'string' && item.trim() !== '').slice(0, 8)
     : []
   recordDetectOutcomes({ issues, acceptableRisks, detectClosed, detectBlocked })
+  await recordDowngradedIssues(state, ledger, acceptableRisks)
 
   // ── 问题台账：这一轮到底还剩几条没闭环 ──────────────────
   if (ledger.open.length > 0) {
@@ -4030,6 +4248,8 @@ async function rejudgeAfterLedger(state, ctx) {
     (detectClosed.length > 0 ||
       (Array.isArray(cited?.rejected) ? cited.rejected.length : 0) > 0 ||
       (ledger.autoClosed?.length ?? 0) > 0 ||
+      (ledger.frozenToP2?.length ?? 0) > 0 ||
+      (ledger.demotedCosmetic?.length ?? 0) > 0 ||
       // 任务书自相矛盾的那几条不算「没做完」：第 3 阶改代码永远消不掉它们，
       // 返工再多次也是原地打转（AB-150 三轮返工快照 hash 一次没变，白烧 ¥4.14）。
       // 判据全过的情况下放行，但那几条必须原样写进报告交给人。
@@ -4070,6 +4290,32 @@ async function rejudgeAfterLedger(state, ctx) {
  *   销掉的 —— 「这条是被一条命令销的，不是被修复验过的，复核自己去那一处看」
  *   挡下的 —— 「这条本来想销，资格不够，为什么不够」
  */
+/** 把复核冻结与视觉微瑕降级的条目记进 run.log 与可接受风险清单，确保透明留痕。 */
+async function recordDowngradedIssues(state, ledger, acceptableRisks) {
+  const frozen = Array.isArray(ledger?.frozenToP2) ? ledger.frozenToP2 : []
+  const cosmetic = Array.isArray(ledger?.demotedCosmetic) ? ledger.demotedCosmetic : []
+  if (frozen.length > 0) {
+    await logLine(
+      state.cwd,
+      state.project,
+      `复核冻结：本轮新发现的 ${frozen.length} 条非 P0 问题自动降级为 P2 建议（不触发新一轮返工）：${frozen.map(item => item.id).join('、')}`,
+    )
+    for (const item of frozen) {
+      if (acceptableRisks.length < 12) acceptableRisks.push(`[frozen-p2] ${item.id}｜${item.location}｜${item.claim}`)
+    }
+  }
+  if (cosmetic.length > 0) {
+    await logLine(
+      state.cwd,
+      state.project,
+      `样式微瑕降级（balanced）：${cosmetic.length} 条纯排版/口味意见已降级为 P2 建议（不打回返工）：${cosmetic.map(item => item.id).join('、')}`,
+    )
+    for (const item of cosmetic) {
+      if (acceptableRisks.length < 12) acceptableRisks.push(`[cosmetic-p2] ${item.id}｜${item.location}｜${item.claim}`)
+    }
+  }
+}
+
 function recordDetectOutcomes({ issues, acceptableRisks, detectClosed, detectBlocked }) {
   for (const item of detectClosed) {
     const note = detectRiskNote(
@@ -4277,6 +4523,33 @@ async function reportPart(state, round) {
     for (const item of ledger.autoClosed) {
       issues.push(
         `[auto-closed] ${item.id}｜${item.severity}｜${item.location || '（没写位置）'}｜${item.claim}｜判据跑过就销账了，不是这条问题被验过，复核请自己看这一处`,
+      )
+    }
+  }
+  /**
+   * 孤儿销账：模型说「这条修好了」，却没挂到上一轮任何编号上。
+   *
+   * 这是「修得越多、挂账越多」那个死锁的现场证据（详见 issues/issue.mjs 里
+   * mergeIssueRounds 的注释）。不自动往老号上销——那样会掩盖真没修的情况；
+   * 但必须写进 run.log 和报告：否则日志里一切正常，没人知道模型没按协议回话。
+   */
+  if (Array.isArray(ledger.orphanClosed) && ledger.orphanClosed.length > 0) {
+    await logLine(
+      cwd,
+      project,
+      `有 ${ledger.orphanClosed.length} 条「已修复」没对上上一轮编号，另行发了新号：` +
+        ledger.orphanClosed
+          .map(
+            entry =>
+              `${entry.createdId}${entry.candidates.length === 0 ? '' : `（可能是 ${entry.candidates.join('/')}）`}`,
+          )
+          .join('、') +
+        '——复验旧问题要沿用原 id 或写 alias_of，否则老号会一直挂着，返工永远走不完',
+    )
+    for (const entry of ledger.orphanClosed) {
+      issues.push(
+        `[orphan] ${entry.createdId}｜${entry.location || '（没写位置）'}｜${entry.claim}｜` +
+          `自称已修复，但没对上上一轮任何编号${entry.candidates.length === 0 ? '' : `，疑似 ${entry.candidates.join('/')}`}`,
       )
     }
   }
@@ -5220,7 +5493,7 @@ async function stopPassedResult(
  *   1. 这段逻辑要写进两个地方，抄两遍迟早会漂（改一处忘一处）；
  *   2. `check-arch.mjs` 有 200 行的硬门禁，`passPart` 加进去就超了。
  *
- * @param {'idle'|'limit'|'nohard'} reason 为什么放行
+ * @param {'idle'|'limit'|'nohard'|'timebudget'} reason 为什么放行
  * @returns {Promise<object|undefined>} 不走这条出口时返回 undefined
  */
 async function passOnHardGreen(state, round, reason) {
@@ -5243,7 +5516,9 @@ async function passOnHardGreen(state, round, reason) {
   // 空转熔断只在返工轮次里谈：第一轮就「零改动」是另一回事（实施压根没干活），
   // 那条由 reconcile 的「一个文件都没写」挡住，不归这里管。
   if (reason === 'idle' && rework < 1) return undefined
-  if (gateActive !== true || gate.verdict !== 'PASS' || ledger.openP0P1 !== 0) return undefined
+  // 时间预算收口放行：只要硬判据全绿且没有未闭环 P0（致命阻塞），剩余非致命 P1/P2 降级为可接受风险交付。
+  const blockingCount = reason === 'timebudget' ? (ledger.openP0 ?? 0) : ledger.openP0P1
+  if (gateActive !== true || gate.verdict !== 'PASS' || blockingCount !== 0) return undefined
   // 「没有硬证据」这条通道要求真的没有可执行的反证：所有 detect 要么跑过
   // （销账了），要么被白名单拒了。有一条真跑出非零退出码，就还是返工。
   if (reason === 'nohard' && detectFailed.length > 0) return undefined
@@ -5259,7 +5534,9 @@ async function passOnHardGreen(state, round, reason) {
       ? '空转熔断：零改动 + 判据全过放行'
       : reason === 'nohard'
         ? '没有硬证据：判据全过 + 质检挑不出可执行的反证'
-        : '返工上限用尽，硬判据全过放行'
+        : reason === 'timebudget'
+          ? '时间预算收口：硬判据全过 + 无未闭环 P0，按当前最优版本交付'
+          : '返工上限用尽，硬判据全过放行'
   const head =
     reason === 'idle'
       ? `空转熔断：本轮实施零改动，但判据全过（${gate.verdict}）、没有未闭环 P0/P1。` +
@@ -5267,8 +5544,11 @@ async function passOnHardGreen(state, round, reason) {
       : reason === 'nohard'
         ? `判据全过（gate ${gate.verdict}）、没闭环 P0/P1 为 0，而质检挑出的 ${residual.length} 条一条都跑不出非零退出码——` +
           `没有能证明「活没干完」的硬证据，按通过收尾，剩下的降级为可接受风险`
-        : `返工上限 ${state.reworkLimit} 次用完，但硬判据全过（gate ${gate.verdict}）、` +
-          `没闭环 P0/P1 为 0——按通过收尾，剩下 ${residual.length} 条降级为可接受风险`
+        : reason === 'timebudget'
+          ? `达到时间预算，但硬判据全过（gate ${gate.verdict}）且没有未闭环 P0——体面收口交付当前最优版本，` +
+            `剩余 ${residual.length} 条已降级为可接受风险`
+          : `返工上限 ${state.reworkLimit} 次用完，但硬判据全过（gate ${gate.verdict}）、` +
+            `没闭环 P0/P1 为 0——按通过收尾，剩下 ${residual.length} 条降级为可接受风险`
   await logLine(cwd, project, head)
 
   let evidence
@@ -5295,7 +5575,11 @@ async function passOnHardGreen(state, round, reason) {
     verdict,
     openIssues: residual.length,
     openCritical: 0,
-    ...(reason === 'limit' ? { reworkLimitReached: true } : { idleReworkBreaker: true }),
+    ...(reason === 'limit'
+      ? { reworkLimitReached: true }
+      : reason === 'timebudget'
+        ? { timeBudgetReached: true }
+        : { idleReworkBreaker: true }),
   })
   return stopWith(state, {
     outcome,
@@ -5310,13 +5594,19 @@ async function passOnHardGreen(state, round, reason) {
     evidenceDigest: evidence?.digest ?? '',
     filesChanged: reason === 'idle' ? 0 : Array.isArray(evidence?.files) ? evidence.files.length : undefined,
     acceptableRisks: mergedRisks,
-    ...(reason === 'limit' ? { reworkLimitReached: true } : { idleReworkBreaker: true }),
+    ...(reason === 'limit'
+      ? { reworkLimitReached: true }
+      : reason === 'timebudget'
+        ? { timeBudgetReached: true }
+        : { idleReworkBreaker: true }),
     note: [
       reason === 'idle'
         ? '空转熔断：这一轮实施没有任何文件改动，判据却是全过的，再返一轮只会重复同样的事。'
         : reason === 'nohard'
           ? '判据全过，质检挑的几条没有一条能跑出非零退出码——返工没有可验的目标，先放行并把它们记成风险。'
-          : `返工 ${state.reworkLimit} 次用完了，但判据全过、没有未闭环的 P0/P1，按通过收尾。`,
+          : reason === 'timebudget'
+            ? '已达到设定的时间预算，当前版本硬判据全过且无致命 P0 阻塞，已体面收口交付，剩余建议见报告。'
+            : `返工 ${state.reworkLimit} 次用完了，但判据全过、没有未闭环的 P0/P1，按通过收尾。`,
       `剩下 ${residual.length} 条已降级为可接受风险（写进报告与证据包）：${residual.slice(0, 3).join('；')}`,
       reason === 'idle' ? '真要改这几条，得先改任务书本身（把互斥的要求解开），改代码没用。' : '',
       evidence?.digest ?? '',
@@ -5332,6 +5622,65 @@ async function passOnHardGreen(state, round, reason) {
  * 这一段是从原来的 `checkPhase` 里原样搬出来的。上一段的产出由 `round`
  * 带过来，本段的产出再写回 `round`，所以段与段之间没有隐式闭包。
  */
+/**
+ * 时间预算熔断：防止单任务或返工内耗无限拖长。
+ *
+ * 两条触发线（任一命中即生效，设 0 表示关闭）：
+ *   1. 总墙钟时长 >= maxTotalMinutes；
+ *   2. 返工累计耗时 >= 初版 Build 耗时 * maxReworkTimeRatio（初版至少跑满 60 秒才启用比例闸，防毫秒级测试误伤）。
+ *
+ * 到线时优先走「体面收口」（硬判据过且无未闭环 P0 → 直接交付），绝不暴力作废成果；
+ * 仍有致命 P0 或硬判据未过才停机交人。
+ */
+async function checkTimeBudgetStop(state, round, { rework, verdict, planText, buildSummary, issues, ledger }) {
+  const { cwd, project, settings } = state
+  const maxMin =
+    Number.isFinite(settings?.maxTotalMinutes) && settings.maxTotalMinutes > 0 ? settings.maxTotalMinutes : 0
+  const maxRatio =
+    Number.isFinite(settings?.maxReworkTimeRatio) && settings.maxReworkTimeRatio > 0 ? settings.maxReworkTimeRatio : 0
+  const elapsedMs = Math.max(0, Date.now() - (state.pipelineStartedAt ?? Date.now()))
+  const elapsedMin = elapsedMs / 60000
+  const hitTotal = maxMin > 0 && elapsedMin >= maxMin
+  const hitRatio =
+    rework >= 1 &&
+    maxRatio > 0 &&
+    state.initialBuildMs >= 60000 &&
+    state.reworkElapsedMs >= state.initialBuildMs * maxRatio
+  if (!hitTotal && !hitRatio) return undefined
+
+  const why = hitTotal
+    ? `总耗时已达 ${elapsedMin.toFixed(1)} 分钟（上限 ${maxMin} 分钟）`
+    : `返工耗时已达 ${(state.reworkElapsedMs / 60000).toFixed(1)} 分钟（超过初版 ${(state.initialBuildMs / 60000).toFixed(1)} 分钟的 ${Math.round(maxRatio * 100)}%）`
+
+  // 优先体面收口交付（硬判据全过且无未闭环 P0）
+  const graceful = await passOnHardGreen(state, round, 'timebudget')
+  if (graceful !== undefined) return graceful
+
+  await writeState(cwd, project, { stage: 4, status: 'stopped-after-time-budget', rework, timeBudgetReached: true })
+  await logLine(cwd, project, `时间预算到达上限（${why}），仍有未闭环致命项或判据未过，停机交人`)
+  return stopWith(state, {
+    outcome: 'stopped',
+    stage: 4,
+    rework,
+    plan: planText,
+    buildSummary,
+    verdict: `${verdict}（时间预算到期停机）`,
+    issues,
+    timeBudgetReached: true,
+    note: await writeNextStep(
+      cwd,
+      project,
+      explainStop({
+        stage: 4,
+        verdict: `时间预算到期（${why}）`,
+        reason: `${why}，当前仍存在硬判据未过或未闭环 P0（共 ${ledger.openCount} 条未闭环），不再继续空转。`,
+        resumable: true,
+        next: '查看当前产出与未闭环项，人工修完关键点后「继续」，或调大 maxTotalMinutes 后重跑。',
+      }),
+    ),
+  })
+}
+
 async function passPart(state, round) {
   const { cwd, project } = state
   // 局部可变状态优先用 round 上那份：它是逐段演进的最新值。
@@ -5420,6 +5769,17 @@ async function passPart(state, round) {
     const noHardStop = await passOnHardGreen(state, round, 'nohard')
     if (noHardStop !== undefined) return noHardStop
   }
+
+  // 进入下一轮返工前先核时间预算：到点且硬判据过、无 P0 就体面收口交付，不继续内耗。
+  const timeBudgetStop = await checkTimeBudgetStop(state, round, {
+    rework,
+    verdict,
+    planText,
+    buildSummary,
+    issues,
+    ledger,
+  })
+  if (timeBudgetStop !== undefined) return timeBudgetStop
 
   rework += 1
   if (rework > state.reworkLimit) {

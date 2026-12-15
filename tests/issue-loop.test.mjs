@@ -216,6 +216,132 @@ test('新问题不跟老问题抢号：接着最大号往后发', () => {
   assert.deepEqual(ledger.issues.map(item => item.id).sort(), ['Q-007', 'Q-008'])
 })
 
+// ── 孤儿销账：修得越多、挂账越多那个死锁 ────────────────────
+//
+// 实测现场（ancient-lamps-deck）：上一轮 Q-002～Q-020 共 19 条开着，这一轮
+// 新开 Q-026～Q-039 全标 resolved 说「已修复」，老号一条没提。按规矩老号原样
+// 留着 ⇒ 台账 19 条 P1 还开 ⇒ 判 FAIL ⇒ 返工。号码一直往后长，永远过不完。
+//
+// 修法不是「自动往老号上销」（那是放水，会掩盖真没修的情况），而是：
+// 照旧发新号（事实就是它认不出归属），但把这件事记进 orphanClosed，
+// 让 run.log 和报告里看得见「模型没按协议回话」，并且给出候选编号。
+
+test('★ 自称已修复却对不上旧编号：发新号，同时记进 orphanClosed', () => {
+  const previous = [
+    { ...issue({ location: 'src/a.ts:12' }), id: 'Q-002', status: 'open' },
+    { ...issue({ location: 'src/b.ts:9', claim: '命名难读' }), id: 'Q-003', status: 'open' },
+  ]
+  const ledger = mergeIssueRounds(
+    previous,
+    [issue({ location: 'src/zzz.ts:1', claim: '全新的一处毛病', resolved: true })],
+    DIFF,
+  )
+  assert.equal(ledger.orphanClosed.length, 1, '自称修复又对不上号的，必须留痕')
+  assert.equal(ledger.orphanClosed[0].createdId, 'Q-004')
+  // 老号照旧挂着——这一步绝不能自动销
+  const stillOpen = ledger.issues
+    .filter(item => item.status === 'open')
+    .map(item => item.id)
+    .sort()
+  assert.deepEqual(stillOpen, ['Q-002', 'Q-003'], '不自动销账：老号该开着还是开着')
+})
+
+test('同位置同严重级的「已修复」走锚点认回老号，根本不会变成孤儿', () => {
+  // 这一条是上面那条的边界：anchorOf 对「同 location + 同严重级 + 还开着」的
+  // 老条目会给锚点，于是 mergeIssueRounds 第二道匹配就认回来了。
+  // 孤儿只在「位置也变了、措辞也变了、编号也没写」时才会出现。
+  const previous = [{ ...issue({ location: 'src/a.ts:12' }), id: 'Q-005', status: 'open' }]
+  const ledger = mergeIssueRounds(
+    previous,
+    [{ ...issue({ location: 'src/a.ts:12', claim: '完全换了个说法', resolved: true }) }],
+    DIFF,
+  )
+  assert.deepEqual(ledger.orphanClosed, [], '锚点能认回来的不该算孤儿')
+  assert.equal(ledger.issues.find(item => item.id === 'Q-005').status, 'closed')
+  assert.equal(ledger.issues.filter(item => item.id === 'Q-005').length, 1, '不许另发新号')
+})
+
+test('位置和措辞都变了、也没写编号：措辞相近时给出候选编号', () => {
+  const previous = [
+    {
+      ...issue({ id: undefined, location: 'src/a.ts:12', claim: '空数组会走到 reduce 里抛 TypeError' }),
+      id: 'Q-005',
+      status: 'open',
+    },
+  ]
+  const ledger = mergeIssueRounds(
+    previous,
+    // 位置换了（旧版→新版会把文件挪走），措辞保留了那段长词
+    [issue({ location: 'src/a-next.ts:40', claim: '空数组会走到 reduce 里抛 TypeError，已修', resolved: true })],
+    DIFF,
+  )
+  assert.equal(ledger.orphanClosed.length, 1)
+  assert.deepEqual(ledger.orphanClosed[0].candidates, ['Q-005'], '措辞有共同长词就是弱证据，要指出来')
+})
+
+test('认不出任何近似条目时老实说「没找到」，不瞎猜', () => {
+  const previous = [{ ...issue({ location: 'src/a.ts:12', claim: '空数组会抛错' }), id: 'Q-002', status: 'open' }]
+  const ledger = mergeIssueRounds(
+    previous,
+    [issue({ location: 'docs/readme.md:1', claim: '文档里少了安装步骤', severity: 'P2', resolved: true })],
+    DIFF,
+  )
+  assert.equal(ledger.orphanClosed.length, 1)
+  assert.deepEqual(ledger.orphanClosed[0].candidates, [])
+  const created = ledger.issues.find(item => item.id === ledger.orphanClosed[0].createdId)
+  assert.match(created.note, /没找到近似的旧条目/u)
+})
+
+test('孤儿那条的 note 写清「另发了哪个号、上一轮还剩几条、该怎么改」', () => {
+  const previous = [{ ...issue({ location: 'src/a.ts:12' }), id: 'Q-002', status: 'open' }]
+  const ledger = mergeIssueRounds(
+    previous,
+    [{ ...issue({ location: 'src/other.ts:1', claim: '别处的毛病', resolved: true }) }],
+    DIFF,
+  )
+  const created = ledger.issues.find(item => item.id === ledger.orphanClosed[0].createdId)
+  assert.match(created.note, /自称已修复/u)
+  assert.match(created.note, /没有对上上一轮任何编号/u)
+  assert.match(created.note, /alias_of/u, '要告诉它下次该怎么写')
+  assert.match(created.note, /还有 1 条没关/u, '要让它看见挂账总数')
+})
+
+test('照规矩新建的 open 问题不算孤儿——这条只在「自称修好」时才触发', () => {
+  const previous = [{ ...issue({ location: 'src/a.ts:12' }), id: 'Q-002', status: 'open' }]
+  const ledger = mergeIssueRounds(previous, [issue({ location: 'src/other.ts:1', claim: '新毛病' })], DIFF)
+  assert.deepEqual(ledger.orphanClosed, [])
+})
+
+test('沿用原 id 复验（正确写法）不算孤儿，顺带处理掉', () => {
+  const previous = [{ ...issue({ location: 'src/a.ts:12' }), id: 'Q-002', status: 'open' }]
+  const ledger = mergeIssueRounds(previous, [issue({ id: 'Q-002', location: 'src/a.ts:12', resolved: true })], DIFF)
+  assert.deepEqual(ledger.orphanClosed, [], '按协议回话的不该被误判成孤儿')
+  assert.equal(ledger.issues.find(item => item.id === 'Q-002').status, 'closed')
+})
+
+test('用 alias_of 指向原号（等价的正确写法）同样不算孤儿', () => {
+  const previous = [{ ...issue({ location: 'src/a.ts:12' }), id: 'Q-007', status: 'open' }]
+  // 经过 normalizeIncomingIssues 才是真实路径：模型写的是 alias_of（下划线），
+  // 规整那一步把它翻成 aliasOf，mergeIssueRounds 认的是后者。
+  const incoming = normalizeIncomingIssues([
+    { ...issue({ location: 'src/renamed.ts:3', claim: '换了位置的同一个毛病' }), alias_of: ['Q-007'], resolved: true },
+  ])
+  const ledger = mergeIssueRounds(previous, incoming, DIFF)
+  assert.deepEqual(ledger.orphanClosed, [])
+  assert.equal(ledger.issues.find(item => item.id === 'Q-007').status, 'closed')
+})
+
+test('直接写 aliasOf（规整后的字段名）也能被认出，不会因为拼写差异变成孤儿', () => {
+  const previous = [{ ...issue({ location: 'src/a.ts:12' }), id: 'Q-003', status: 'open' }]
+  const ledger = mergeIssueRounds(
+    previous,
+    [{ ...issue({ location: 'src/moved.ts:8', claim: '位置变了但同一条' }), aliasOf: ['Q-003'], resolved: true }],
+    DIFF,
+  )
+  assert.deepEqual(ledger.orphanClosed, [])
+  assert.equal(ledger.issues.find(item => item.id === 'Q-003').status, 'closed')
+})
+
 // ── diff 命中 ─────────────────────────────────────────────────
 
 test('diff 命中：文件对上且行号落在 hunk 里', () => {

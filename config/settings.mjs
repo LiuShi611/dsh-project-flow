@@ -22,6 +22,7 @@ export const CONFIG_ENUMS = Object.freeze({
   desktopTools: ['auto', 'on', 'off'],
   aesthetic: ['auto', 'on', 'off'],
   aestheticSearch: ['auto', 'always', 'off'],
+  reworkPolicy: ['balanced', 'strict'],
 })
 
 export function normalizeEnumSetting(key, raw, fallback) {

@@ -2,7 +2,7 @@
  * 小工具：时间、原子写、错误取信、YAML 标量、段落切片。没有业务含义。
  */
 import { writeFile, rename, rm, readFile, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, isAbsolute, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { DEFAULT_CHECK_TAIL_CHARS } from './constants.mjs'
@@ -647,6 +647,66 @@ export function normalizeIssueText(value) {
 
 export function stateDir(cwd, project) {
   return join(cwd, '.project-flow', project)
+}
+
+/**
+ * 质检阶段的受控探测区：`.project-flow/<项目>/qa-tmp/`。
+ *
+ * 为什么需要它（实测踩过，一趟活白烧两小时）：
+ *
+ * 质检子会话要核「这一页的字有没有溢出」「这块色对不对」，就得写临时脚本、
+ * 导局部放大图。它自然会落在项目目录的 `_build/`、`_probe/` 下——而
+ * `oobAfterQaPart` 会把这些「质检阶段新冒出来、台账里又没有」的文件一律判成
+ * 越界并停机。实测连停四次（22 / 78 / 62 / 22 个文件），每轮质检的成果作废，
+ * 返工重来。质检并没有做错什么，它只是没被指定「临时文件该放哪」。
+ *
+ * 为什么放在 `.project-flow/` 下面：那个目录在 DEFAULT_SNAPSHOT_EXCLUDES 上，
+ * 天然不进快照、不进 diff、不进台账——放在这里的东西，越界检测根本看不见它。
+ * 这不是开一个后门，而是给它划一块本来就看不见的地方：既不污染工作区，
+ * 也不削弱对**业务文件**的防篡改（改 `output/`、`_build/` 照样停机）。
+ */
+export function qaTmpDir(cwd, project) {
+  return join(stateDir(cwd, project), 'qa-tmp')
+}
+
+/**
+ * 这个 diff 路径是不是质检探测区里的临时文件。
+ *
+ * 正常情况下用不着它：`qa-tmp/` 在 `.project-flow/` 下，而那个目录在快照
+ * 排除清单上，根本不会出现在 diff 里。**留这一个判断是因为排除清单可以被
+ * 配置覆盖**（`snapshotExcludes` 只要写了一条就把默认值整个换掉，见
+ * config/settings.mjs 的 snapshotExcludesOf）。那种情况下质检自己的临时脚本
+ * 会漏进 diff，然后被自己的越界检测判死——正是这次要修的那个病灶，
+ * 不能留一个配置项把它复活。
+ *
+ * 只认 `qa-tmp/` 这一层，不认整个 `.project-flow/`：状态目录里的
+ * `Requirement.md` / `QA_Report.md` 是流水自己的产物，该不该被改动另有闸门
+ * 管（指纹比对、台账对比），不能借这条口子一并放过。
+ *
+ * 放在 shared/ 而不是 runner/pipeline.mjs 里，是因为这是一个纯路径判断，
+ * 该被单测直接钉住；留在流水里就只能靠「跑一整轮」去间接验，而那一轮多半
+ * 因为快照排除清单而根本看不见这些文件——测出来是绿的，什么都没验到。
+ *
+ * @param {string} cwd
+ * @param {string} project
+ * @param {string} path diff 里的那个路径（相对或绝对都收）
+ * @returns {boolean}
+ */
+export function insideQaTmp(cwd, project, path) {
+  if (typeof path !== 'string' || path.trim() === '') return false
+  const raw = path.trim().replace(/^\.\//u, '')
+  let absolute
+  try {
+    absolute = isAbsolute(raw) ? resolve(raw) : resolve(cwd, raw)
+  } catch {
+    return false
+  }
+  const base = resolve(qaTmpDir(cwd, project))
+  // Windows 上盘符和大小写都不敏感，比较前统一小写，否则同一路径两种写法会漏判。
+  const fold = text => (process.platform === 'win32' ? text.toLowerCase() : text)
+  const a = fold(absolute)
+  const b = fold(base)
+  return a === b || a.startsWith(`${b}${sep}`)
 }
 
 export async function fileSha256(path) {

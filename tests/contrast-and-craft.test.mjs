@@ -86,9 +86,13 @@ test('scanProjectContrast 扫描项目并跳过 node_modules，formatContrastRep
   }
 })
 
-test('aesthetic.mjs 注入反新一代默认风、Token 契约、五镜顺序与防改平护栏', () => {
+test('aesthetic.mjs 注入反新一代默认风、Token 契约、三步质检顺序与防改平护栏', () => {
   assert.ok(CRAFT_ANTI_DEFAULTS.length >= 4)
-  assert.ok(CEILING_QUESTIONS.length >= 5)
+  // 定调三问这一版从 5 条收到 3 条：删掉的「破格点 / 唯一标志性元素」是把口味
+  // 写成判死条款的源头（质检照着它开 FAIL，实测一个 21 页 PPT 返工十小时）。
+  // 数量本身不是目的，所以这里只钉「不许再膨胀回 5 条」的实质：
+  // 三问各管一件事，且都要求写出具体数值而不是形容词。
+  assert.equal(CEILING_QUESTIONS.length, 3)
   const plan = planNote(['page'])
   assert.match(plan, /设计 Token 表/u)
   assert.match(plan, /默认风自检/u)
@@ -98,7 +102,10 @@ test('aesthetic.mjs 注入反新一代默认风、Token 契约、五镜顺序与
   assert.match(build, /Remove one accessory/u)
   assert.match(build, /保存更改/u)
   const check = checkRules(['page'])
-  assert.match(check, /五道镜头/u)
+  // 质检的第一步换成了「30% 缩略图 / 眯眼法审本质」，然后才核物理底线。
+  // 原来的「五道镜头」把可读性排第一、把口味排后面但仍带判死，现在整段重排了。
+  assert.match(check, /30% 缩略图/u)
+  assert.match(check, /眯眼/u)
   assert.match(check, /用数字说话，不用形容词/u)
   assert.match(check, /别把好设计改平/u)
   assert.match(check, /不过度挑刺/u)

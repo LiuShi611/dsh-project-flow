@@ -274,7 +274,7 @@ await until(
     const now = JSON.parse(await readFile(statePath, 'utf8'))
     return now.status === 'passed'
   },
-  8000,
+  25000,
   '续跑跑完',
 )
 

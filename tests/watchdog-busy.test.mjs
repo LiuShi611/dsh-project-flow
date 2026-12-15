@@ -388,3 +388,117 @@ test('agent 状态读不到（没有这个字段）时退回文件心跳，不�
     await rm(cwd, { recursive: true, force: true })
   }
 })
+
+// ── 会话日志序号：唯一不依赖事件通道的保活信号 ──────────────
+//
+// 实测现场（ancient-lamps-deck，十小时）：每一阶都报「三条信号都没工作」。
+// 查下来 agent/assistant-stream 的 payload 没有 agent 字段（被自己的归属过滤
+// 全吃掉），而 session/event 一旦宿主换了签名也同样静默归零。
+// session.seq 是日志长度，读一个整数就行——不注册监听、不猜事件名。
+
+test('★ 序号在前进就不判死：这条信号不依赖任何事件通道', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'flow-seq-'))
+  let fired
+  const probe = new LivenessProbe({
+    cwd,
+    windowMs: 400,
+    toolStallCapMs: 60000,
+    onSilent: seconds => {
+      fired = seconds
+    },
+  })
+  const agent = { status: 'idle', session: { seq: 10 } }
+  try {
+    probe.watchAgent(agent)
+    // 子会话一直在写日志，但**不发任何事件**——模拟事件通道整条接不上的情况
+    for (let i = 0; i < 8; i += 1) {
+      await sleep(200)
+      agent.session.seq += 1
+    }
+    assert.equal(fired, undefined, `序号一路在涨却被判死（${fired}s）：兜底信号没生效，长任务会被误杀`)
+    assert.ok(probe.seqStats.moved >= 4, `序号移动次数记错了：${probe.seqStats.moved}`)
+  } finally {
+    probe.dispose()
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+test('序号不动 + 事件为零 → 照样判死（兜底不能变成免死金牌）', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'flow-seq-dead-'))
+  let fired
+  const probe = new LivenessProbe({
+    cwd,
+    windowMs: 400,
+    toolStallCapMs: 60000,
+    onSilent: seconds => {
+      fired = seconds
+    },
+  })
+  try {
+    probe.watchAgent({ status: 'idle', session: { seq: 7 } })
+    await sleep(1600)
+    assert.notEqual(fired, undefined, '什么都没动却放过，等于这个熔断废了')
+  } finally {
+    probe.dispose()
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+test('读不到 session（外部后端 / 老宿主）不影响判定，也不抛', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'flow-seq-none-'))
+  let fired
+  const probe = new LivenessProbe({
+    cwd,
+    windowMs: 400,
+    toolStallCapMs: 60000,
+    onSilent: seconds => {
+      fired = seconds
+    },
+  })
+  try {
+    probe.watchAgent({ status: 'idle' }) // 没有 session 字段
+    assert.equal(probe.sessionSeq, undefined, '读不到要给 undefined，不能给 0（0 是「确实没动」）')
+    await sleep(1200)
+    assert.notEqual(fired, undefined, '读不到序号就按老规矩判，不能因为少了这条信号就不判')
+  } finally {
+    probe.dispose()
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+test('session 的 getter 抛错也要吃得下', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'flow-seq-throw-'))
+  const probe = new LivenessProbe({ cwd, windowMs: 400, onSilent: () => {} })
+  try {
+    const agent = {
+      status: 'idle',
+      get session() {
+        throw new Error('已释放')
+      },
+    }
+    probe.watchAgent(agent)
+    assert.equal(probe.sessionSeq, undefined, '心跳自己不能抛：它一抛，守护器整条就废了')
+    await sleep(300)
+  } finally {
+    probe.dispose()
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+test('换一阶时序号基线要重取，不然会读到上一阶的末序号', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'flow-seq-switch-'))
+  const probe = new LivenessProbe({ cwd, windowMs: 400, onSilent: () => {} })
+  try {
+    const first = { status: 'idle', session: { seq: 100 } }
+    probe.watchAgent(first)
+    await sleep(250)
+    assert.equal(probe.seqStats.moved, 0, '刚挂上时只建立基线，不该算「移动过」')
+    const second = { status: 'idle', session: { seq: 2 } }
+    probe.watchAgent(second)
+    await sleep(250)
+    assert.equal(probe.seqStats.moved, 0, '新一阶的小序号不能被当成「跳回去了」或者「长过」')
+  } finally {
+    probe.dispose()
+    await rm(cwd, { recursive: true, force: true })
+  }
+})

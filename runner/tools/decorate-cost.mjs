@@ -30,8 +30,25 @@ export function create(ctx, rt) {
       const cost = state?.cost
       if (cost !== undefined && cost !== null) {
         const rows = Array.isArray(cost.breakdown) ? cost.breakdown : []
+        const stages = Array.isArray(cost.byStage) ? cost.byStage : []
+        const STAGE_NAME = { plan: '规划', search: '审美采集', build: '实施', check: '质检' }
         costLine = [
           `实际花费：${money(cost.spentCny)}（$${Number(cost.spentUsd ?? 0).toFixed(4)}，汇率 ${cost.cnyRate ?? 7.2}）`,
+          ...(stages.length === 0
+            ? []
+            : [
+                `  按阶段分账：`,
+                ...stages.map(row => {
+                  const name = STAGE_NAME[row.stage] ?? row.stage
+                  const detail = (Array.isArray(row.models) ? row.models : [])
+                    .map(
+                      item =>
+                        `${item.model} ${Number(item.inputTokens).toLocaleString()}/${Number(item.outputTokens).toLocaleString()}`,
+                    )
+                    .join('，')
+                  return `    ${name}：${money(row.estimatedCny)}（${detail} token）`
+                }),
+              ]),
           ...(rows.length === 0
             ? []
             : [

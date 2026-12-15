@@ -2,7 +2,218 @@
 
 dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
-这里放当前主版本线（0.16.x）的完整记录。上一代往下的 28 个版本在 源码仓库的 `docs/CHANGELOG_ARCHIVE.md`（不打进 npm 包），按版本号搜。
+这里放当前主版本线（0.18.x）的完整记录。上一代往下的 28 个版本在 源码仓库的 `docs/CHANGELOG_ARCHIVE.md`（不打进 npm 包），按版本号搜。
+
+## [0.18.0] - 2026-12-15
+
+这一版把 0.17.0 以来攒下的、一直没发布的改动合成一个版本发出来：账单从「只报最后一段」改成全流程累计 + 按阶段分账；质检从「自己打自己」改到能用；审美从硬性判死改成「物理底线 + 开放定调」。
+
+为什么是 0.18.0：0.17.1 把设计口味写成了质检判据，后面几批都在修它带出来的返工内耗；修到账单那一步才发现续跑会把旧账冲掉。单独发任何一截都不算一个自洽的版本，而且 0.17.x 一直没发过——从 0.16.3 升上来，一次拿到完整的一套。
+
+
+这一版修的是账单：**只报最后一段**。项目跑到一半停掉、再「继续」，回头问花了多少，答案只剩最后那一段的钱——前面那段的账被冲掉了。客户要的全流程账单、每段流水各花多少，这两个之前都给不出来。
+
+### 1. 每断一次，之前那段的账就没了
+
+**为什么**：每次 `project_run` 或「继续」都会 `new Watchdog(...)`，里面的预算器从 0 开始；而 `recordCost()` 拿这个 0 起步的数**直接覆盖** `state.json` 里的 `cost`。`resume.mjs` 的 seed 带了 `planText / attempts / batches / rework / verdict`，唯独没带 `cost`，`createRunState` 也没接。于是断一次就只剩最后那段的账。
+
+**实锤**：
+```
+zhkt-16x9：R1 实施跑了约 80 分钟 → 中断 → 继续跑 R2 → 现在 state.json 里
+          spentCny = ¥0.0035 / 3622 token   （R1 那段的账没了）
+```
+
+**改了什么**：`watchdog.mjs` 的 `BudgetBreaker` 新增 `absorb(previous)`：把上一轮的 `cost` 按模型接回来，同时接回 `byStage` 的阶段账。接的是**原始 token 不是金额**——改了价目表之后重算的仍是当下的价。只补差额，不重复加（防止「接两次」把金额翻倍）。`Watchdog` 暴露 `absorbCost()`，`runner/pipeline.mjs` 的 `createRunState` 在加载 state 时调用一次；`state0StartedAt` 同源改用这份 `previousState`。
+
+**测试**：`tests/cost-accumulate.test.mjs`、`tests/cost-resume-e2e.test.mjs`（新增 14 条，其中「不接就只剩第二轮」的反证用例直接把旧行为钉住）。
+
+### 2. 没有「每段流水」的账
+
+**为什么**：`cost.breakdown` 只按**模型**分账——它回答「谁贵」。客户问的是「规划花了多少、实施花了多少、质检花了多少」，那个维度之前根本不存在；证据包里的 `by_stage` 只是调用次数，不是钱。
+
+**实锤**：
+```
+改前 state.json 的 cost 只有 breakdown（按模型）：
+  cost = { spentCny, totalTokens, breakdown: [...] }      ← 无 byStage
+改后：
+  cost.byStage = [{ stage: 'plan', estimatedCny, models: [...] },
+                  { stage: 'build', estimatedCny, models: [...] }]
+/flow-cost 会多一张「阶段 | 输入 | 输出 | 估算」表
+```
+
+**改了什么**：`BudgetBreaker` 新增按阶段记账（`#byStage`，阶段切分用流程自己的键 `plan / search / build / check` / 自定义中间阶段 id）。`countInput` / `countOutput` 同时落到当前阶段名下；阶段内部仍按各自模型的单价算（规划用 kimi、实施用 flash，混算会把成本算歪）。`Watchdog.beginStage(stage, model, stageKey)` 把 stageKey 转给记账器（`pipeline.mjs` 的 `onBegin` 传了它）；`recordCost()` 写 `cost.byStage`；`/flow-cost`、`decorateCost()` 和 `panel.mjs` 各加一张阶段表。
+
+**测试**：同上两套。`beginStage` 不切阶段会红（已反向验证过）。
+
+
+### 3. `assertions` 的输出 schema 接不住 `null`，第 4 阶之前停下就整份结果被丢掉
+
+**为什么**：`runner/pipeline.mjs` 里 `assertionSummary` 的初值是 `null`，而且那个 `null` **有语义**——「还没验」和「验了零条」在报告里必须长得不一样，所以不能事先填成 `{}`。但 `runner/tools/run.mjs` 和 `resume.mjs` 声明的 `output.schema` 写的是 `assertions: { type: 'object' }`，宿主按 schema 逐字段校验返回值时接不住 `null`。
+
+于是**只要在第 4 阶之前停下**（用户点停止、质检之前就 block、越界停机），整次调用就被判 `"value.assertions" must be an object` 把结果丢掉——事情其实做对了、`state.json` 也写对了，只有交回给模型的那份结果没了。实测两次：一次是 `forbidden-unscannable` 停机，一次是用户中断，两次都在第 3 阶。
+
+**实锤**：
+```
+改前：assertions: { type: 'object', additionalProperties: true }
+      → 第 3 阶停下时 value.assertions === null → must be an object（结果被丢弃）
+改后：用宿主支持的 oneOf 写两态，null 与对象都过；字符串/数组仍被拒
+```
+
+宿主的校验器只认单个 `type` 字符串（`type: ['object','null']` 会被 `assertSupportedJsonSchema` 直接拒），所以两态只能用 `oneOf` 表达。这一条是拿宿主那份 `json-schema.js` 实测过才定的，不是猜的。
+
+**改了什么**：两个工具入口的 `assertions` 都改成 `{ oneOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }] }`，并写清为什么不能改成 `{}`。
+
+**测试**：`tests/assertions-schema.test.mjs`（新增 10 条，含一条反证：旧写法必须报 `must be an object`）。
+
+### 4. 质检写临时脚本被判越界，连停四次，每轮成果作废
+
+**为什么**：质检要核「这一页的字有没有溢出」「这块色对不对」，就得写临时脚本、导局部放大图。它落在项目目录的 `_build/`、`_probe/` 下——而 `oobAfterQaPart` 会把「质检阶段新冒出来、台账里又没有」的文件一律判越界并停机。实测连停四次（22 / 78 / 62 / 22 个文件），每轮二十分钟的质检成果反复作废。
+
+质检本身没做错什么，它只是**没被指定「临时文件该放哪」**。
+
+**实锤**：
+```
+越界改动 22 个文件（不在台账里，判定 FAIL 并停机）：_build/_ann12.png、_build/_c12.png …
+质检阶段新冒出来 78 处改动 …：_build/_bot_10.png、_build/_bt10.png …
+越界改动 62 个文件：_probe/audit_credit.py、_probe/cb_05.png …
+```
+
+**改了什么**：约定 `.project-flow/<项目>/qa-tmp/` 为质检唯一合法的临时目录——它天然在快照排除清单上，不进 diff、不进台账，越界检测看不见它。三处一起动：`shared/util.mjs` 新增 `qaTmpDir()` / `insideQaTmp()`（路径判断放在 shared 才能被单测直接钉住）；`QA_PROMPT` 新增一节，明确「只许写这里」并点名 `_build/`、`_probe/`、`output/` 三个最容易顺手写进去的目录；`oobAfterQaPart` 对这一层放行。
+
+**防篡改没有放松**：改工作区里的源码或交付文件照样立刻停机；`.project-flow/` 下但不在 `qa-tmp/` 里的写入（比如 `Requirement.md`）也照样拦。
+
+**测试**：`tests/qa-tmp.test.mjs`（新增 13 条，含「业务文件仍然拦」与「只认整段目录名，`qa-tmpish` 不算」两条反向守卫）。
+
+### 5. 问题闭环死锁：修得越多、挂账越多
+
+**为什么**：上一轮开了 `Q-002`～`Q-020` 共 19 条。这一轮实施都修了，质检**新开** `Q-026`～`Q-039` 全标 `resolved: true` 说「已修复」，老号一条没提。按规矩老号原样留着 ⇒ 台账 19 条 P1 还开 ⇒ 判 FAIL ⇒ 返工。下一轮同样的剧本，号码一直往后长。
+
+另一重死锁是 `detect` 与 `checkStrictEval` 打对：默认严格模式下 `python -c` 被拒跑（日志：`detect 不跑（python -c 等于直接执行一段代码）`），而质检提示词里的示例恰好写的就是 `python -c`。于是自动复验通道完全失效，每条问题都只能靠人判。
+
+**实锤**：
+```
+19 条老问题（Q-002..Q-020）一条没销，另发 Q-026..Q-039 全标 closed
+detect 不跑（python -c 等于直接执行一段代码）：preview 是旧的，P3 那张是旧版…
+```
+
+**改了什么**：三处。提示词新增两节——「复验旧问题时，不许另开新编号」（明确 `alias_of` 等价写法）和「`detect` 的命令怎么写才能真的跑起来」（禁内联代码、优先现成脚本、或写进 `qa-tmp/` 里执行）；`issues/issue.mjs` 的 `mergeIssueRounds` 新增 `orphanClosed`：**自称已修复却对不上旧编号**的条目照旧发新号（事实就是它认不出归属），但记进告警，并按「同位置 → 同严重级 + 措辞共同长词」给出候选编号——只提示，不自动销账；`pipeline.mjs` 把它写进 `run.log` 与报告。
+
+不自动往老号上销是刻意的：自动销会掩盖真没修的情况。P0 不许靠 `detect` 自动销账这条红线一个字没动。
+
+**测试**：`tests/issue-loop.test.mjs`（新增 9 条，含「沿用原 id 与 alias_of 都不算孤儿」两条正确写法）。
+
+### 6. 视觉质检：喂图必失败还盲试三次，21 页只看得到开头三页
+
+**为什么**：`qaPart` 把 3 张预览图塞进请求，模型不支持图片输入或 base64 超限时 0.4 秒直接 `error`。插件盲目重试 3 次、每次撞同一堵墙，整阶失败；日志只说「模型不存在或被禁用」，而那条路由明明是对的。代价是双重的：三次请求白花钱、一小时的质检成果丢掉，人还拿着一个错误方向的提示去查模型路由。
+
+同一处的第二个问题：预览图按文件名序取前三张。21 页的项目，前三张永远是封面、目录、第一幕——中段裁断和末页占位符根本看不到。
+
+**实锤**：
+```
+质检输入：喂了 3 张预览图（共 1820KB），另有 19 张因限额跳过
+ancient-lamps-deck 质检 · 第 1 次没成：error      （0.4 秒）
+ancient-lamps-deck 质检 · 第 2 次重试            （同一批图）
+ancient-lamps-deck 质检 · 第 3 次重试            （同一批图）
+质检失败：error｜子会话直接报错退出，没给原因…
+```
+
+**改了什么**：抽出 `runQaStage()`——带图请求失败就**不再撞第二次**，立刻用纯文本重跑一次，并在 prompt 里注入「视觉预览图投喂失败，本轮审美结论须标注未核」；两种情况在 `run.log` 里分开记（「带图请求被拒，建议检查多模态支持或降低单图体积」vs「纯文本也失败，确属模型路由或权限」）。`workspace/panel.mjs` 新增 `orderPreviewNames()`：有 `contact_sheet.*` 总览拼图时它排第一，配首尾各一张，三个名额覆盖面最大。
+
+**测试**：`tests/vision-qa.test.mjs`（新增 19 条）。
+
+### 7. 心跳三信号全是 0：帧信号被自己的归属过滤吃掉了
+
+**为什么**：十小时里每一阶都记「0 个事件，0 帧模型输出，0 次工具调用，agent 状态问了 0 次」。查下来根因很具体：宿主发 `agent/assistant-stream` 时 payload **只有 `{ frame }`**（见 `dsh-agent-loop` 的 `this.dispatch.emit("agent/assistant-stream", { frame })`），`agent` 是被注入到监听器第三个参数上的，不在 payload 里。而 `stage.mjs` 写的是 `if (payload?.agent !== child) return`——那个判断永远为真，每一帧都被自己的过滤丢掉。
+
+**实锤**：
+```
+改前：if (payload?.agent !== child) return      → payload.agent 恒为 undefined → frames 恒为 0
+改后：带了 agent 才判，没带就认（监听器本来就挂在子会话自己的 ctx 上）→ 2 帧 = 2
+```
+
+**改了什么**：修掉那个过滤；另外补了第四条保活信号 `session.seq`（会话日志长度）——它读一个整数就行，不注册监听、不猜事件名、不会被归属过滤误杀，是这个十小时案例里唯一一条「本来就能工作」的通道。`logHeartbeat` 的报警判据跟着改：序号前进过就不报警（那说明子会话确实在动），序号一次没动且事件为零才是真的三条都没接通。
+
+**测试**：`tests/stage-heartbeat-wiring.test.mjs`（新增 3 条，第一条就是「payload 只有 frame 也能接住」）、`tests/watchdog-busy.test.mjs`（新增 5 条，含「序号不动照样判死」这条兜底不能变免死金牌的守卫）。
+
+### 8. 审美：从「硬性判死」改成「物理底线 + 开放定调」
+
+**为什么**：上一版把设计口味写成了判据。质检的判死条款是「整套版面若落入均分网格、默认居中卡片、四边等距堆叠，且找不出一处刻意的破格，**直接按「未破格」判 FAIL**」；任务书侧则是「必须有一套构图是明显更冒险的那套」「凑不出三条反清单说明还是最安全的那版」。这些东西没有客观判据，但会被逐条核，结果就是质检反复开 FAIL、返工几小时——而产物可能是对的。
+
+**实锤**：`checkRules(['ppt'])` 改前含「未破格」「均分网格」「直接按「未破格」判 FAIL」；`CEILING_QUESTIONS` 5 条里有一条是「哪一处是刻意的破格」。改后这些关键词在四类载体上都不出现。
+
+**改了什么**：`aesthetic.mjs` 重组为两层。
+
+*物理底线*（只留防翻车的卫生规则）：对比度、不重叠不截断、中英混排留缝、数字等宽、画布安全边距、禁蓝紫渐变与「思源黑体 Bold + 居中 + 40px」、不许写死过高容器凑版面、主色不超过两种、字阶要有跳跃。
+
+*导演定调*（完全开放，不设二选一）：`CEILING_QUESTIONS` 换成三问——色彩心理学与情绪配比（色相 + 明度/纯度区间 + 主辅点缀百分比）、视觉中心与压重结构（单/双/多中心 + 重锚点）、留白职责（留白托住谁 + 内容如何撑满有效高度）；明写「由你自主判断，没有标准答案」。删掉「两套构图必须有一套更冒险」「凑不出三条反清单」这类把口味变判死的强制。
+
+*质检视角重排*：第一步改成「30% 缩略图 / 眯眼法审本质」四问（视线落点是否聚在预设中心、画面是否稳重、色彩气质是否贴合、有无拖垮重心的死白），第二步才核物理底线，第三步核载体检查项。`WHITESPACE_RULES` 降为**安全网**，只留两条与 `checks/whitespace.mjs` 阈值对齐的客观红线（整体 < 25% 挤爆、底部 35% 空置 > 92% 且上半部 < 35% 头重脚轻），并明写「留白聚在哪一侧不构成问题」。
+
+采集那边同步改：`CUE_KEYS` 从 `contrast/whitespace/paletteMood/breakRule` 换成 `focus/paletteMood/weight/whitespace`（不再引导「找破格」），老键留成 `LEGACY_CUE_KEYS` 只读兼容——老库里攒的条目照旧读得出、渲染得出，不会因为改版变成垃圾。`SEARCH_RULES` 新增任务语境参数：从 `Requirement.md` 摘目标/受众/气质三段喂进去，让搜索贴着这次的任务走，而不是只按载体搜。摘不到就整段不给，绝不编。
+
+**测试**：`tests/aesthetic.test.mjs`（114 → 115 条）、`tests/contrast-and-craft.test.mjs`、`tests/whitespace.test.mjs`、`tests/vision-qa.test.mjs`。
+
+### 9. 时间预算与返工策略：加了三道止损，但一个都没写进文档
+
+**为什么**：第 1～6 条修的是「哪一步做错了」，这一条修的是「做对了也做不完」。实测那个 10.63 小时的项目里，第 4 阶反复返工把时间烧光——每一轮都合规，每一轮都没结果。三道闸是这么加的：
+
+- `stageHardTimeoutMs`：单阶硬墙钟。原来的 `stageTimeoutMs` 有个特性——**有工具在跑就不记账**（长命令要能活下来），于是「一直跑脚本」这条路绕过了所有超时；
+- `maxReworkTimeRatio`：返工累计耗时不得超过初版实施的 50%，防止返工内耗倒挂；
+- `maxTotalMinutes`：整轮总时长预算，到点且硬判据过、无未闭环 P0 时**体面收口**（剩余项记为可接受风险交付），否则停机交人。
+
+三个键在 `config/defaults.mjs` / `config/schema.mjs` / `cordis.patch.yml` 三处都加了，`NON_NEGATIVE_FLOAT_SETTINGS` 也补上了两个小数键，`reworkPolicy` 进了枚举校验。**但 README 的配置表一个字没提，CHANGELOG 也没写，只有 `v100-efficiency-and-guards.test.mjs` 里顺带用到了 `reworkPolicy`。** 用户打开文档根本不知道有这三道闸，默认值 `maxTotalMinutes: 60` 更是会让长任务在第 60 分钟被静悄悄收口而不知道去哪改。
+
+**实锤**：
+```
+加之前：grep maxTotalMinutes README.md docs/FEATURES.md CHANGELOG.md → 0 命中
+加之后：README 配置表四行，CHANGELOG 本节，tests 里 4 条（含一条反向：0 = 不限不得误触发）
+时间预算闸实跑：outcome=passed rework=0 timeBudgetReached=true
+              verdict="FAIL（1 条没闭环）（时间预算收口：硬判据全过 + 无未闭环 P0，按当前最优版本交付）"
+```
+
+**改了什么**：README 配置表补四行（`stageHardTimeoutMs` / `reworkPolicy` / `maxTotalMinutes` / `maxReworkTimeRatio`），每个都写清默认值、单位、和「0 = 不限」；`tests/v100-efficiency-and-guards.test.mjs` 补两条端到端——效率3 验到点真的体面收口（`timeBudgetReached=true`、`rework=0`、不再起第二个实施子会话），效率4 验 `0 = 不限` 不误触发（照常返工一次）。
+
+**测试**：`tests/v100-efficiency-and-guards.test.mjs`（10 → 12 条，两条都做过反向验证：把 `maxTotalMinutes` 改回 0，效率3 立刻变红）。
+
+### 10. 测试跑完在 `%TEMP%` 里堆垃圾：2651 个目录，跨了一周
+
+**为什么**：测试用 `mkdtemp` 在系统临时目录里建工作区，一部分建完没删。53 个测试文件共 163 处 `mkdtemp`，而 `rm(` 只有 140 处。差额不是「可能漏」，是**真的一直在漏**：2026-12-14 查 `%TEMP%` 时堆了 2651 个 `pf-*` 目录（约 5.7 MB），最早的可追溯到 12-11。跑一次全量就多几十个。
+
+这类泄漏的麻烦在于**没有任何症状**：测试全绿、退出码 0，只是临时目录一直涨。没人会天天去翻 `%TEMP%`，所以它只会一直涨到自己被发现。
+
+**实锤**（逐套单独跑，比对跑前跑后 `%TEMP%\pf-*` 的数量）：
+```
+aesthetic.test.mjs      新增 5 个 -> pf-lib-migrate-WGZO6l, pf-lib-Sktpp0, pf-lib2-X5dVVV, pf-many-cdysnG, pf-preview-7xTjeu
+domains.test.mjs        新增 3 个 -> pf-domains-AZ3sHM, pf-domains-bad-x74H5b, pf-domains-re-rly2bE
+flow-gate.test.mjs      新增 3 个 -> pf-ensure-KUVYfb, pf-ensure2-eTynzM, pf-ensure3-TiamrY
+no-check-run.test.mjs   新增 1 个 -> pf-nocheck-home-WvdcT4
+atomic-write.test.mjs   新增 0 个（这套本来就是干净的）
+```
+
+**为什么修法不是「逐个补 `finally`」**：补 `finally` 靠人盯着，今天补完明天加一套新测试照样漏；而且这几套的断言是「中途 `return` 结果」的写法（`checkAsync` 里直接 return），`finally` 根本挂不上去。
+
+**改了什么**，两层：
+
+1. `tests/paths.mjs` 新增 `tmpDirNames()` / `sweepTmpDirs(before)`：按**快照差集**删掉这一轮新冒出来的 `pf-*`。不扫描全部——并发跑的另一套、用户自己放在 `%TEMP%` 里的东西都不碰。删失败一律吞掉（Windows 上偶发 EBUSY，清不掉不是测试失败）。
+2. `tests/run-all.mjs` 每跑完一套调一次 `sweepTmpDirs(before)`，`before` 在起子进程之前取。
+
+同时把这四个真漏的文件补上自清：`aesthetic` / `domains` / `flow-gate` / `no-check-run` 收尾都调 `sweepTmpDirs(tmpBefore)`——**兜底是安全网，不是放任不管的理由**，单跑一个文件时 run-all 的网不在，得自己收。
+
+**测试**：`tests/tmp-cleanup.test.mjs`（新增 7 条）。三处都做过反向验证：
+
+```
+A 把 sweepTmpDirs 改成空操作        → 红 2 条（兜底行为 + 真起子进程那条）
+B 把 run-all 里那句调用换成 swept: 0 → 红 1 条（接线那条）
+C 把 aesthetic 的收尾清理删掉        → 红 1 条（「自己就会清」那条）
+恢复后 exit=0
+```
+
+B 那次一开始是绿的——因为接线断言只匹配了 `sweepTmpDirs` 这个字符串，import 在就算过。这是典型的「断言看着严、实际拦不住」，改成钉死 `swept: sweepTmpDirs(before)` 这个调用形态 + 检查实现体里真的有 `rmSync(` 才拦住。**反向验证的价值就在这儿：它把一条假装在验的断言揪了出来。**
+
+### 测试
+
+- `node tests/run-all.mjs`：96 套全过（新增 `tests/assertions-schema.test.mjs`、`tests/qa-tmp.test.mjs`、`tests/vision-qa.test.mjs`、`tests/v100-efficiency-and-guards.test.mjs`、`tests/cost-accumulate.test.mjs`、`tests/cost-resume-e2e.test.mjs`、`tests/tmp-cleanup.test.mjs`）。
+- `node scripts/check-arch.mjs`、`node bench/run.mjs`、`node scripts/check-pack.mjs`、`node scripts/typecheck.mjs`、`biome lint`、`biome format` 全过。
 
 ## [0.17.2] - 2026-12-13
 

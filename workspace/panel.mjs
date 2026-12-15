@@ -133,6 +133,32 @@ export async function listFiles(dir, limit = 60) {
   return found.slice(0, limit)
 }
 
+/**
+ * 预览图里优先喂哪一张。
+ *
+ * 只喂 3 张是硬约束（8 张 922KB 的图 base64 之后 1.2MB，请求会被直接拒掉），
+ * 21 页的项目按文件名序前 3 张全是开头那几页——封面、目录、第一幕，
+ * 而中段裁断、末页占位符根本看不到。
+ *
+ * 所以先找总览拼图：`contact_sheet.*` 那种一张里排了全部页面的图。
+ * 一张就把 21 页都带进来了，剩下两张名额留给首尾，覆盖面最大。
+ * 找不到就按原顺序——不能因为没拼图就少喂。
+ *
+ * @param {string[]} names 目录里的媒体文件名（已排序）
+ * @returns {string[]} 重排后的顺序
+ */
+export function orderPreviewNames(names) {
+  const list = Array.isArray(names) ? names.filter(name => typeof name === 'string') : []
+  const sheet = list.filter(name => /^contact[-_ ]?sheet\./iu.test(name))
+  if (sheet.length === 0) return list
+  const rest = list.filter(name => !sheet.includes(name))
+  // 首尾各一张：末页通常放署名和验收清单，最容易被「预览没看」漏掉。
+  const tail = rest.length <= 1 ? [] : [rest[rest.length - 1]]
+  const head = rest.slice(0, Math.max(0, 1))
+  const ordered = [...sheet, ...head, ...tail]
+  return [...new Set(ordered)]
+}
+
 export async function previewImageParts(cwd, project, limit = 8, budgetBytes = 6 * 1024 * 1024) {
   // 提示词让子会话导出到「项目目录下的 preview/」，也就是 cwd/preview。
   // 之前这里读的是 stateDir(cwd, project) —— 那是 .project-flow/<项目>/，
@@ -157,6 +183,8 @@ export async function collectPreviewParts(dir, limit = 8, budgetBytes = 6 * 1024
     return { parts: [], note: '没有预览图' }
   }
   names.sort()
+  // 总览拼图排第一（见 orderPreviewNames 的注释）：它一张覆盖全部页面。
+  names = orderPreviewNames(names)
   const parts = []
   let bytes = 0
   let skipped = 0

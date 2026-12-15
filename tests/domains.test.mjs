@@ -9,6 +9,11 @@
  * 3. 坏文件不会让插件起不来，但要被指名报出来
  */
 import { readFile, readdir, writeFile, mkdtemp } from 'node:fs/promises'
+import { sweepTmpDirs, tmpDirNames } from './paths.mjs'
+
+// 这一套建了 3 个临时目录（正常库、坏文件、特殊字符）。以前一个没删，
+// 跑一次就在 %TEMP% 下留 3 个。收尾统一清掉。
+const tmpBefore = tmpDirNames()
 import { pathToFileURL } from 'node:url'
 import { sibling } from './paths.mjs'
 import { join } from 'node:path'
@@ -238,4 +243,6 @@ for (const r of results) {
   if (!r.ok) failed += 1
 }
 console.log(`\n${results.length - failed}/${results.length} 通过`)
+// 单跑这个文件时 run-all 的兜底不在，自己把这一套建的临时目录清掉。
+sweepTmpDirs(tmpBefore)
 process.exit(failed === 0 ? 0 : 1)

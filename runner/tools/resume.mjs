@@ -69,7 +69,11 @@ export function create(ctx, rt) {
           note: { type: 'string' },
           evidence: { type: 'string' },
           evidenceDigest: { type: 'string' },
-          assertions: { type: 'object', additionalProperties: true },
+          // 同上（见 run.mjs 里同一字段的长注释）：assertionSummary 在第 4 阶跑完
+          // 之前是 null，那是「还没验」的语义，不是空对象。宿主只认单 type 字符串，
+          // 所以这里也只能用 oneOf 写两态，否则在第 4 阶之前停下时整次续跑的结果
+          // 会被 schema 校验丢掉。
+          assertions: { oneOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }] },
           // 流水会带出验收三态、改动计数和外部测试明细，不声明就会被宿主
           // 判成「返回了未声明的字段」，整次续跑的结果被丢掉。
           verification: { type: 'string' },
