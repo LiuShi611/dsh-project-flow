@@ -252,35 +252,48 @@ test('report：没有 .project-flow 时说清要指定哪个项目', () => {
   })
 })
 
-test('report：默认输出 markdown，结论在第一行', () => {
+test('report：默认输出 markdown，结论在第一行（test_failed → 退出码 1）', () => {
   scratch(dir => {
     writeEvidence(dir, 'demo', EV)
     const result = run(['report', '--project', 'demo'], dir)
-    assert.equal(result.code, 0)
+    // EV 是 test_failed：0.18.5 起 report 按结论给退出码（A8），不再恒 0
+    assert.equal(result.code, 1)
     assert.match(result.out, /^# 交付报告：demo/mu)
     assert.match(result.out, /测试未通过/u)
   })
 })
 
-test('report --format json 吐的就是证据包本身', () => {
+test('report --format json 吐的就是证据包本身（test_failed → 退出码 1）', () => {
   scratch(dir => {
     writeEvidence(dir, 'demo', EV)
     const result = run(['report', '--project', 'demo', '--format', 'json'], dir)
-    assert.equal(result.code, 0)
+    assert.equal(result.code, 1)
     const parsed = JSON.parse(result.out)
     assert.equal(parsed.project, 'demo')
     assert.equal(parsed.requirement_met, false)
   })
 })
 
-test('report --format html --out 真的落盘', () => {
+test('report --format html --out 真的落盘（test_failed → 退出码 1）', () => {
   scratch(dir => {
     writeEvidence(dir, 'demo', EV)
     const result = run(['report', '--project', 'demo', '--format', 'html', '--out', 'r.html'], dir)
-    assert.equal(result.code, 0)
+    assert.equal(result.code, 1)
     const html = readFileSync(join(dir, 'r.html'), 'utf8')
     assert.match(html, /^<!doctype html>/u)
     assert.match(result.out, /写好了/u)
+  })
+})
+
+test('report：结论 verified 时退出码 0（不是一律 1）', () => {
+  scratch(dir => {
+    writeEvidence(dir, 'demo', {
+      ...EV,
+      requirement_met: true,
+      requirement_source: { ...EV.requirement_source, exit_code: 0 },
+    })
+    const result = run(['report', '--project', 'demo'], dir)
+    assert.equal(result.code, 0, `verified 的 report 该 exit 0：${result.err}`)
   })
 })
 

@@ -42,8 +42,8 @@ import { createPipeline } from '../runner/pipeline.mjs'
 import { createCodexCtx, findCodexBinary } from '../host/codex.mjs'
 import { Watchdog } from '../watchdog.mjs'
 import { exitCodeOf, report } from './receipt.mjs'
-import { renderHtml, renderMarkdown } from './report.mjs'
-import { stateDir, stripBom } from '../shared/util.mjs'
+import { conclusionOf, renderHtml, renderMarkdown } from './report.mjs'
+import { projectNameProblem, stateDir, stripBom } from '../shared/util.mjs'
 import { normalizeLocale } from '../shared/i18n/index.mjs'
 
 const SANDBOX_MODES = ['read-only', 'workspace-write', 'danger-full-access']
@@ -254,10 +254,40 @@ report 的选项
   --cwd <目录>       工作目录，默认当前目录
 
 report 只读证据包（Completion_Evidence.json）和 state.json，不改任何东西。
+report 的退出码跟报告结论走：结论是「测试未通过」返回 1，其余返回 0。
 `
   process.stdout.write(text)
   process.exit(code)
 }
+
+/**
+ * 已知参数表。不在表里的 `--xxx` 一律报用法错误（exit 2）。
+ *
+ * 以前未知 flag 被静默接受：`report --nosuchflag x` 正常渲染还 exit 0——
+ * 用户以为某个开关生效了，其实什么都没发生。带不带值表现还不一样。
+ */
+const BOOLEAN_FLAGS = new Set([
+  'dry-run',
+  'help',
+  'force',
+  'allow-unverified',
+  'strict-verification',
+  'no-strict-verification',
+  'strict-eval',
+  'no-strict-eval',
+])
+const VALUE_FLAGS = new Set([
+  'spec',
+  'cwd',
+  'project',
+  'model',
+  'sandbox',
+  'mode',
+  'lang',
+  'max-rework',
+  'format',
+  'out',
+])
 
 function parseArgs(argv) {
   const out = { _: [] }
@@ -268,27 +298,29 @@ function parseArgs(argv) {
       continue
     }
     const key = token.slice(2)
-    if (
-      key === 'dry-run' ||
-      key === 'help' ||
-      key === 'force' ||
-      key === 'allow-unverified' ||
-      key === 'strict-verification' ||
-      key === 'no-strict-verification' ||
-      key === 'strict-eval' ||
-      key === 'no-strict-eval'
-    ) {
+    if (BOOLEAN_FLAGS.has(key)) {
       out[key] = true
       continue
     }
+    if (!VALUE_FLAGS.has(key)) {
+      throw new UsageError(`不认识的选项：--${key}`)
+    }
     const value = argv[i + 1]
     if (value === undefined || value.startsWith('--')) {
-      throw new Error(`--${key} 后面缺一个值`)
+      throw new UsageError(`--${key} 后面缺一个值`)
     }
     out[key] = value
     i += 1
   }
   return out
+}
+
+/** 用法错误（exit 2），跟运行时失败的 exit 1 分开。 */
+class UsageError extends Error {
+  constructor(message) {
+    super(message)
+    this.name = 'UsageError'
+  }
 }
 
 function readSpec(path) {
@@ -305,16 +337,28 @@ function readSpec(path) {
   if (typeof spec?.intent !== 'string' || spec.intent.trim() === '') {
     throw new Error('任务书缺 intent：一句话说明这次要做什么，没有它后面全是猜')
   }
+  if (spec.requirements !== undefined && !Array.isArray(spec.requirements)) {
+    throw new Error(
+      `任务书里 requirements 要是数组（一条要求一个字符串），收到的是 ${typeof spec.requirements}：` +
+        `${JSON.stringify(spec.requirements)}`,
+    )
+  }
   const requirements = Array.isArray(spec.requirements)
     ? spec.requirements.filter(line => typeof line === 'string' && line.trim() !== '')
     : []
   if (requirements.length === 0) {
     throw new Error('任务书里 requirements 是空的：一条要求都没有，验收无从谈起')
   }
+  if (spec.checks !== undefined && !Array.isArray(spec.checks)) {
+    throw new Error(
+      `任务书里 checks 要是数组（[{ "req": 1, "check": "…" }]），收到的是 ${typeof spec.checks}。` +
+        '写成对象会被静默丢掉，所以这里直接报错。',
+    )
+  }
   return {
     intent: spec.intent.trim(),
     requirements,
-    checks: Array.isArray(spec.checks) ? spec.checks : [],
+    checks: spec.checks ?? [],
     constraints: typeof spec.constraints === 'string' ? spec.constraints : '',
     forbidden: Array.isArray(spec.forbidden) ? spec.forbidden : [],
     mode: spec.deliveryMode ?? spec.mode,
@@ -396,7 +440,16 @@ function classifyError(error) {
   if (/exit code|退出码/iu.test(text)) {
     return { kind: '命令跑挂了', next: '看那条命令自己的输出，先把命令单独跑通再说。' }
   }
-  return { kind: '没归类', next: '把下面这段堆栈贴到 issues 里，标一下系统。' }
+  if (/任务书|task\.json|requirements|intent|checks/u.test(text)) {
+    return {
+      kind: '任务书有问题',
+      next: '照上面的提示改 task.json，再跑一次 flow run --dry-run 确认。',
+    }
+  }
+  return {
+    kind: '没归类',
+    next: '把上面这条报错原文贴到 issues 里，标一下系统；加 FLOW_DEBUG=1 再跑一次能拿到堆栈。',
+  }
 }
 
 // ── doctor ────────────────────────────────────────────────
@@ -589,6 +642,11 @@ async function cmdRun(args) {
   }
 
   const project = typeof args.project === 'string' && args.project !== '' ? args.project : basename(cwd)
+  const projectProblem = projectNameProblem(project)
+  if (projectProblem !== '') {
+    process.stderr.write(`项目名有问题：${projectProblem}\n用 --project <名字> 换一个只含单层名字的项目简称。\n`)
+    process.exit(2)
+  }
 
   const spec = readSpec(specPath)
 
@@ -892,6 +950,11 @@ function cmdReport(args) {
     process.stderr.write(`不知道要看哪个项目。用 --project <名字> 指定。\n${list}\n`)
     process.exit(2)
   }
+  const projectProblem = projectNameProblem(picked.project)
+  if (projectProblem !== '') {
+    process.stderr.write(`项目名有问题：${projectProblem}\n用 --project <名字> 换一个只含单层名字的项目简称。\n`)
+    process.exit(2)
+  }
 
   const dir = stateDir(cwd, picked.project)
   const evidence = readJsonFile(join(dir, 'Completion_Evidence.json'))
@@ -927,13 +990,26 @@ function cmdReport(args) {
       process.exit(2)
     }
     process.stdout.write(`${target} 写好了（${formatRaw}，${text.length} 字符）\n`)
-    return
+  } else {
+    process.stdout.write(text)
   }
-  process.stdout.write(text)
+  // 报告本身的结论也映射到退出码：test_failed → 1，其余（verified / unverified）→ 0。
+  // 以前 report 永远 exit 0，CI 里拿它当门禁会永远绿。
+  const conclusionKey = conclusionOf(evidence, { locale: meta.locale }).key
+  process.exit(conclusionKey === 'test_failed' ? 1 : 0)
 }
 
 async function main() {
-  const args = parseArgs(process.argv.slice(2))
+  let args
+  try {
+    args = parseArgs(process.argv.slice(2))
+  } catch (error) {
+    if (error instanceof UsageError) {
+      process.stderr.write(`${error.message}\n\n-h 看用法\n`)
+      process.exit(2)
+    }
+    throw error
+  }
   if (args.help === true) usage(0)
   // 参数校验放在最前面：任何子命令都先过这道。
   //

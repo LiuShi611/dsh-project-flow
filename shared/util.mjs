@@ -2,7 +2,7 @@
  * 小工具：时间、原子写、错误取信、YAML 标量、段落切片。没有业务含义。
  */
 import { writeFile, rename, rm, readFile, stat } from 'node:fs/promises'
-import { join, isAbsolute, resolve, sep } from 'node:path'
+import { join, isAbsolute, resolve, sep, relative } from 'node:path'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { DEFAULT_CHECK_TAIL_CHARS } from './constants.mjs'
@@ -123,11 +123,38 @@ export function textOf(output) {
  * 的语义了。窗口从上一个块的结束位置起算，避免把结论块的正文算进引导语里
  * （「结论 FAIL」这几个字出现在上一块里，不该让下一块被误判成示例）。
  */
+/**
+ * 项目名是不是一个能安全拼进 `.project-flow/<项目>/` 的单层目录名。
+ *
+ * 返回 '' 表示没问题，否则是一句人话。不限定成纯 ASCII：中文目录名在 CLI 上
+ * 是合法的默认项目名，拦掉只会让 `flow run` 在中文工作目录里用不了。
+ * 真正要堵的是路径语义——目录分隔符、盘符冒号、控制字符和控制整个路径的
+ * `.` / `..`。
+ */
+export function projectNameProblem(project) {
+  if (typeof project !== 'string' || project.trim() === '') {
+    return '项目名不能是空的。用一个小写加连字符的简称，比如 my-site。'
+  }
+  const name = project
+  if (name !== name.trim()) return `项目名「${project}」前后不能有空白。去掉空白再试。`
+  if (name === '.' || name === '..') return `项目名「${name}」不能是相对路径。换一个小写加连字符的简称。`
+  if (name.includes('/') || name.includes('\\') || name.includes(':')) {
+    return `项目名「${name}」里不能有斜杠或冒号，它只是一个目录名。换一个，比如 my-site。`
+  }
+  if (/[\u0000-\u001f]/u.test(name)) return '项目名里不能有控制字符。换一个小写加连字符的简称。'
+  if (name.length > 128) return '项目名太长了（最多 128 个字符）。换一个短一点的。'
+  return ''
+}
+
 const EXAMPLE_HINT =
-  /(示例|样例|例子|格式参考|输出格式|格式说明|这样写|照这个格式|长这样|模板|example|e\.g\.|sample|format)/iu
+  /(示例|样例|例子|格式参考|输出格式|格式说明|格式示例|按这个格式|照这个格式|这样写|长这样|模板\s*[:：]|格式模板|\bformat\s*:|\bexample\s*:|\be\.g\.|\bsample\s*:)/iu
 
 function looksLikeExample(text, blockStart, floorAt) {
-  const from = Math.max(floorAt, blockStart - 200)
+  // 窗口 80 字符：引导语就是紧挨着这个块的一句话。以前是 200 且关键词含裸「模板」
+  // 「format」，于是正文里「检查项：命名、注释、模板一致性」这种正常结论前的一行
+  // 就能把真 PASS 块判成示例整段丢掉（0.18.5 报告 A5）。收窄后只认真正的引导语：
+  // 「示例：」「输出格式参考：」「下次按这个格式来：」「format:」这类。
+  const from = Math.max(floorAt, blockStart - 80)
   const lead = text.slice(from, blockStart)
   return EXAMPLE_HINT.test(lead)
 }
@@ -646,7 +673,16 @@ export function normalizeIssueText(value) {
 }
 
 export function stateDir(cwd, project) {
-  return join(cwd, '.project-flow', project)
+  const problem = projectNameProblem(project)
+  if (problem !== '') throw new Error(problem)
+  const base = join(cwd, '.project-flow')
+  const dir = join(base, project)
+  // 双保险：即使上面的规则将来被改松，解析后也必须还在 .project-flow 里面。
+  const rel = relative(base, dir)
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`项目名「${project}」会把产物写进 .project-flow 之外，拒绝。`)
+  }
+  return dir
 }
 
 /**

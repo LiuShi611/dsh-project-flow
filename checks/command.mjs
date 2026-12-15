@@ -446,10 +446,54 @@ function pathVerdict(rawFile) {
   return `命令带了路径，且不在 PATH 或 node 所在目录内：${rawFile}`
 }
 
+/**
+ * 词法上属于 shell 的元字符，出现在引号外就不能当普通参数。
+ *
+ * `execFile` 不走 shell，所以这些符号不会真的被解释——后果不是「越权执行」，
+ * 而是**命令被静默截断**：`node ok.mjs && node fail.mjs` 里后半段被当成
+ * 普通 argv 传给第一个 node，ok 退出 0 就记成了 PASS，fail.mjs 根本没跑。
+ * 假 PASS 比报错危险，所以这里直接拒，让人拆成多条 check 或写进 package.json。
+ */
+function shellMetaReason(cmd) {
+  const text = typeof cmd === 'string' ? cmd : ''
+  let quote = ''
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if (quote !== '') {
+      if (quote === '"' && ch === '\\') {
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = ''
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (ch === '&' || ch === '|' || ch === ';' || ch === '>' || ch === '<') {
+      const pair = ch === '&' || ch === '|' ? text[i + 1] === ch : text[i + 1] === ch
+      return `不支持复合命令或重定向（引号外出现「${pair ? ch + ch : ch}」）：把命令拆成多条 check，或写进 package.json scripts`
+    }
+    if (ch === '`') {
+      return '不支持命令替换（引号外出现反引号）：把命令拆成多条 check，或写进 package.json scripts'
+    }
+    if (ch === '$' && text[i + 1] === '(') {
+      return '不支持命令替换（引号外出现 $( ）：把命令拆成多条 check，或写进 package.json scripts'
+    }
+    if (ch === '*' || ch === '?') {
+      return `不支持通配符（引号外出现「${ch}」）：命令不经过 shell，通配符不会被展开`
+    }
+  }
+  return ''
+}
+
 export function checkDenial(cmd, allowed, options = {}) {
   const list = Array.isArray(allowed) ? allowed : DEFAULT_ALLOWED_COMMANDS
   if (typeof cmd !== 'string' || cmd.trim() === '') return { denied: true, reason: 'check 是空的' }
   if (/[\r\n\0]/u.test(cmd)) return { denied: true, reason: 'check 命令里不能包含换行或空字符' }
+  const metaReason = shellMetaReason(cmd)
+  if (metaReason !== '') return { denied: true, reason: metaReason }
   const { tokens, unclosedQuote } = tokenizeCommandStrict(cmd)
   if (unclosedQuote) return { denied: true, reason: 'check 命令里有未闭合的引号' }
   const name = commandNameOf(tokens[0] ?? '')

@@ -29,7 +29,8 @@
 
 配置项 `checkAllowedCommands` 只能往上加，不能减。能减的话，把默认那九条删光就等于把判据又交回模型嘴里了。
 
-命令走 `execFile` 不过 shell，所以 `;`、`|`、`&&` 只是普通参数。白名单比的是命令首 token 的 basename——`C:\tools\node.exe` 认成 `node`。
+命令走 `execFile` 不过 shell；0.18.5 起引号外出现 `; | & > < \` $( * ?` 一律记 `denied`
+（以前只是普通参数，后半段静默没跑却记 PASS）。白名单比的是命令首 token 的 basename——`C:\tools\node.exe` 认成 `node`。
 
 ## 门禁细节
 

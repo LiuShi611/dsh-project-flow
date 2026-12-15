@@ -94,9 +94,44 @@ export function requirementBodyFingerprint(text) {
   return createHash('sha256').update(normalized, 'utf8').digest('hex')
 }
 
+/**
+ * 把 requirements 与 checks 合成每条要求的判据表。
+ *
+ * 0.18.5 起 checks 写错不再静默吞掉（报告 A3/A4）：
+ *   · checks 不是数组（有人按 YAML 直觉写成对象）→ 抛错，不再变成「0 条判据」还 exit 0
+ *   · req 不是 1..N 的整数、重复、check 是空串或非字符串 → 抛错，不再被 find 丢掉
+ */
 export function buildCheckEntries(requirements, checks) {
   const list = Array.isArray(requirements) ? requirements : []
+  if (checks !== undefined && checks !== null && !Array.isArray(checks)) {
+    throw new Error(
+      `task.json 的 checks 要是数组（[{ "req": 1, "check": "…" }]），收到的是 ${typeof checks}。` +
+        '按对象写会被静默丢掉，所以这里直接报错。',
+    )
+  }
   const extra = Array.isArray(checks) ? checks : []
+  const seen = new Set()
+  for (const [index, item] of extra.entries()) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`checks[${index}] 要是一个对象 { "req": 1, "check": "…" }，收到的是 ${JSON.stringify(item)}。`)
+    }
+    const reqText = typeof item.req === 'number' ? item.req : Number(item.req)
+    if (!Number.isInteger(reqText) || String(item.req).trim() === '') {
+      throw new Error(`checks[${index}].req 要是从 1 开始的整数，收到的是 ${JSON.stringify(item.req)}。`)
+    }
+    if (reqText < 1 || reqText > list.length) {
+      throw new Error(
+        `checks[${index}].req 是 ${reqText}，但只有 ${list.length} 条 requirements（合法范围 1..${list.length}）。`,
+      )
+    }
+    if (seen.has(reqText)) {
+      throw new Error(`checks 里第 ${reqText} 条要求重复写了多条判据；一条要求只认一条 check，请合并成一条命令。`)
+    }
+    seen.add(reqText)
+    if (typeof item.check !== 'string' || item.check.trim() === '') {
+      throw new Error(`checks[${index}].check 要是非空字符串，收到的是 ${JSON.stringify(item.check)}。`)
+    }
+  }
   return list.map((line, index) => {
     const text = typeof line === 'string' ? line : String(line ?? '')
     const inline = /(?:\r?\n|\s*\|\|\s*)\s*check\s*:\s*([\s\S]+)$/u.exec(text)

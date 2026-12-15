@@ -2,7 +2,7 @@
 
 一页看全。分三类：**明确的限制**（设计如此，不会改）、**已知的洞**（知道，还没修）、**没验过的**（不知道会不会出问题）。
 
-版本 0.18.0，2026-12-15。
+版本 0.18.5，2026-12-15。
 
 ---
 
@@ -100,9 +100,9 @@ git 也只放行九个只读子命令。细节见 [CHECKS.md](CHECKS.md#非-stri
 | `runner/tools/run.mjs: create` | 360 |
 | `runner/tools/rollback.mjs: create` | 320 |
 | `issues/issue.mjs: mergeIssueRounds` | 318 |
+| `bin/flow.mjs: cmdRun` | 275 |
 | `host/codex.mjs: createCodexCtx` | 273 |
 | `runner/stage.mjs: attemptOnce` | 272 |
-| `bin/flow.mjs: cmdRun` | 270 |
 | `runner/tools/execute-run.mjs: createExecuteRun` | 261 |
 
 **0.16.2 换了两个名字**：`bin/flow.mjs: cmdRun` 从 268 涨到 281（新增了参数校验和恒真判据两道闸），把 `runner/stage.mjs: attemptOnce`（235）挤出了前十。这次涨的是真加进去的检查，不是顺手堆的代码——`validateArgs` 和恒真预检都抽成了独立函数，`cmdRun` 里只剩调用。
@@ -132,6 +132,8 @@ git 也只放行九个只读子命令。细节见 [CHECKS.md](CHECKS.md#非-stri
 `issues/issue.mjs: mergeIssueRounds` 255、`runner/stage.mjs: attemptOnce` 235 都没动。
 
 2026-12-13 那几个补丁批（0.17.0–0.17.2）又动了榜上两行：`commands/slash.mjs: createSlash` 889→903（`/flow` 里补了「配了绝对 flowRoot 但目录还没建」的 mkdir 与错误分支）、`runner/tools/run.mjs: create` 335→349（同样的 mkdir，外加判 `moved` 而不是 `created`）。两处都是真加进去的分支，不是重排。
+
+2026-12-15 0.18.5 修检测报告时：`bin/flow.mjs: cmdRun` 270→275（`--project` 越界校验 + 报错退出 2），重新进前十，把 `runner/tools/run.mjs: create`（360）以外的那行挤下去的是 `host/codex.mjs: createCodexCtx`（273）没变——它一直在榜上，这次只是 `cmdRun` 从第 9 位挪到第 7 位。实际变动只有这一行数字。
 
 ### 返工上限用尽但质检判了 PASS，仍会停机
 

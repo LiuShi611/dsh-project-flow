@@ -165,6 +165,7 @@ const SUITES = [
   ['0.18.0 assertions 允许 null', 'assertions-schema.test.mjs'],
   ['0.18.0 质检受控探测区', 'qa-tmp.test.mjs'],
   ['0.18.0 视觉质检与审美锚点', 'vision-qa.test.mjs'],
+  ['0.18.5 检测报告核实问题', 'v0185-fixes.test.mjs'],
   ['1.0.0 运行修复与效率止损', 'v100-efficiency-and-guards.test.mjs'],
   // 测试自己不能留垃圾。这套盯的是「跑完 %TEMP% 里还剩不剩 pf-*」——
   // 2026-12-14 查到堆了 2651 个（约 5.7 MB，最早到 12-11），而它没有任何症状：

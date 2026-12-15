@@ -4,6 +4,117 @@ dsh-project-flow 的版本变更。版本号遵循语义化版本。
 
 这里放当前主版本线（0.18.x）的完整记录。上一代往下的 28 个版本在 源码仓库的 `docs/CHANGELOG_ARCHIVE.md`（不打进 npm 包），按版本号搜。
 
+## [0.18.5] - 2026-12-15
+
+0.18.0 发布后有一份外部检测报告，逐条对着源码和 zip 实测：**A1（复合命令只验前半段）真是假 PASS 级别的洞**，A2–A8 和 B2 也都属实（B1、反斜杠路径、54 套三处不实，未纳入）。这一版按实测结果把成立的缺陷一次修掉，修完再封板。是补丁号，因为判定口径没有变宽也没变窄——只是把原本就该拒绝的输入改成拒绝、原本被吞掉的错改成报错。
+
+### 1. 复合命令只跑前半段，整条判据记成 PASS
+
+**为什么**：`checks/command.mjs` 用 `execFile(shell:false)` 起进程，而 `tokenizeCommandStrict` 只按空白切词，`&&`、`||`、`|`、`;`、`>` 被当成普通 argv 传给第一个程序。于是 `node ok.mjs && node fail.mjs` 里的 `fail.mjs` **从未执行**，`ok.mjs` 退出 0，这条判据记 PASS。这是「退出码说了算」这个立身之本上最危险的一类错：假 PASS。
+
+**实锤**：
+```
+改前：
+  checkDenial("node ok.mjs && node fail.mjs", allowed) => { denied: false, args: ["ok.mjs","&&","node","fail.mjs"] }
+  实际只执行 node ok.mjs → exit 0 → PASS
+  "node ok.mjs | node fail.mjs" 同样放行
+改后：
+  denied: true，理由「不支持复合命令或重定向（引号外出现「&&」）…」
+```
+
+**改了什么**：`checks/command.mjs` 的 `checkDenial` 开头走一遍 `shellMetaReason`：在**引号外**扫到 `& | ; > <`、反引号、`$(`、`*`、`?` 就直接 `denied`，文案说明「拆成多条 check 或写进 package.json scripts」。引号里的 `&&`、`|`、`;` 仍算参数内容，不误伤 `node -e "a && b"` 和 `git log --format="a|b"`。没有新增白名单门禁，也没有碰 `execFile` 本身。
+
+**测试**：`tests/v0185-fixes.test.mjs`（新增 16 条，A1 占 3 条：9 种复合/重定向写法全拒、引号内不误伤、普通命令照旧放行）。反向验证过：把 `shellMetaReason` 的调用去掉，A1 那几条立刻转红。
+
+### 2. 项目名未清洗，`stateDir` 可把产物写到 `.project-flow` 之外
+
+**为什么**：`shared/util.mjs` 的 `stateDir(cwd, project)` 直接 `join(cwd, '.project-flow', project)`；CLI 的 `flow run --project ../../escaped` 没有校验，会把 `state.json`、日志、快照全写到工作区外。DSH 侧工具用了 `assertProjectName`，CLI 这条路上没有。
+
+**实锤**：
+```
+改前：stateDir("/tmp/pfprobe", "../../escaped") => "/tmp/escaped"
+改后：抛错「项目名「../../escaped」里不能有斜杠或冒号…」
+CLI：flow run --dry-run --project ../../escaped => exit 2，stderr 点明项目名有问题
+```
+
+**改了什么**：`shared/util.mjs` 新增 `projectNameProblem(project)`（空名、首尾空白、`.`/`..`、`/ \ :`、控制字符、超长）；`stateDir` 先调它，再对 `join` 结果做一次 `relative` 复核，确保仍落在 `.project-flow` 内。`workspace/paths.mjs` 的 `assertProjectName` 改成复用同一个函数，去掉两份规则漂移；CLI 的 `cmdRun` 和 `cmdReport` 在拼路径前用 `projectNameProblem` 报 exit 2。
+
+**测试**：`tests/v0185-fixes.test.mjs` 中 A2 三条（`stateDir` 7 种坏名字、CLI `run`、CLI `report`）。
+
+### 3. task.json 的 `checks` / `req` 写错被静默吞掉
+
+**为什么**：`checks/requirement.mjs` 的 `buildCheckEntries` 开头 `Array.isArray(checks) ? checks : []`。有人按 YAML 直觉把 `checks` 写成对象（`{"req":1,"check":"node a.mjs"}`），整段判据静默变成 0 条，`flow run --dry-run` 还 exit 0 说「环境没问题」。`req` 写 0、写越界、重复，也都被 `extra.find` 静默丢掉。
+
+**实锤**：
+```
+改前：checks 是对象 → buildCheckEntries 返回 [{req:1,cmd:'',expectExit:0}]
+      flow run --dry-run → 「要求 1 条，有判据 0 条」…「环境没问题」 exit 0
+改后：抛错「task.json 的 checks 要是数组…」，dry-run exit 1 并点名字段
+      checks:[{req:0,…}] / req:9 / 重复 req:1 / check:"   " 均抛错
+```
+
+**改了什么**：`buildCheckEntries` 先校验形状：`checks` 不是数组（非 undefined/null）直接抛；每项必须是对象，`req` 必须是 1..N 的整数且不重复，`check` 必须是非空字符串。`bin/flow.mjs` 的 `readSpec` 同步加形状校验：`checks` 非数组报错，`requirements` 非数组时点明「要是数组」而不是含糊说「requirements 是空的」。
+
+**测试**：`tests/v0185-fixes.test.mjs` 中 A3/A4 共 4 条（直接调 `buildCheckEntries` 8 种坏形状、CLI dry-run、requirements 类型错）。
+
+### 4. 真结论块被误判成「格式示例」
+
+**为什么**：`shared/util.mjs` 的 `looksLikeExample` 在块前 200 字符里找 `EXAMPLE_HINT`，关键词里带了裸「模板」「format」。正文里写「检查项：命名、注释、模板一致性。全部通过。」或者「Format check: biome reformatted 3 files.」，紧跟的结论块就被整块挖掉，`parseVerdict` 返回 undefined，`resolveVerdict` 给「质检没给出判词」判 FAIL——一轮花钱的质检被误杀。
+
+**实锤**：
+```
+改前：parseVerdict("检查项：…模板一致性。全部通过。\n```json\n{\"verdict\":\"PASS\"}\n```") => undefined
+改后：=> "PASS"
+      真正的示例块（「输出格式参考：」在前）仍返回 undefined，不投票
+```
+
+**改了什么**：`EXAMPLE_HINT` 去掉裸「模板」「format」，只认「示例：」「输出格式参考：」「下次按这个格式来：」「模板：」「format:」「example:」这类明确引导语；窗口从 200 收到 80 字符。`maskExampleJsonBlocks` 共用这一份判断，跟着一起收窄。
+
+**测试**：`tests/v0185-fixes.test.mjs` 中 A5 两条（两条误伤原文、真示例仍不投票）。
+
+### 5. 未知 flag、错误分类与 `report` 退出码对不上文档
+
+**为什么**：`parseArgs` 不认识的 `--xxx` 直接塞进对象；`flow report --nosuchflag x` 正常渲染还 exit 0。`report` 的结论是 `test_failed` 时 `cmdReport` 也永远 exit 0，CI 拿它当门禁会永远绿。`classifyError` 兜底让人「把下面这段堆栈贴到 issues」，可默认 `FLOW_DEBUG` 没开、根本没打堆栈；缺 intent 等任务书错误也落进「没归类」。
+
+**实锤**：
+```
+改前：flow report --nosuchflag x → 渲染报告 exit 0
+      flow report --project（缺值）→ 「出错了（没归类）：--project 后面缺一个值」exit 1
+      report 对 test_failed 证据包 → exit 0
+      classifyError 兜底 → 「把下面这段堆栈贴到 issues 里」（堆栈默认不打印）
+改后：未知 flag（带不带值）→ exit 2，文案点 `--nosuchflag`
+      --project 缺值 → exit 2
+      report 对 test_failed → exit 1；verified → exit 0
+      缺 intent → 「任务书有问题」+ 下一步；兜底不再提「下面这段堆栈」，改说 FLOW_DEBUG=1
+```
+
+**改了什么**：`bin/flow.mjs` 新增 `BOOLEAN_FLAGS` / `VALUE_FLAGS` 表和 `UsageError`，未知选项、选项缺值统一 exit 2；`readSpec` 的校验文案归到任务书类；`classifyError` 增加任务书/字段类和新的兜底文案；`cmdReport` 结尾按 `conclusionOf(evidence).key === 'test_failed'` 给 exit 1（含 `--out` 写文件那一路，原先直接 return）。`usage()` 补一句 report 退出码。
+
+**测试**：`tests/v0185-fixes.test.mjs` 中 A6/A7/A8 共 4 条；`tests/flow-cli.test.mjs` 更新 3 条（EV 本身是 test_failed，改为断言 exit 1）并新增 1 条 verified→0。
+
+### 6. 发布包里跑自家测试必然红一条（`prepublishOnly` 假设错误）
+
+**为什么**：`tests/pack-types.test.mjs` 断言「装好的包里 `prepublishOnly` 必须不存在——npm 发布时会剥掉」。实测 npm 的 `pack` 产物里这个字段原样还在（npm 10 不会剥），于是从自家发布包/zip 解压目录跑 `tests/run-all.mjs` 必红一条——检测报告 B2 看到了这个红，但归因到「zip 不是 npm pack 产物」只对了一半：**官方 npm tarball 同样红**。
+
+**实锤**：
+```
+npm registry 下载 dsh-project-flow-0.18.0.tgz 解包：
+  package.json scripts.prepublishOnly = "npm run lint && ... && npm test"  ← 仍在
+  node --test tests/pack-types.test.mjs => fail 1（旧断言）
+对照 zip 解包：同样 fail 1 —— 不是打包方式的问题
+改后：同一 zip 解包目录 => pass 14 / fail 0
+```
+
+**改了什么**：把那条断言改成「源码仓库（有 tsconfig.json）里 `prepublishOnly` 必须在；发布包里它还在不是缺陷，只要引用的每个脚本都存在（上一条已验）」。另外同步 `docs/MAINTAINERS.md` 的 `check:pack` 说明：不带参数时退出码是 **2**（旧文只写了「报当前目录没有 .tgz」，容易被读成静默通过）。
+
+**测试**：`tests/pack-types.test.mjs`（14 条全绿，源码仓库与 zip 解包目录两边都跑过）。
+
+### 测试
+
+- 新增 `tests/v0185-fixes.test.mjs`（16 条，覆盖 A1–A8）。登记进 `tests/run-all.mjs`，套数 96 → 97；README / CONTRIBUTING 里所有「96 套」同步改成 97。
+- 改动的既有测试：`tests/flow-cli.test.mjs`（report 三条断言随 A8 改 exit 1、新增 verified→0 一条）、`tests/pack-types.test.mjs`（B2 前提修正）。
+- 定向回归已跑：command-whitelist / qa-assertions / verdict-parse / red2-guards / red4-guards / deny-eval / deny-git-config / tautology-flow / flow-cli / pack-types / p0-fixes / i18n-render / receipt / report-render / doc-claims / doc-numbers / qa-tmp / aesthetic-flow / e2e / red3-guards / evidence / flow-gate / config-defaults 全绿。
+
 ## [0.18.0] - 2026-12-15
 
 这一版把 0.17.0 以来攒下的、一直没发布的改动合成一个版本发出来：账单从「只报最后一段」改成全流程累计 + 按阶段分账；质检从「自己打自己」改到能用；审美从硬性判死改成「物理底线 + 开放定调」。

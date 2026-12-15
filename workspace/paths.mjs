@@ -7,7 +7,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, readFile } from 'node:fs/promises'
 import { tmpdir, homedir } from 'node:os'
 import { FLOW_DIR_NAME, FLOW_GATE_MODES, INTENT_CONFIDENCE_FLOOR, LAST_ROOT_FILE } from '../shared/constants.mjs'
-import { dirExists, messageOf, stripBom, writeFileAtomic } from '../shared/util.mjs'
+import { dirExists, messageOf, projectNameProblem, stripBom, writeFileAtomic } from '../shared/util.mjs'
 import { pfState } from '../state/registry.mjs'
 
 export function cwdOf(ctx, agent) {
@@ -387,23 +387,9 @@ export function stageModelOf(settings, flow, stageNo, fallback) {
 }
 
 export function assertProjectName(project) {
-  if (typeof project !== 'string' || project.trim() === '') {
-    throw new Error('项目名不能为空。用一个小写加连字符的简称，比如 my-site。')
-  }
-  const name = project.trim()
-  if (name === '.' || name === '..') {
-    throw new Error(`项目名「${name}」不能是相对路径。换一个小写加连字符的简称。`)
-  }
-  if (name.includes('/') || name.includes('\\') || name.includes(':')) {
-    throw new Error(`项目名「${name}」里不能有斜杠或冒号，它只是一个目录名。换一个，比如 my-site。`)
-  }
-  if (/[\u0000-\u001f]/u.test(name)) {
-    throw new Error('项目名里不能有控制字符。换一个小写加连字符的简称。')
-  }
-  if (name !== project) {
-    throw new Error(`项目名「${project}」前后不能有空白。去掉空白再试。`)
-  }
-  return name
+  const problem = projectNameProblem(project)
+  if (problem !== '') throw new Error(problem)
+  return project
 }
 
 export function onSystemDrive(target) {

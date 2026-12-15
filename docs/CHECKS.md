@@ -64,7 +64,10 @@ requirements: ["改完要能跑测试\ncheck: npm run test:ci"]
 想加就配 `checkAllowedCommands: 'tsc, eslint'`——只能加，不能减：能减的话，
 把默认那 9 条删光就等于把判据又交回给模型了。
 
-命令走 `execFile`，不经过 shell。所以 `;`、`|`、`&&` 不会被解释，它们只是普通参数。
+命令走 `execFile`，不经过 shell。所以 `;`、`|`、`&&` 不会被解释；0.18.5 起，
+**引号外出现 `; | & > < \` $( * ?` 时直接记 `denied`**——以前它们只是被当成普通
+参数静默传下去，`node ok.mjs && node fail.mjs` 只跑了前半段却记 PASS（假绿灯）。
+要验多件事就拆成多条 check，或写进 `package.json` scripts。
 白名单比的是命令首 token 的 basename（`C:\tools\node.exe` 认成 `node`）。
 
 ### 非 strict 模式下 `node -e` 等于任意代码执行

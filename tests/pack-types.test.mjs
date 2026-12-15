@@ -109,14 +109,16 @@ test('源码仓库里 typecheck 真跑 tsc（缺输入那条降级不会把真�
 // ── 三、prepublishOnly 不许引用包里没有的东西 ───────────────
 
 /**
- * `prepublishOnly` 只在源码仓库里存在——npm 发布时会把它从 package.json
- * 里剥掉（钩子已经执行完了，留着没意义）。所以装好的包里这个字段是
- * `undefined`，两条断言在那儿没有可查的对象。
+ * `prepublishOnly` 只在**执行 npm publish 时**由 npm 跑；它**不会被 npm 从
+ * 发布包里剥掉**（0.18.5 实测 npm 10 的发包 tarball 里这个字段原样还在）。
  *
- * 这不是「跳过验证」：包里那条 `prepublishOnly 不存在` 本身也要断言，
- * 不然「剥掉了」和「本来就没写」分不出来。
+ * 旧版这里写死了「装好的包里 prepublishOnly 必须不存在」，于是从自家发布包里
+ * 跑测试必红一条（检测报告 B2），红的不是产品，是这条测试的前提错了。
+ * 现在只守真正要守的事：
+ *   · 源码仓库里 prepublishOnly 必须在（发版前那串门禁靠它）
+ *   · 包里它若还在，里面引用的每个脚本都必须存在（上面那条断言照跑）
  */
-const SOURCE_ONLY = '这条要在源码仓库里才有对象可查（包里 prepublishOnly 已被 npm 剥掉），当前是对着发布包跑的'
+const SOURCE_ONLY = '这条要在源码仓库里才有对象可查（包里没有 tsconfig.json / types，当前是对着发布包跑的）'
 
 test('prepublishOnly 的每一步都能在源码仓库里跑（不许挂一个只对某台机器有效的命令）', () => {
   if (pkg.scripts.prepublishOnly === undefined) {
@@ -144,12 +146,10 @@ test('prepublishOnly 里包含新加的架构门禁', () => {
   assert.match(String(pkg.scripts.prepublishOnly), /check:arch/u, 'prepublishOnly 没跑 check:arch，那架构门禁就没人盯')
 })
 
-test('装好的包里 prepublishOnly 确实被剥掉了（不是「本来就没写」）', () => {
-  // 上一条在包里会走降级分支。降级不能只靠「字段是 undefined」——真有人
-  // 手滑删了源码仓库的 prepublishOnly，包里也是 undefined，两件事分不出来。
-  // 所以这里反过来验：源码仓库里它必须在，包里它必须不在。
-  //   源码仓库（有 tsconfig.json）→ prepublishOnly 必须有
-  //   发布包（没有 tsconfig.json）→ prepublishOnly 必须没有
+test('装好的包里 prepublishOnly 原样保留是 npm 当前行为，不是缺陷；源码仓库里它必须在', () => {
+  // 旧断言：包里 prepublishOnly 必须 undefined（「npm 会剥掉」）。
+  // 0.18.5 实测：npm 10 的发包 tarball 里它还在，于是自家发布包跑测试必红一条。
+  // 改后只守：源码仓库里必须有；包里带了也不算错，只要引用的脚本都齐（上一条已验）。
   const isSource = existsSync(join(LIVE_DIR, 'tsconfig.json'))
   if (isSource) {
     assert.equal(
@@ -157,8 +157,10 @@ test('装好的包里 prepublishOnly 确实被剥掉了（不是「本来就没�
       'string',
       '源码仓库里 prepublishOnly 不见了——发版前那串门禁就没人跑',
     )
+  } else if (pkg.scripts.prepublishOnly !== undefined) {
+    assert.equal(typeof pkg.scripts.prepublishOnly, 'string', '包里 prepublishOnly 要是字符串')
   } else {
-    assert.equal(pkg.scripts.prepublishOnly, undefined, '装好的包里还留着 prepublishOnly——那是 npm 该剥掉的东西')
+    assert.ok(true, '包里没有 prepublishOnly：npm 某天真剥掉它也合理')
   }
 })
 
